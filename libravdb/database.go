@@ -1461,6 +1461,7 @@ func (db *Database) configureAsyncIndex(collection *Collection) error {
 		return err
 	}
 	collection.asyncIndex = queue
+	collection.liveAsyncIndex.Store(queue)
 	return nil
 }
 

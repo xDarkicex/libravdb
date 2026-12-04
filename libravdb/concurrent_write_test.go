@@ -173,3 +173,115 @@ func TestLiveIndexFollowsRemoteVacuum(t *testing.T) {
 		})
 	}
 }
+
+const concurrentEpochHelperEnv = "LIBRAVDB_CONCURRENT_EPOCH_HELPER"
+const concurrentEpochRows = 20
+
+// TestConcurrentProcessesEpochTxNoDeadlock verifies that multiple OS processes
+// committing SQL BEGIN EPOCH TRANSACTION writes concurrently against the same
+// collection do not self-deadlock when CommitTxDurable refreshes WAL frames
+// from another process while holding the collection transaction lock.
+func TestConcurrentProcessesEpochTxNoDeadlock(t *testing.T) {
+	if os.Getenv(concurrentEpochHelperEnv) == "write" {
+		concurrentEpochHelper(t)
+		return
+	}
+
+	dir := filepath.Join(t.TempDir(), "epoch_concurrent.libravdb")
+	ctx := context.Background()
+	db, err := Open(WithStoragePath(dir), WithMetrics(false))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if _, err := db.Query(ctx, `CREATE TABLE items (id TEXT PRIMARY KEY, writer TEXT, seq INT)`); err != nil {
+		_ = db.Close()
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	writers := []string{"P1", "P2", "P3"}
+	runConcurrentEpochWriters(t, dir, writers)
+	verifyConcurrentEpochRows(t, dir, len(writers)*concurrentEpochRows)
+}
+
+func runConcurrentEpochWriters(t *testing.T, dir string, writers []string) {
+	t.Helper()
+	var wg sync.WaitGroup
+	errs := make(chan error, len(writers))
+	for _, who := range writers {
+		wg.Add(1)
+		go func(who string) {
+			defer wg.Done()
+			cmd := osexec.Command(os.Args[0], "-test.run=^TestConcurrentProcessesEpochTxNoDeadlock$", "-test.timeout=30s")
+			cmd.Env = append(os.Environ(),
+				concurrentEpochHelperEnv+"=write",
+				"LIBRAVDB_CONCURRENT_PATH="+dir,
+				"LIBRAVDB_CONCURRENT_WHO="+who,
+			)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				errs <- fmt.Errorf("writer %s: %v\n%s", who, err, string(out))
+			}
+		}(who)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+}
+
+func verifyConcurrentEpochRows(t *testing.T, dir string, want int) {
+	t.Helper()
+	ctx := context.Background()
+	db, err := Open(WithStoragePath(dir), WithMetrics(false))
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	res, err := db.Query(ctx, `SELECT id, writer, seq FROM items`)
+	if err != nil {
+		t.Fatalf("SELECT items: %v", err)
+	}
+	if len(res.Results) != want {
+		t.Fatalf("got %d rows, want %d", len(res.Results), want)
+	}
+}
+
+func concurrentEpochHelper(t *testing.T) {
+	t.Helper()
+	ctx := context.Background()
+	db, err := Open(WithStoragePath(os.Getenv("LIBRAVDB_CONCURRENT_PATH")), WithMetrics(false))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	who := os.Getenv("LIBRAVDB_CONCURRENT_WHO")
+	for i := range concurrentEpochRows {
+		if err := commitOneEpochItem(ctx, db, who, i); err != nil {
+			t.Fatalf("commit %s-%d: %v", who, i, err)
+		}
+	}
+}
+
+func commitOneEpochItem(ctx context.Context, db *Database, who string, seq int) error {
+	sess, err := db.NewSQLSession(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = sess.Close() }()
+	if err := sess.Exec("BEGIN EPOCH TRANSACTION"); err != nil {
+		return err
+	}
+	err = sess.ExecWithParams(
+		`INSERT INTO items (id, writer, seq) VALUES ($id, $writer, $seq)`,
+		QueryParams{"id": fmt.Sprintf("%s-%04d", who, seq), "writer": who, "seq": seq},
+	)
+	if err != nil {
+		_ = sess.Exec("ROLLBACK")
+		return err
+	}
+	return sess.Exec("COMMIT")
+}

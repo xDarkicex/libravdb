@@ -27,10 +27,16 @@ import (
 	"github.com/xDarkicex/libravdb/internal/util"
 )
 
+type indexHolder struct {
+	idx index.Index
+}
+
 // Collection represents a named collection of vectors with a specific schema
 type Collection struct {
 	lastOptimization       time.Time
 	index                  index.Index
+	liveIndex              atomic.Pointer[indexHolder]
+	liveAsyncIndex         atomic.Pointer[asyncIndexQueue]
 	memoryManager          memory.MemoryManager
 	storage                storage.Collection
 	config                 *CollectionConfig
@@ -1017,6 +1023,7 @@ func newCollectionFromStorage(ctx context.Context, name string, storageCollectio
 		graph:         config.Graph,
 		costModel:     newCollectionCostModelState(engineConfig.CostModelStats, engineConfig.DataLSN),
 	}
+	collection.setIndex(idx)
 
 	// Rebuild index from storage data (skipped if cached index was used).
 	if cachedIndex == nil {
@@ -4940,6 +4947,7 @@ func (c *Collection) Close() error {
 	}
 
 	var errors []error
+	c.liveAsyncIndex.Store(nil)
 	if c.asyncIndex != nil {
 		if err := c.asyncIndex.close(); err != nil {
 			errors = append(errors, fmt.Errorf("asynchronous index close: %w", err))
@@ -4971,6 +4979,7 @@ func (c *Collection) Close() error {
 		}
 	} else {
 		// Non-sharded collection
+		c.liveIndex.Store(nil)
 		if c.index != nil {
 			if err := c.index.Close(); err != nil {
 				errors = append(errors, err)
@@ -5114,11 +5123,30 @@ func (c *Collection) switchIndexType(ctx context.Context, newType IndexType) err
 	// Close old index and switch atomically under the collection lock
 	// so concurrent readers always see a consistent index/config pair.
 	c.mu.Lock()
-	c.index.Close()
-	c.index = newIndex
+	oldIndex := c.index
+	c.setIndex(newIndex)
 	c.config.IndexType = newType
 	c.mu.Unlock()
+	if oldIndex != nil {
+		_ = oldIndex.Close()
+	}
 
+	return nil
+}
+
+func (c *Collection) setIndex(idx index.Index) {
+	c.index = idx
+	if idx == nil {
+		c.liveIndex.Store(nil)
+		return
+	}
+	c.liveIndex.Store(&indexHolder{idx: idx})
+}
+
+func (c *Collection) currentIndex() index.Index {
+	if h := c.liveIndex.Load(); h != nil {
+		return h.idx
+	}
 	return nil
 }
 

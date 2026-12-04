@@ -68,14 +68,11 @@ func (b *indexPersistenceBridge) SerializeIndexAt(collectionName string, checkpo
 	if !ok || col == nil {
 		return nil, checkpointLSN, nil
 	}
-	col.mu.RLock()
-	defer col.mu.RUnlock()
-	idx := col.index
+	idx := col.currentIndex()
 	if idx == nil {
 		return nil, checkpointLSN, nil
 	}
-	if col.asyncIndex != nil {
-		q := col.asyncIndex
+	if q := col.liveAsyncIndex.Load(); q != nil {
 		q.applyGate.Lock()
 		defer q.applyGate.Unlock()
 		if err := q.failureValue(); err != nil {
@@ -234,9 +231,7 @@ func (b *indexPersistenceBridge) cachedRecoveryIndex(collectionName string) (ind
 		col := db.collections[collectionName]
 		db.mu.RUnlock()
 		if col != nil {
-			col.mu.RLock()
-			idx = col.index
-			col.mu.RUnlock()
+			idx = col.currentIndex()
 		}
 	}
 	if idx == nil {
@@ -291,13 +286,10 @@ func (b *indexPersistenceBridge) SnapshotVectors(ctx context.Context) error {
 	db.mu.RLock()
 	defer db.mu.RUnlock()
 	for name, col := range db.collections {
-		col.mu.RLock()
-		if col.asyncIndex != nil {
-			col.mu.RUnlock()
+		if col.liveAsyncIndex.Load() != nil {
 			continue
 		}
-		idx := col.index
-		col.mu.RUnlock()
+		idx := col.currentIndex()
 		if idx == nil {
 			continue
 		}

@@ -1378,7 +1378,7 @@ func (db *Database) commitTxWithGraphReceipt(ctx context.Context, ops []txMutati
 	for _, name := range rebuildNames {
 		collection := collections[name]
 		oldIndex := collection.index
-		collection.index = newIndexes[name]
+		collection.setIndex(newIndexes[name])
 		if collection.transactionShard != nil {
 			collection.transactionShard.index = collection.index
 		}
