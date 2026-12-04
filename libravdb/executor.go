@@ -129,6 +129,9 @@ func (e *Executor) executeTemporal(ctx context.Context, plan *optimizer.Physical
 	case plan.Kind == optimizer.QueryKindGraph:
 		return e.executeGraphAtLSN(ctx, plan)
 	case len(plan.GraphJoins) > 0:
+		if graphPlanHasPathProjection(plan) || (len(plan.GraphJoins) == 1 && plan.GraphJoins[0].Shortest) {
+			return e.executePathGraphJoinAtLSN(ctx, plan)
+		}
 		return e.executeGraphJoinAtLSN(ctx, plan)
 	case plan.Kind == optimizer.QueryKindRelational:
 		return e.executeRelationalAtLSN(ctx, plan)
@@ -236,6 +239,13 @@ func searchRowsFromEntries(entries []VectorEntry) []*SearchResult {
 // WHERE MATCH relation the source rows are returned (the graph predicate is
 // existential); GRAPH_TABLE retains its endpoint-materialization behavior.
 func (e *Executor) executeGraphAtLSN(ctx context.Context, plan *optimizer.PhysicalPlan) (*SearchResults, error) {
+	if plan.CollectionName == "" {
+		col := e.implicitGraphCollection(plan)
+		if col == nil {
+			return nil, fmt.Errorf("no graph-enabled collection found for implicit MATCH source")
+		}
+		plan.CollectionName = col.name
+	}
 	col, err := e.db.GetCollection(plan.CollectionName)
 	if err != nil {
 		return nil, err
@@ -306,6 +316,14 @@ func (e *Executor) executeGraphAtLSN(ctx context.Context, plan *optimizer.Physic
 		edges[i] = graphEdgePlanForTraversal(gep)
 	}
 	candidates := make(map[string]struct{})
+	var allowNode func(uint64) bool
+	if graphTraversalFilter(ctx) != nil {
+		_, recordsByID, loadErr := e.loadSnapshotRecords(ctx, col, plan.SnapshotLSN)
+		if loadErr != nil {
+			return nil, loadErr
+		}
+		allowNode = e.graphNodeScopePredicate(ctx, col.name, recordsByID)
+	}
 	tn, ok := g.(interface {
 		NeighborsAtLSN(uint64, uint64) ([]Edge, error)
 		NeighborsAtLSNWithProperties(uint64, uint64) ([]graph.EdgeView, error)
@@ -313,7 +331,13 @@ func (e *Executor) executeGraphAtLSN(ctx context.Context, plan *optimizer.Physic
 	if !ok {
 		return nil, fmt.Errorf("collection %q graph does not support temporal traversal", col.name)
 	}
+	if allowNode != nil {
+		tn = &scopedTemporalBFSGraph{base: tn, allow: allowNode}
+	}
 	for _, seed := range seeds {
+		if allowNode != nil && !allowNode(seed) {
+			continue
+		}
 		anchorID := ""
 		if matchJoin {
 			if _, resolvedID, resolveErr := e.db.ResolveNodeID(ctx, seed); resolveErr == nil {
@@ -335,9 +359,13 @@ func (e *Executor) executeGraphAtLSN(ctx context.Context, plan *optimizer.Physic
 		ids = ids[:plan.Limit]
 	}
 	results := &SearchResults{Columns: plan.Projections, Results: make([]*SearchResult, 0, len(ids))}
+	filter := graphTraversalFilter(ctx)
 	for _, id := range ids {
 		rec, rerr := col.GetAtLSN(ctx, id, plan.SnapshotLSN)
 		if rerr != nil || rec == nil {
+			continue
+		}
+		if filter != nil && !filter(col.name, rec) {
 			continue
 		}
 		results.Results = append(results.Results, &SearchResult{ID: id, Score: 1, Metadata: rec.Metadata})
@@ -352,6 +380,12 @@ func (e *Executor) executeGraphAtLSN(ctx context.Context, plan *optimizer.Physic
 // unknown and retention-expired snapshots use the same storage classification
 // as native SnapshotAtLSN callers.
 func (e *Executor) Execute(ctx context.Context, plan *optimizer.PhysicalPlan) (*SearchResults, error) {
+	if snapshotLSN, ok := querySnapshotLSN(ctx); ok {
+		copy := *plan
+		copy.SnapshotLSN = snapshotLSN
+		copy.SnapshotTimestamp = time.Time{}
+		plan = &copy
+	}
 	// Resolve temporal snapshot before any data access.
 	var temporalHandle *TemporalSnapshot
 	if plan.SnapshotLSN != 0 && plan.SnapshotTimestamp.IsZero() {
@@ -7200,6 +7234,16 @@ func collectGraphJoinTerminalsAtLSN(ctx context.Context, g temporalGraphNeighbor
 // below; this path covers the normal single-source JOIN MATCH form used by
 // graph projections and temporal EXPLAIN probes.
 func (e *Executor) executeGraphJoinAtLSN(ctx context.Context, plan *optimizer.PhysicalPlan) (*SearchResults, error) {
+	if plan.CollectionName == "" {
+		col := e.implicitGraphCollection(plan)
+		if col == nil {
+			return nil, fmt.Errorf("no graph-enabled collection found for implicit MATCH source")
+		}
+		plan.CollectionName = col.name
+		for i := range plan.GraphJoins {
+			plan.GraphJoins[i].LeftCollection = col.name
+		}
+	}
 	leftCol, err := e.db.GetCollection(plan.CollectionName)
 	if err != nil {
 		return nil, err
@@ -7229,6 +7273,8 @@ func (e *Executor) executeGraphJoinAtLSN(ctx context.Context, plan *optimizer.Ph
 	for _, record := range records {
 		recordsByID[record.ID] = record
 	}
+	allowNode := e.graphNodeScopePredicate(ctx, plan.CollectionName, recordsByID)
+	temporalGraph = scopeTemporalGraphNeighbor(temporalGraph, allowNode)
 
 	results := make([]*SearchResult, 0)
 	for _, join := range plan.GraphJoins {
@@ -7257,6 +7303,12 @@ func (e *Executor) executeGraphJoinAtLSN(ctx context.Context, plan *optimizer.Ph
 					resultID := source.ID + "|"
 					results = append(results, &SearchResult{ID: resultID, Score: 1, Metadata: graphJoinProjectionMetadata(source, nil, resultID, join, plan)})
 				}
+				continue
+			}
+			if len(join.SeedLabels) > 0 && !graphLabelsMatch(g, sourceNode, join.SeedLabels) {
+				continue
+			}
+			if allowNode != nil && !allowNode(sourceNode) {
 				continue
 			}
 			terminalIDs, traverseErr := collectGraphJoinTerminalsAtLSN(ctx, temporalGraph, sourceNode, edges, join.MaxHops, allowedLabels, plan.SnapshotLSN)
@@ -7328,6 +7380,9 @@ func (e *Executor) executeGraphJoinAtLSN(ctx context.Context, plan *optimizer.Ph
 }
 
 func (e *Executor) executeCommonNeighborGraphJoinAtLSN(ctx context.Context, plan *optimizer.PhysicalPlan) (*SearchResults, error) {
+	if err := e.resolveImplicitGraphJoinCollection(plan); err != nil {
+		return nil, err
+	}
 	leftCol, err := e.db.GetCollection(plan.CollectionName)
 	if err != nil {
 		return nil, err
@@ -7357,6 +7412,8 @@ func (e *Executor) executeCommonNeighborGraphJoinAtLSN(ctx context.Context, plan
 	for _, record := range records {
 		recordsByID[record.ID] = record
 	}
+	allowNode := e.graphNodeScopePredicate(ctx, plan.CollectionName, recordsByID)
+	temporalGraph = scopeTemporalGraphNeighbor(temporalGraph, allowNode)
 	first, second := plan.GraphJoins[0], plan.GraphJoins[1]
 	firstSourcePredicates := graphJoinSourcePredicates(plan.Predicates, first, plan.CollectionName)
 	originSourcePredicates := graphJoinSourcePredicates(plan.Predicates, second, plan.CollectionName)
@@ -7370,7 +7427,7 @@ func (e *Executor) executeCommonNeighborGraphJoinAtLSN(ctx context.Context, plan
 			continue
 		}
 		originNode, lookupErr := e.db.GetNodeID(ctx, plan.CollectionName, origin.ID)
-		if lookupErr != nil {
+		if lookupErr != nil || (allowNode != nil && !allowNode(originNode)) {
 			continue
 		}
 		originLabels := graphJoinTerminalLabelSet(g, second)
@@ -7391,7 +7448,7 @@ func (e *Executor) executeCommonNeighborGraphJoinAtLSN(ctx context.Context, plan
 			continue
 		}
 		sourceNode, lookupErr := e.db.GetNodeID(ctx, plan.CollectionName, source.ID)
-		if lookupErr != nil {
+		if lookupErr != nil || (allowNode != nil && !allowNode(sourceNode)) {
 			continue
 		}
 		sourceLabels := graphJoinTerminalLabelSet(g, first)

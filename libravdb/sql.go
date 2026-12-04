@@ -14,6 +14,16 @@ import (
 // QueryParams holds typed query parameter values.
 type QueryParams map[string]interface{}
 
+type querySnapshotLSNKey struct{}
+
+func querySnapshotLSN(ctx context.Context) (uint64, bool) {
+	if ctx == nil {
+		return 0, false
+	}
+	lsn, ok := ctx.Value(querySnapshotLSNKey{}).(uint64)
+	return lsn, ok && lsn > 0
+}
+
 // Query parses, binds, optimizes, and executes a SQL/PGQ query.
 func (db *Database) Query(ctx context.Context, sql string) (*SearchResults, error) {
 	return db.QueryWithParams(ctx, sql, nil)
@@ -41,6 +51,25 @@ func (db *Database) QueryWithSessionConfig(ctx context.Context, sql string, para
 	return db.queryWithSessionConfig(ctx, sql, params, config)
 }
 
+// QueryAtLSN executes a read query against the exact retained database state at lsn.
+// It pins the requested snapshot for the full query, including planning, and
+// routes graph and relational plans through the temporal executor.
+func (db *Database) QueryAtLSN(ctx context.Context, lsn uint64, sql string, params QueryParams, config *SessionConfig) (*SearchResults, error) {
+	if ctx == nil {
+		return nil, fmt.Errorf("query context is required")
+	}
+	if lsn == 0 {
+		return nil, fmt.Errorf("snapshot LSN must be non-zero")
+	}
+	snapshot, err := db.SnapshotAtLSN(ctx, lsn)
+	if err != nil {
+		return nil, fmt.Errorf("pin query snapshot: %w", err)
+	}
+	defer snapshot.Close()
+	ctx = context.WithValue(ctx, querySnapshotLSNKey{}, lsn)
+	return db.queryWithSessionConfig(ctx, sql, params, config)
+}
+
 // QueryWithBoundParamsAndSessionConfig is the typed-parameter counterpart
 // used by protocol adapters that also carry per-connection SQL settings.
 func (db *Database) QueryWithBoundParamsAndSessionConfig(ctx context.Context, sql string, params *optimizer.ParameterSet, config *SessionConfig) (*SearchResults, error) {
@@ -58,6 +87,9 @@ func (db *Database) queryWithBoundParams(ctx context.Context, sql string, boundP
 func (db *Database) queryWithBoundParamsAndConfig(ctx context.Context, sql string, boundParams *optimizer.ParameterSet, legacyParams QueryParams, sessionConfig *SessionConfig) (results *SearchResults, err error) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if sessionConfig != nil && sessionConfig.GraphTraversalFilter != nil {
+		ctx = context.WithValue(ctx, graphTraversalFilterKey{}, sessionConfig.GraphTraversalFilter)
 	}
 	tracker := sqlTrackerFromContext(ctx)
 	root := tracker == nil

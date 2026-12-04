@@ -38,6 +38,20 @@ func (s *SQLSession) SessionConfig() SessionConfig {
 	return s.config
 }
 
+// RegisterVertexLabel stages a graph label on the active epoch transaction.
+// The label is committed atomically with that epoch's record and edge changes.
+func (s *SQLSession) RegisterVertexLabel(collection, recordID, label string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return ErrSessionClosed
+	}
+	if s.epoch == nil {
+		return ErrNoActiveEpoch
+	}
+	return s.epoch.RegisterVertexLabel(collection, recordID, label)
+}
+
 func (s *SQLSession) Exec(sql string) error {
 	return s.ExecWithParams(sql, nil)
 }

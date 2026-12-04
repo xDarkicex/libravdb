@@ -178,6 +178,16 @@ func (g *collectionGraph) ForEachVertexLabel(fn func(uint64, string) bool) {
 	}
 }
 
+func (g *collectionGraph) InboundNeighborsAtLSNWithProperties(nodeID uint64, snapshotLSN uint64) ([]graph.EdgeView, error) {
+	temporal, ok := g.Graph.(interface {
+		InboundNeighborsAtLSNWithProperties(uint64, uint64) ([]graph.EdgeView, error)
+	})
+	if !ok {
+		return nil, fmt.Errorf("graph does not support temporal inbound traversal")
+	}
+	return temporal.InboundNeighborsAtLSNWithProperties(nodeID, snapshotLSN)
+}
+
 func (g *collectionGraph) ReplayEdgeAdd(src, tgt uint64, weight float32, kind uint8, properties []byte, commitLSN uint64) error {
 	target, ok := g.Graph.(storage.GraphRecoveryTarget)
 	if !ok {

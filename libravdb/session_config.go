@@ -18,6 +18,11 @@ type SessionConfig struct {
 	EnableSeqScan     bool
 	TimeZone          string
 	JIT               string
+	// GraphTraversalFilter is an optional per-query predicate evaluated against
+	// every visited graph vertex record (source, intermediate hops, and terminal).
+	// When nil (the default), traversal is unrestricted with zero extra checks.
+	// When non-nil, missing or unowned vertices fail closed.
+	GraphTraversalFilter func(collection string, record *Record) bool
 }
 
 const DefaultMaxRecursionDepth uint32 = 10000

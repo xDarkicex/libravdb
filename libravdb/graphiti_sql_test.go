@@ -273,6 +273,10 @@ func TestGraphitiNativeCypherShortestLabelsAndAnonymousProperties(t *testing.T) 
 	if err := txn.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
+	baseLSN, err := db.LatestCommitLSN(ctx)
+	if err != nil {
+		t.Fatalf("base graph LSN: %v", err)
+	}
 
 	cypherSQL := `MATCH (a:Person:Active)-{weight > 0.5}->(b:Person)
 RETURN a.id AS source_id, b.id AS target_id`
@@ -337,6 +341,68 @@ RETURN shortestPath((a)-[*1..3]->(b)) AS path`)
 	}
 	if friends, ok := rows.Results[0].Metadata["friends"].([]interface{}); !ok || len(friends) != 1 || friends[0] != "bob" {
 		t.Fatalf("alice friends=%#v", rows.Results[0].Metadata["friends"])
+	}
+	if err := col.Insert(ctx, "dave", nil, map[string]interface{}{"uuid": "dave"}); err != nil {
+		t.Fatalf("insert post-snapshot vertex: %v", err)
+	}
+	dave, err := db.GetNodeID(ctx, "people", "dave")
+	if err != nil {
+		t.Fatalf("resolve post-snapshot vertex: %v", err)
+	}
+	g.RegisterVertexLabel(dave, "Person")
+	txn = g.BeginTxn()
+	if err := g.AddEdge(txn, alice, dave, 0.95, 0); err != nil {
+		t.Fatalf("add post-snapshot edge: %v", err)
+	}
+	if err := txn.Commit(ctx); err != nil {
+		t.Fatalf("commit post-snapshot edge: %v", err)
+	}
+	historical, err := db.QueryAtLSN(ctx, baseLSN, cypherSQL, nil, nil)
+	if err != nil {
+		t.Fatalf("historical native MATCH: %v", err)
+	}
+	if historical.Total != 1 || historical.Results[0].Metadata["target_id"] != "bob" {
+		t.Fatalf("historical MATCH = %#v, want only alice -> bob", historical.Results)
+	}
+	historicalPaths, err := db.QueryAtLSN(ctx, baseLSN, `MATCH p = shortestPath((a)-[*1..3]->(b))
+RETURN a.id AS source_id, b.id AS target_id, p`, nil, nil)
+	if err != nil {
+		t.Fatalf("historical native shortestPath: %v", err)
+	}
+	if historicalPaths.Total != 3 {
+		t.Fatalf("historical shortestPath rows=%d, want 3", historicalPaths.Total)
+	}
+	assertHistoricalAliceToCarolPath(t, historicalPaths.Results)
+}
+
+func assertHistoricalAliceToCarolPath(t *testing.T, rows []*SearchResult) {
+	t.Helper()
+	wantWeights := map[string]float32{
+		"alice->bob":   0.75,
+		"alice->carol": 0.25,
+		"bob->carol":   0.75,
+	}
+	seen := make(map[string]bool, len(wantWeights))
+	for _, row := range rows {
+		gp, ok := row.Metadata["p"].(GraphPath)
+		if !ok {
+			t.Fatalf("historical shortestPath p=%T (%#v), want GraphPath", row.Metadata["p"], row.Metadata["p"])
+		}
+		if len(gp.Nodes) != 2 || len(gp.EdgeTypes) != 1 || len(gp.EdgeWeights) != 1 {
+			t.Fatalf("unexpected historical GraphPath shape: %+v", gp)
+		}
+		key := gp.Nodes[0] + "->" + gp.Nodes[1]
+		wantWeight, ok := wantWeights[key]
+		if !ok {
+			t.Fatalf("unexpected historical path %q (post-snapshot vertex leaked?): %+v", key, gp)
+		}
+		if gp.EdgeWeights[0] != wantWeight {
+			t.Fatalf("historical path %q weight=%v, want %v", key, gp.EdgeWeights[0], wantWeight)
+		}
+		seen[key] = true
+	}
+	if len(seen) != len(wantWeights) {
+		t.Fatalf("historical shortestPath seen=%v, want all of %v", seen, wantWeights)
 	}
 }
 
