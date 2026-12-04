@@ -308,14 +308,36 @@ const (
 // GraphEdgePlan is a single edge extracted from the MATCH path,
 // carrying its direction, quantifier bounds, and optional type/kind for traversal.
 type GraphEdgePlan struct {
-	Direction int8                // -1=inbound, 0=undirected, 1=outbound (from parser.Edge.Direction)
-	QuantMin  uint16              // minimum hops (0 for ->*)
-	QuantMax  uint16              // maximum hops (0=default→1, QuantUnbounded for ->+/->*)
-	EdgeType  string              // edge type name from source (e.g., "KNOWS"); empty if not specified
-	EdgeAlias string              // optional edge variable from the MATCH path (e.g., "r")
-	EdgeKind  uint8               // resolved kind number from registry; 0 if not specified/registered
-	Weight    graph.WeightFilter  // optional edge-local weight predicate
-	Predicate graph.EdgePredicate // optional full edge-property boolean predicate
+	Direction      int8                // -1=inbound, 0=undirected, 1=outbound (from parser.Edge.Direction)
+	QuantMin       uint16              // minimum hops (0 for ->*)
+	QuantMax       uint16              // maximum hops (0=default→1, QuantUnbounded for ->+/->*)
+	EdgeType       string              // primary edge type name from source (e.g., "KNOWS"); empty if not specified
+	ExtraEdgeTypes []string            // additional edge type names from pipe-OR patterns (e.g., ["B","C"] in [:A|B|C])
+	EdgeAlias      string              // optional edge variable from the MATCH path (e.g., "r")
+	EdgeKind       uint8               // resolved primary kind number from registry; 0 if not specified/registered
+	ExtraEdgeKinds []uint8             // resolved kind numbers for ExtraEdgeTypes
+	Weight         graph.WeightFilter  // optional edge-local weight predicate
+	Predicate      graph.EdgePredicate // optional full edge-property boolean predicate
+}
+
+// KindSet builds the graph.KindSet matching EdgeKind and all ExtraEdgeKinds.
+func (g GraphEdgePlan) KindSet() graph.KindSet {
+	var ks graph.KindSet
+	if g.EdgeKind != 0 {
+		ks.Set(g.EdgeKind)
+	}
+	for _, k := range g.ExtraEdgeKinds {
+		if k != 0 {
+			ks.Set(k)
+		}
+	}
+	return ks
+}
+
+// DDLUniqueConstraint is a parsed table-level UNIQUE (col1, ...) constraint lowered into the DDL plan.
+type DDLUniqueConstraint struct {
+	Name    string
+	Columns []string
 }
 
 // DDLForeignKey is a parsed foreign key constraint lowered into the DDL plan.
@@ -547,6 +569,8 @@ type PhysicalPlan struct {
 	// columns. A nil slice means no table-level composite key was declared.
 	DDLPrimaryKeyColumns    []string
 	DDLPrimaryKeyConstraint string
+	// DDLUniqueConstraints carries parsed table-level UNIQUE constraints for CREATE TABLE.
+	DDLUniqueConstraints []DDLUniqueConstraint
 	// DDLCheckConstraints carries parsed CHECK constraints for CREATE TABLE.
 	DDLCheckConstraints []DDLCheckConstraint
 	// DDLColumnDefaults maps column name → default value string for columns
@@ -1712,6 +1736,18 @@ func (o *Optimizer) extractMatchPath(doc *parser.QueryDoc, src []byte, mp *parse
 			if gep.EdgeKind == 0 {
 				return nil, 0, fmt.Errorf("graph edge kind %q is not registered", gep.EdgeType)
 			}
+		}
+		for _, extra := range e.ExtraTypes {
+			if extra.End <= extra.Start {
+				continue
+			}
+			extraType := string(src[extra.Start:extra.End])
+			extraKind := graph.ResolveEdgeKind(extraType)
+			if extraKind == 0 {
+				return nil, 0, fmt.Errorf("graph edge kind %q is not registered", extraType)
+			}
+			gep.ExtraEdgeTypes = append(gep.ExtraEdgeTypes, extraType)
+			gep.ExtraEdgeKinds = append(gep.ExtraEdgeKinds, extraKind)
 		}
 		if e.Predicate.Kind != parser.NodeKindUnknown {
 			filter, predicateKind, predicate, err := o.lowerEdgePredicates(doc, src, e)
@@ -3397,6 +3433,22 @@ func (o *Optimizer) optimizeCreateTable(doc *parser.QueryDoc, src []byte) (*Phys
 			plan.DDLPrimaryKeyColumns = append(plan.DDLPrimaryKeyColumns,
 				string(src[ref.Start:ref.End]))
 		}
+	}
+	for _, uc := range stmt.UniqueConstraints {
+		cols := make([]string, len(uc.Columns))
+		for i, ref := range uc.Columns {
+			cols[i] = string(src[ref.Start:ref.End])
+		}
+		name := ""
+		if uc.NameEnd > uc.NameStart {
+			name = string(src[uc.NameStart:uc.NameEnd])
+		} else {
+			name = fmt.Sprintf("%s_%s_unique", plan.DDLTableName, strings.Join(cols, "_"))
+		}
+		plan.DDLUniqueConstraints = append(plan.DDLUniqueConstraints, DDLUniqueConstraint{
+			Name:    name,
+			Columns: cols,
+		})
 	}
 	// Lower FK constraints from AST to plan.
 	for _, fk := range stmt.ForeignKeys {

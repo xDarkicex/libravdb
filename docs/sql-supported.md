@@ -1775,9 +1775,9 @@ The following areas are outside the current supported SQL contract:
 - General-purpose stored procedures, triggers, user-defined functions, or
   PL/pgSQL.
 - `SET LOCAL` and transaction-local session-setting restoration.
-- Arbitrary unbounded recursion.
-- Path-valued results, path reconstruction, and an explicit shortest-path
-  operator. Use bounded `MATCH` traversal when terminal nodes are sufficient.
+- Unbounded shortest-path queries and arbitrary unbounded recursion. Bounded
+  `shortestPath((a)-[:REL*1..k]->(b))` and path-valued `MATCH p = ...` results
+  are supported on the Cypher surface (see `cypher-supported.md`).
 - Graph pattern syntax that has not been listed or exercised, including
   arbitrary Cypher grammar.
 - SQL mutation syntax for edge properties other than the documented JSON

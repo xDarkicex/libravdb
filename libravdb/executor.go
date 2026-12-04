@@ -856,9 +856,7 @@ func (e *Executor) multiModalGraphCandidatesAtLSN(ctx context.Context, col *Coll
 			if gep.EdgeType != "" && gep.EdgeKind == 0 {
 				return nil, fmt.Errorf("graph edge kind %q is not registered", gep.EdgeType)
 			}
-			if gep.EdgeKind != 0 {
-				edges[i].KindSet.Set(gep.EdgeKind)
-			}
+			edges[i].KindSet = gep.KindSet()
 		}
 		if len(edges) == 0 {
 			continue
@@ -908,10 +906,7 @@ func graphEdgePlanForTraversal(gep optimizer.GraphEdgePlan) EdgePlan {
 			maxHops = 1 << 20
 		}
 	}
-	ep := EdgePlan{Dir: gep.Direction, Min: minHops, Max: maxHops, Weight: gep.Weight, Predicate: gep.Predicate}
-	if gep.EdgeKind != 0 {
-		ep.KindSet.Set(gep.EdgeKind)
-	}
+	ep := EdgePlan{Dir: gep.Direction, Min: minHops, Max: maxHops, Weight: gep.Weight, Predicate: gep.Predicate, KindSet: gep.KindSet()}
 	return ep
 }
 
@@ -1443,9 +1438,7 @@ func (e *Executor) multiModalGraphCandidatesEpoch(ctx context.Context, col *Coll
 		edges := make([]EdgePlan, len(join.GraphEdges))
 		for i, gep := range join.GraphEdges {
 			edges[i] = graphEdgePlanForTraversal(gep)
-			if gep.EdgeKind != 0 {
-				edges[i].KindSet.Set(gep.EdgeKind)
-			}
+			edges[i].KindSet = gep.KindSet()
 		}
 		for _, anchorID := range anchors {
 			start, err := e.lookupNodeIDInContext(ctx, col.name, anchorID)
@@ -4709,6 +4702,14 @@ func (e *Executor) executeDDL(ctx context.Context, plan *optimizer.PhysicalPlan)
 			opts = append(opts, WithPrimaryKeyColumns(primaryKeyColumns...))
 			if plan.DDLPrimaryKeyConstraint != "" {
 				opts = append(opts, WithNamedUniqueConstraint(plan.DDLPrimaryKeyConstraint, primaryKeyColumns...))
+			}
+		}
+		if len(plan.DDLUniqueConstraints) > 0 {
+			for _, uc := range plan.DDLUniqueConstraints {
+				if err := validateDDLUniqueColumns(plan.DDLTableName, uc, plan.DDLColumns); err != nil {
+					return nil, err
+				}
+				opts = append(opts, WithNamedUniqueConstraint(uc.Name, uc.Columns...))
 			}
 		}
 		if len(schema) > 0 {
@@ -8770,10 +8771,7 @@ func (e *Executor) executeGraphJoinEpoch(ctx context.Context, plan *optimizer.Ph
 				maxHops = 1 << 20
 			}
 		}
-		graphEdges[i] = graph.EdgePlan{Dir: gep.Direction, Min: minHops, Max: maxHops, Weight: gep.Weight, Predicate: gep.Predicate}
-		if gep.EdgeKind != 0 {
-			graphEdges[i].KindSet.Set(gep.EdgeKind)
-		}
+		graphEdges[i] = graph.EdgePlan{Dir: gep.Direction, Min: minHops, Max: maxHops, Weight: gep.Weight, Predicate: gep.Predicate, KindSet: gep.KindSet()}
 	}
 
 	lastBand := len(graphEdges) - 1

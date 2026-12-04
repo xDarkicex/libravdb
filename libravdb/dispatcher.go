@@ -326,10 +326,7 @@ func (e *Executor) materializeGraphCandidateIDs(ctx context.Context, plan *optim
 				maxHops = 1 << 20
 			}
 		}
-		edges[i] = EdgePlan{Dir: gep.Direction, Min: minHops, Max: maxHops, Weight: gep.Weight, Predicate: gep.Predicate}
-		if gep.EdgeKind != 0 {
-			edges[i].KindSet.Set(gep.EdgeKind)
-		}
+		edges[i] = EdgePlan{Dir: gep.Direction, Min: minHops, Max: maxHops, Weight: gep.Weight, Predicate: gep.Predicate, KindSet: gep.KindSet()}
 	}
 
 	matchedNodes := make(map[uint64]struct{})
@@ -1111,10 +1108,7 @@ func (e *Executor) materializeGraphCandidateIDsEpoch(ctx context.Context, plan *
 				maxHops = 1 << 20
 			}
 		}
-		edges[i] = graph.EdgePlan{Dir: gep.Direction, Min: minHops, Max: maxHops, Weight: gep.Weight, Predicate: gep.Predicate}
-		if gep.EdgeKind != 0 {
-			edges[i].KindSet.Set(gep.EdgeKind)
-		}
+		edges[i] = graph.EdgePlan{Dir: gep.Direction, Min: minHops, Max: maxHops, Weight: gep.Weight, Predicate: gep.Predicate, KindSet: gep.KindSet()}
 	}
 	matchedNodes := make(map[uint64]struct{})
 	lastBand := len(edges) - 1
