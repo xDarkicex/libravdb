@@ -97,6 +97,12 @@ func (e *Engine) reloadReplacementLocked() error {
 	e.indexProvider = nil
 	err := e.openExisting()
 	e.indexProvider = provider
+	if err == nil {
+		err = syncDatabaseParent(e.path)
+		if err != nil {
+			err = fmt.Errorf("sync replacement directory: %w", err)
+		}
+	}
 	if catalogDirty {
 		e.catalogData, e.catalogDirty = pendingCatalog, true
 		e.dirty = true

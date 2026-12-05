@@ -1833,7 +1833,7 @@ func TestNewSyncsParentDirectory(t *testing.T) {
 	}
 }
 
-func TestCompactParentSyncFailureKeepsEngineUsable(t *testing.T) {
+func TestCompactParentSyncFailureRequiresReopen(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "compact-sync-failure.libravdb")
 	engineIface, err := New(path)
 	if err != nil {
@@ -1857,9 +1857,9 @@ func TestCompactParentSyncFailureKeepsEngineUsable(t *testing.T) {
 	if engine.CompactionErrors() != 1 {
 		t.Fatalf("compaction errors = %d, want 1", engine.CompactionErrors())
 	}
-	if _, err := engine.CreateCollection("still-usable", &storage.CollectionConfig{Dimension: 2}); err != nil {
+	if _, err := engine.CreateCollection("still-usable", &storage.CollectionConfig{Dimension: 2}); !errors.Is(err, errRecoveryRequired) {
 		engine.Close()
-		t.Fatalf("engine unusable after directory sync failure: %v", err)
+		t.Fatalf("write after directory sync failure = %v, want recovery required", err)
 	}
 	if err := engine.Close(); err != nil {
 		t.Fatal(err)
@@ -1870,6 +1870,9 @@ func TestCompactParentSyncFailureKeepsEngineUsable(t *testing.T) {
 		t.Fatalf("reopen after directory sync failure: %v", err)
 	}
 	defer reopened.Close()
+	if _, err := reopened.CreateCollection("still-usable", &storage.CollectionConfig{Dimension: 2}); err != nil {
+		t.Fatalf("write after reopen: %v", err)
+	}
 	if _, err := reopened.GetCollection("still-usable"); err != nil {
 		t.Fatalf("post-failure write was not recoverable: %v", err)
 	}

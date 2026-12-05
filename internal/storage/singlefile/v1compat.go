@@ -43,7 +43,7 @@ func OpenV1(path string) (*Engine, error) {
 	engine.ctx, engine.cancel = context.WithCancel(context.Background())
 	engine.status.Store(int32(storage.StatusStarting))
 
-	header, err := engine.readHeader()
+	header, err := engine.readHeaderAllowLegacy()
 	if err != nil {
 		engine.fail(fmt.Errorf("read header: %w", err))
 		return nil, err
