@@ -2483,12 +2483,14 @@ func (o *Optimizer) lowerScoreExpr(doc *parser.QueryDoc, node parser.NodeRef, pl
 		return true, nil
 	}
 	if node.Kind == parser.NodeKindVectorFunc {
-		plan.HasScoreExpr = true
 		vf := &doc.VectorFuncs[node.ID]
-		if vec, err := resolveVectorOperand(doc, o.src, vf.VectorB, o.boundParams); err == nil {
-			plan.QueryVector = vec
-			plan.HasVectorSearch = true
+		vec, err := resolveVectorOperand(doc, o.src, vf.VectorB, o.boundParams)
+		if err != nil {
+			return false, err
 		}
+		plan.QueryVector = vec
+		plan.HasVectorSearch = true
+		plan.HasScoreExpr = true
 		return true, nil
 	}
 	return false, nil

@@ -5,7 +5,23 @@ import (
 
 	apexjson "github.com/xDarkicex/apexJSON/v2"
 	"github.com/xDarkicex/lexer"
+	"github.com/xDarkicex/lexer/parser"
 )
+
+func TestLowerScoreExprPropagatesVectorOperandError(t *testing.T) {
+	sql := "SELECT VECTOR_DISTANCE(embedding, '[invalid]') AS distance FROM docs"
+	doc := &parser.QueryDoc{}
+	if err := parser.Parse([]byte(sql), doc); err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+
+	plan := &PhysicalPlan{}
+	optimizer := &Optimizer{src: []byte(sql)}
+	_, err := optimizer.lowerScoreExpr(doc, doc.Projections[0].Expr, plan)
+	if err == nil {
+		t.Fatal("lowerScoreExpr accepted an invalid vector operand")
+	}
+}
 
 func TestParameterSetResolvesProtocolAliasesWithoutRewrite(t *testing.T) {
 	params := NewParameterSet(map[string]interface{}{
