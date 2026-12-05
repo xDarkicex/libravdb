@@ -76,7 +76,7 @@ func (e *Engine) upgradeLegacyFile(header *fileHeader) (result error) {
 	if err != nil {
 		return err
 	}
-	candidate, err := os.CreateTemp(filepath.Dir(originalPath), ".libravdb-upgrade-*")
+	candidate, err := createTempDatabaseFile(filepath.Dir(originalPath), ".libravdb-upgrade-")
 	if err != nil {
 		return fmt.Errorf("create upgrade candidate: %w", err)
 	}
@@ -115,7 +115,7 @@ func inspectLegacyUpgradeSource(original *os.File) (os.FileInfo, error) {
 	if err != nil {
 		return nil, fmt.Errorf("inspect legacy database: %w", err)
 	}
-	if err := requireSingleLink(info); err != nil {
+	if err := requireSingleLink(original, info); err != nil {
 		return nil, err
 	}
 	if err := requirePlainFileMetadata(original); err != nil {
@@ -129,7 +129,7 @@ func createCompactionFile(original *os.File, path string) (_ *os.File, result er
 	if err != nil {
 		return nil, err
 	}
-	candidate, err := os.CreateTemp(filepath.Dir(path), ".libravdb-compact-*")
+	candidate, err := createTempDatabaseFile(filepath.Dir(path), ".libravdb-compact-")
 	if err != nil {
 		return nil, fmt.Errorf("create compact candidate: %w", err)
 	}
@@ -176,7 +176,7 @@ func (e *Engine) publishUpgradeCandidate(original *os.File, originalPath, candid
 
 func armMigrationMarker(dbPath string, fileID uint64) error {
 	markerPath := migrationMarkerPath(dbPath)
-	marker, err := os.OpenFile(markerPath, os.O_RDWR|os.O_CREATE|os.O_EXCL|oNoFollow, 0600)
+	marker, err := openDatabaseFile(markerPath, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
 	if errors.Is(err, os.ErrExist) {
 		return reuseValidatedMigrationMarker(markerPath, fileID)
 	}
@@ -225,7 +225,7 @@ func precheckMigrationMarkerPath(markerPath string) (os.FileInfo, error) {
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("migration marker is not a regular file")
 	}
-	if err := verifyMarkerLinkCount(info); err != nil {
+	if err := verifyMarkerLinkCount(markerPath, info); err != nil {
 		return nil, err
 	}
 	return info, nil
@@ -235,7 +235,7 @@ func openValidatedMigrationMarker(markerPath string, fileID uint64, syncFile boo
 	if _, err := precheckMigrationMarkerPath(markerPath); err != nil {
 		return nil, err
 	}
-	marker, err := os.OpenFile(markerPath, os.O_RDONLY|oNoFollow|oNonBlock, 0)
+	marker, err := openDatabaseFile(markerPath, os.O_RDONLY|oNonBlock, 0)
 	if err != nil {
 		return nil, fmt.Errorf("open migration marker: %w", err)
 	}
@@ -277,7 +277,7 @@ func verifyMigrationMarkerOpen(marker *os.File, markerPath string) (os.FileInfo,
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("migration marker is not a regular file")
 	}
-	if err := verifyMarkerLinkCount(info); err != nil {
+	if err := verifyMarkerLinkCount(markerPath, info); err != nil {
 		return nil, err
 	}
 	pathInfo, err := os.Lstat(markerPath)
@@ -331,7 +331,7 @@ func removeMarkerIfSameFile(markerPath string, expected os.FileInfo) error {
 	if !info.Mode().IsRegular() {
 		return fmt.Errorf("migration marker is not a regular file")
 	}
-	if err := verifyMarkerLinkCount(info); err != nil {
+	if err := verifyMarkerLinkCount(markerPath, info); err != nil {
 		return err
 	}
 	if !os.SameFile(expected, info) {
@@ -360,7 +360,7 @@ func validateReplacementMetadata(original, candidate *os.File, originalPath stri
 	if err != nil {
 		return fmt.Errorf("inspect database before publication: %w", err)
 	}
-	if err := verifyUpgradeOwnership(info, candidate); err != nil {
+	if err := verifyUpgradeOwnership(original, info, candidate); err != nil {
 		return err
 	}
 	if err := verifyUpgradeExtendedAttributes(original, candidate); err != nil {
@@ -376,7 +376,7 @@ func writeUpgradeCopy(original, candidate *os.File, info os.FileInfo, header *fi
 	if err := candidate.Chmod(info.Mode().Perm()); err != nil {
 		return fmt.Errorf("preserve database permissions: %w", err)
 	}
-	if err := verifyUpgradeOwnership(info, candidate); err != nil {
+	if err := verifyUpgradeOwnership(original, info, candidate); err != nil {
 		return err
 	}
 	if err := requirePlainFileMetadata(candidate); err != nil {
@@ -397,7 +397,7 @@ func verifyUpgradePath(original *os.File, path string) error {
 	if err != nil {
 		return fmt.Errorf("inspect legacy database before upgrade: %w", err)
 	}
-	if err := requireSingleLink(info); err != nil {
+	if err := requireSingleLink(original, info); err != nil {
 		return err
 	}
 	if err := requirePlainFileMetadata(original); err != nil {
