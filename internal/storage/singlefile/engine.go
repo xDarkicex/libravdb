@@ -27,15 +27,16 @@ import (
 )
 
 const (
-	pageSize             = 4096
-	formatVersion        = uint16(2) // On-disk file layout (header page, metapage, chunk framing)
-	fileMagic            = "LIBRAVDB"
-	fileCreator          = "libravdb/2.0.0 xDarkicex" // 24 bytes — embedded in file header
-	headerMagic   uint32 = 0x4C564442
-	metaMagic     uint32 = 0x4C56444D
-	metaMagicV2   uint32 = 0x4C56444E // V2 metapage includes index persistence fields
-	metaMagicV3   uint32 = 0x4C56444F // V3 metapage includes community registry fields
-	chunkMagic    uint32 = 0x4C564443
+	pageSize               = 4096
+	formatVersion          = uint16(2) // On-disk file layout (header page, metapage, chunk framing)
+	fileMagic              = "LIBRAFDB"
+	legacyFileMagic        = "LIBRAVDB"
+	fileCreator            = "libravdb/2.0.0 xDarkicex" // 24 bytes — embedded in file header
+	headerMagic     uint32 = 0x4C564442
+	metaMagic       uint32 = 0x4C56444D
+	metaMagicV2     uint32 = 0x4C56444E // V2 metapage includes index persistence fields
+	metaMagicV3     uint32 = 0x4C56444F // V3 metapage includes community registry fields
+	chunkMagic      uint32 = 0x4C564443
 
 	chunkTypeSnapshot  = uint16(1)
 	chunkTypeWAL       = uint16(2)
@@ -229,6 +230,10 @@ type walRecord struct {
 }
 
 type persistedState struct {
+	ChangeFeedVersion      uint32                          `json:"change_feed_version,omitempty"`
+	ChangeStartLSN         uint64                          `json:"change_start_lsn,omitempty"`
+	ChangeCommits          []changeCommit                  `json:"change_commits,omitempty"`
+	ChangeRows             changeColumns                   `json:"change_rows,omitempty"`
 	Collections            map[string]*persistedCollection `json:"collections"`
 	NextCollectionID       uint64                          `json:"next_collection_id"`
 	NextGraphNodeID        uint64                          `json:"next_graph_node_id"`
@@ -491,6 +496,7 @@ type Engine struct {
 
 	// Pending commit timestamp buffers set by makeTxCommitFrame and consumed
 	// by recordPendingCommitLocked after WAL sync succeeds.
+	pendingChanges   []stagedChangeCommit
 	pendingCommitLSN uint64
 	pendingCommitTS  int64
 
@@ -780,7 +786,7 @@ func New(path string, opts ...Option) (storage.Engine, error) {
 	// Not O_APPEND: the engine writes its fixed pages with WriteAt, which the
 	// runtime refuses on an append-mode file. The append stream is serialised
 	// by the commit lock instead, which also allocates the LSNs.
-	file, err := os.OpenFile(resolved, os.O_RDWR|os.O_CREATE|oNoFollow, 0644)
+	file, err := openDatabaseFile(resolved, os.O_RDWR|os.O_CREATE, 0644)
 	if err != nil {
 		return nil, fmt.Errorf("open database file: %w", err)
 	}
@@ -800,6 +806,7 @@ func New(path string, opts ...Option) (storage.Engine, error) {
 			engine.unlockFile()
 		}
 		if !opened {
+			engine.releaseFailedOpen()
 			_ = engine.file.Close()
 		}
 	}()
@@ -817,7 +824,7 @@ func New(path string, opts ...Option) (storage.Engine, error) {
 		if _, err := file.ReadAt(buf, 0); err == nil {
 			magic := string(buf[:8])
 			version := binary.LittleEndian.Uint16(buf[8:10])
-			if magic == fileMagic && version == 1 {
+			if (magic == fileMagic || magic == legacyFileMagic) && version == 1 {
 				file.Close()
 				return nil, storage.ErrV1FormatMigrationRequired
 			}
@@ -886,7 +893,7 @@ func New(path string, opts ...Option) (storage.Engine, error) {
 		return engine, nil
 	}
 
-	if err := engine.openExisting(); err != nil {
+	if err := engine.openExistingFenced(); err != nil {
 		_ = engine.walRequests.close()
 		file.Close()
 		return nil, err
@@ -898,6 +905,22 @@ func New(path string, opts ...Option) (storage.Engine, error) {
 	engine.initReservedOrdinals()
 	opened = true
 	return engine, nil
+}
+
+// releaseFailedOpen frees recovery allocations when New cannot return an engine.
+func (e *Engine) releaseFailedOpen() {
+	if e.cancel != nil {
+		e.cancel()
+	}
+	if e.state != nil {
+		for _, collection := range e.state.Collections {
+			collection.freeVectorSFLs()
+		}
+	}
+	if e.reverseDir != nil {
+		e.reverseDir.close()
+		e.reverseDir = nil
+	}
 }
 
 func resolveDatabasePath(path string) (string, error) {
@@ -954,6 +977,11 @@ func (e *Engine) openExisting() error {
 		e.fail(fmt.Errorf("read header: %w", err))
 		return err
 	}
+	return e.openExistingWithHeader(header)
+}
+
+func (e *Engine) openExistingWithHeader(header *fileHeader) error {
+	e.status.Store(int32(storage.StatusStarting))
 	e.fileID = header.FileID
 
 	chosen, err := e.selectRecoveryCandidate()
@@ -965,6 +993,10 @@ func (e *Engine) openExisting() error {
 	e.activeMetaPage = metaPageNumber(chosen.meta)
 	e.lastLSN.Store(chosen.meta.LastAppliedLSN)
 	e.state = chosen.state
+	if e.state.ChangeFeedVersion == 0 {
+		e.state.ChangeFeedVersion = 1
+		e.state.ChangeStartLSN = chosen.meta.LastAppliedLSN
+	}
 	if e.state.EdgeKinds == nil {
 		e.state.EdgeKinds = make(map[string]uint8)
 	}
@@ -1548,13 +1580,24 @@ func encodeMeta(meta *metaPage, buf []byte) []byte {
 }
 
 func (e *Engine) readHeader() (*fileHeader, error) {
+	header, err := e.readHeaderAllowLegacy()
+	if err != nil {
+		return nil, err
+	}
+	if string(header.Magic[:]) != fileMagic {
+		return nil, fmt.Errorf("legacy database requires fenced upgrade")
+	}
+	return header, nil
+}
+
+func (e *Engine) readHeaderAllowLegacy() (*fileHeader, error) {
 	bufPtr := pagePool.Get().(*[]byte)
 	buf := *bufPtr
 	defer pagePool.Put(bufPtr)
 	if _, err := e.file.ReadAt(buf, 0); err != nil {
 		return nil, fmt.Errorf("read header: %w", err)
 	}
-	if string(buf[:8]) != fileMagic {
+	if string(buf[:8]) != fileMagic && string(buf[:8]) != legacyFileMagic {
 		return nil, fmt.Errorf("invalid database file magic")
 	}
 	version := binary.LittleEndian.Uint16(buf[8:10])
@@ -2131,6 +2174,9 @@ func (e *Engine) applyCommittedFrames(
 	deltaProvider IncrementalIndexRecoveryProvider,
 ) error {
 	commitLSN := frames[len(frames)-1].Header.LSN
+	if err := e.replayChanges(frames); err != nil {
+		return err
+	}
 	for _, record := range frames {
 		switch record.Header.RecordType {
 		case recordTypeGraphIDReserve:
@@ -3311,6 +3357,9 @@ func (e *Engine) AppendGraphLabel(ctx context.Context, nodeID uint64, label stri
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
+	if err := e.writesAvailable(); err != nil {
+		return err
+	}
 	if err := e.beginCommit(); err != nil {
 		return err
 	}
@@ -3318,9 +3367,6 @@ func (e *Engine) AppendGraphLabel(ctx context.Context, nodeID uint64, label stri
 
 	if label == "" {
 		return fmt.Errorf("graph label must not be empty")
-	}
-	if err := e.writesAvailable(); err != nil {
-		return err
 	}
 	txID, beginLSN := e.nextTxID(), e.nextLSN()
 	opLSN, commitLSN := e.nextLSN(), e.nextLSN()
@@ -3383,6 +3429,9 @@ func (e *Engine) CreateEdgeKindDefinition(name string, kind uint8, undirected bo
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
+	if err := e.writesAvailable(); err != nil {
+		return err
+	}
 	if err := e.beginCommit(); err != nil {
 		return err
 	}
@@ -3393,9 +3442,6 @@ func (e *Engine) CreateEdgeKindDefinition(name string, kind uint8, undirected bo
 	}
 	if kind == 0 {
 		return fmt.Errorf("edge type kind 0 is reserved")
-	}
-	if err := e.writesAvailable(); err != nil {
-		return err
 	}
 	if existing, ok := e.state.EdgeKinds[name]; ok {
 		if existing == kind {
@@ -3861,7 +3907,13 @@ func (e *Engine) checkpointLocked() error {
 }
 
 func captureState(e *Engine) *persistedState {
+	frozenRows := e.state.ChangeRows.snapshot()
+	e.state.ChangeRows = frozenRows
 	cloned := &persistedState{
+		ChangeFeedVersion:      e.state.ChangeFeedVersion,
+		ChangeStartLSN:         e.state.ChangeStartLSN,
+		ChangeCommits:          append([]changeCommit(nil), e.state.ChangeCommits...),
+		ChangeRows:             frozenRows,
 		NextCollectionID:       e.state.NextCollectionID,
 		NextGraphNodeID:        e.state.NextGraphNodeID,
 		TombstonedGraphNodeIDs: append([]uint64(nil), e.state.TombstonedGraphNodeIDs...),
@@ -4310,11 +4362,11 @@ func (e *Engine) compactFileLocked() error {
 		return fmt.Errorf("compact: preserve graph WAL: %w", err)
 	}
 
-	tmpPath := e.path + ".compact"
-	tmpFile, err := os.OpenFile(tmpPath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0644)
+	tmpFile, err := createCompactionFile(e.file, e.path)
 	if err != nil {
 		return fmt.Errorf("compact: create temp file: %w", err)
 	}
+	tmpPath := tmpFile.Name()
 	ok := false
 	defer func() {
 		if !ok {
@@ -4445,6 +4497,9 @@ func (e *Engine) compactFileLocked() error {
 	}
 
 	// ── Fsync before rename ───────────────────────────────────────────────
+	if err := validateReplacementMetadata(e.file, tmpFile, e.path); err != nil {
+		return fmt.Errorf("compact: validate replacement: %w", err)
+	}
 	if err := tmpFile.Sync(); err != nil {
 		return fmt.Errorf("compact: sync: %w", err)
 	}
@@ -4453,6 +4508,9 @@ func (e *Engine) compactFileLocked() error {
 	if err := e.replaceLocked(tmpPath, tmpFile); err != nil {
 		return fmt.Errorf("compact: replace: %w", err)
 	}
+	// The candidate is now the live descriptor. Never let failure cleanup
+	// close it after publication.
+	ok = true
 	newFile := tmpFile
 
 	// ── Reset bookkeeping to match the compacted file ─────────────────────
@@ -4461,6 +4519,7 @@ func (e *Engine) compactFileLocked() error {
 	e.walReplayStart = int64(3 * pageSize)
 	stat, err := newFile.Stat()
 	if err != nil {
+		e.disableWrites()
 		return err
 	}
 	e.walAppliedOffset = stat.Size()
@@ -4470,8 +4529,8 @@ func (e *Engine) compactFileLocked() error {
 	e.dirtyOps = 0
 	e.checkpoints++
 
-	ok = true
 	if err := syncDatabaseParent(e.path); err != nil {
+		e.disableWrites()
 		return fmt.Errorf("compact: sync parent directory: %w", err)
 	}
 	return nil
@@ -4612,6 +4671,10 @@ func (e *Engine) appendTransactionLocked(records []walRecord) (uint64, error) {
 	if n != len(buf) {
 		return written, &ambiguousWriteError{n: n, err: fmt.Errorf("short write: wrote %d of %d bytes", n, len(buf))}
 	}
+	if err := e.stageChanges(records); err != nil {
+		e.disableWrites()
+		return written, err
+	}
 	e.walTransactions++
 	e.walBytes += written
 	// The append lock is held, so the bytes just written are ours and the
@@ -4748,13 +4811,19 @@ func (e *Engine) makeTxCommitFrame(commitLSN, txID, prevLSN uint64) walRecord {
 	}
 	e.pendingCommitTS = now
 	e.pendingCommitLSN = commitLSN
-	payload := encodeTxCommitPayload(txCommitPayload{Timestamp: now})
+	payload := encodeTxCommitPayload(txCommitPayload{Timestamp: now, Nonce: changeNonce()})
 	return newFrame(recordTypeTxCommit, commitLSN, txID, prevLSN, payload)
 }
 
 // recordPendingCommitLocked publishes the buffered commit timestamp to the
 // in-memory catalog. Must be called after syncWALLocked succeeds.
 func (e *Engine) recordPendingCommitLocked() {
+	for _, commit := range e.pendingChanges {
+		e.publishChanges(commit)
+		e.recordCommitLocked(commit.LSN, commit.Timestamp)
+	}
+	clear(e.pendingChanges)
+	e.pendingChanges = e.pendingChanges[:0]
 	if e.pendingCommitLSN != 0 {
 		e.recordCommitLocked(e.pendingCommitLSN, e.pendingCommitTS)
 		e.pendingCommitLSN = 0
@@ -4899,14 +4968,14 @@ func (e *Engine) createCollection(name string, config storage.CollectionConfig) 
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
+	if err := e.writesAvailable(); err != nil {
+		return err
+	}
 	if err := e.beginCommit(); err != nil {
 		return err
 	}
 	defer e.endCommit()
 
-	if err := e.writesAvailable(); err != nil {
-		return err
-	}
 	if e.closed.Load() {
 		return fmt.Errorf("database is closed")
 	}

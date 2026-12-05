@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
-	"syscall"
 	"testing"
 
 	"github.com/xDarkicex/libravdb/internal/index"
@@ -69,11 +68,11 @@ func TestCompactionLocksBothInodesAcrossReplacement(t *testing.T) {
 	t.Cleanup(func() { replaceDatabaseFile = original })
 	replaceDatabaseFile = func(src, dst string) error {
 		for _, path := range []string{src, dst} {
-			observer, err := os.OpenFile(path, os.O_RDWR, 0)
+			observer, err := openDatabaseFile(path, os.O_RDWR, 0)
 			if err != nil {
 				return err
 			}
-			err = syscall.Flock(int(observer.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+			err = tryLockFileExclusive(observer)
 			observer.Close()
 			if err == nil {
 				t.Errorf("inode %s was not locked during replacement", path)
@@ -288,7 +287,7 @@ func TestConsumerLockFileDoesNotBlockDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer consumer.Close()
-	if err := syscall.Flock(int(consumer.Fd()), syscall.LOCK_EX); err != nil {
+	if err := lockFileExclusive(consumer); err != nil {
 		t.Fatal(err)
 	}
 	e := coordinationEngine(t, path)

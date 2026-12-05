@@ -8,7 +8,6 @@ import (
 	"io"
 	"log"
 	"os"
-	"syscall"
 
 	"github.com/xDarkicex/libravdb/internal/index"
 )
@@ -42,7 +41,7 @@ import (
 // named by the database path. A waiter on an old inode retries on the replacement.
 func (e *Engine) lockFile() error {
 	for {
-		if err := syscall.Flock(int(e.file.Fd()), syscall.LOCK_EX); err != nil {
+		if err := lockFileExclusive(e.file); err != nil {
 			return fmt.Errorf("lock store file: %w", err)
 		}
 		held, err := e.file.Stat()
@@ -59,7 +58,7 @@ func (e *Engine) lockFile() error {
 			return nil
 		}
 		e.unlockFile()
-		replacement, err := os.OpenFile(e.path, os.O_RDWR|oNoFollow, 0)
+		replacement, err := openDatabaseFile(e.path, os.O_RDWR, 0)
 		if err != nil {
 			return err
 		}
@@ -70,16 +69,20 @@ func (e *Engine) lockFile() error {
 	}
 }
 
-func (e *Engine) unlockFile() { _ = syscall.Flock(int(e.file.Fd()), syscall.LOCK_UN) }
+func (e *Engine) unlockFile() {
+	// Best-effort release: kernel reclaims locks on close, and callers cannot recover from unlock failure.
+	_ = unlockFileHandle(e.file)
+}
 
 // replaceLocked hands the commit lock from the original inode to the new inode.
-// Both are locked across rename. Waiters must verify path identity after flock.
+// Both are locked across rename. Waiters must verify path identity after locking.
 func (e *Engine) replaceLocked(path string, replacement *os.File) error {
-	if err := syscall.Flock(int(replacement.Fd()), syscall.LOCK_EX); err != nil {
+	if err := lockFileExclusive(replacement); err != nil {
 		return err
 	}
 	if err := replaceDatabaseFile(path, e.path); err != nil {
-		_ = syscall.Flock(int(replacement.Fd()), syscall.LOCK_UN)
+		// Best-effort unlock before caller closes and deletes the unpublished replacement.
+		_ = unlockFileHandle(replacement)
 		return err
 	}
 	old := e.file
@@ -88,7 +91,23 @@ func (e *Engine) replaceLocked(path string, replacement *os.File) error {
 	return nil
 }
 
+func freeStateVectorSlabs(state *persistedState) {
+	if state == nil {
+		return
+	}
+	for _, col := range state.Collections {
+		col.freeVectorSFLs()
+	}
+}
+
 func (e *Engine) reloadReplacementLocked() error {
+	if err := e.writesAvailable(); err != nil {
+		return err
+	}
+	if err := syncDatabaseParent(e.path); err != nil {
+		e.disableWrites()
+		return fmt.Errorf("sync replacement directory: %w", err)
+	}
 	old := e.state
 	pendingCatalog, catalogDirty := e.catalogData, e.catalogDirty
 	// Live recovery must not rebuild through a provider callback that re-enters
@@ -102,13 +121,25 @@ func (e *Engine) reloadReplacementLocked() error {
 		e.dirty = true
 	}
 	if err != nil {
-		e.disableWrites()
+		e.failReplacementReloadLocked(old)
 		return err
 	}
 	if err := e.refreshReplacementIndexesLocked(old); err != nil {
-		e.disableWrites()
+		e.failReplacementReloadLocked(old)
 		return err
 	}
+	e.finishReplacementReloadLocked(old)
+	return nil
+}
+
+func (e *Engine) failReplacementReloadLocked(old *persistedState) {
+	if e.state != old {
+		freeStateVectorSlabs(old)
+	}
+	e.disableWrites()
+}
+
+func (e *Engine) finishReplacementReloadLocked(old *persistedState) {
 	e.initReservedOrdinals()
 	for name, col := range old.Collections {
 		if next := col.reservedNextOrdinal.Load(); next > 0 {
@@ -118,7 +149,6 @@ func (e *Engine) reloadReplacementLocked() error {
 	}
 	e.refreshPending = nil
 	e.fileChanged = false
-	return nil
 }
 
 // refreshReplacementIndexesLocked reconciles live indexes with records folded
@@ -245,7 +275,7 @@ func (e *Engine) endCommit() {
 func (e *Engine) refreshIfBehind() error {
 	e.mu.RLock()
 	stat, err := e.file.Stat()
-	behind := err == nil && stat.Size() != e.walAppliedOffset
+	behind := err == nil && (e.fileChanged || stat.Size() != e.walAppliedOffset)
 	if err == nil {
 		current, pathErr := os.Stat(e.path)
 		if pathErr != nil {
