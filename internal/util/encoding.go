@@ -486,11 +486,20 @@ func (dec *BinaryDecoder) ReadBytes() ([]byte, error) {
 }
 
 func (dec *BinaryDecoder) ReadString() (string, error) {
-	value, err := dec.ReadBytes()
+	size, err := dec.ReadUint32()
 	if err != nil {
 		return "", err
 	}
-	return string(value), nil
+	if size > MaxStringLen {
+		return "", fmt.Errorf("string/bytes size %d exceeds limit %d", size, MaxStringLen)
+	}
+	if dec.Off+int(size) > len(dec.Data) {
+		return "", fmt.Errorf("unexpected end of data")
+	}
+	// Converting directly makes the one owned copy required by the caller.
+	value := string(dec.Data[dec.Off : dec.Off+int(size)])
+	dec.Off += int(size)
+	return value, nil
 }
 
 func (dec *BinaryDecoder) ReadVector() ([]float32, error) {
