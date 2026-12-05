@@ -43,12 +43,12 @@ func decodeChangeRecord(frame walRecord) (changeMutation, error) {
 	if version < 1 || version > codecVersion {
 		return m, fmt.Errorf("unsupported change payload %d", version)
 	}
-	collection, err := dec.ReadString()
+	collection, err := readOwnedString(dec)
 	if err != nil {
 		return m, err
 	}
-	id, err := dec.ReadString()
-	// ReadString returns owned strings, so they outlive the pooled WAL payload.
+	id, err := readOwnedString(dec)
+	// readOwnedString returns owned strings, so they outlive the pooled WAL payload.
 	m.Collection, m.ID = collection, id
 	if frame.Header.RecordType == recordTypeRecordDelete {
 		m.Operation = "record_delete"
@@ -81,13 +81,13 @@ func decodeChangeCatalog(frame walRecord) (changeMutation, error) {
 		return m, nil
 	}
 }
-func appendChange(rows *storage.ChangeRows, commit changeCommit, offset uint32) {
-	m := commit.Rows.at(offset)
+func appendChange(rows *storage.ChangeRows, slab changeColumns, commit changeCommit, offset uint32) {
+	m := slab.at(commit.RowStart + offset)
 	rows.BeforeLSNs = append(rows.BeforeLSNs, commit.BeforeLSN)
 	rows.CommitLSNs = append(rows.CommitLSNs, commit.LSN)
 	rows.MutationLSNs = append(rows.MutationLSNs, m.LSN)
 	rows.Positions = append(rows.Positions, offset)
-	rows.TransactionSizes = append(rows.TransactionSizes, uint32(len(commit.Rows.Operations)))
+	rows.TransactionSizes = append(rows.TransactionSizes, commit.RowCount)
 	rows.Operations = append(rows.Operations, m.Operation)
 	rows.Collections = append(rows.Collections, m.Collection)
 	rows.RecordIDs = append(rows.RecordIDs, m.ID)
@@ -111,6 +111,27 @@ func (rows *changeColumns) append(m changeMutation) {
 	rows.IDs = append(rows.IDs, m.ID)
 	rows.Operations = append(rows.Operations, m.Operation)
 	rows.Kinds = append(rows.Kinds, m.Kind)
+}
+
+func (rows *changeColumns) appendMutations(mutations []changeMutation) {
+	for _, m := range mutations {
+		rows.append(m)
+	}
+}
+
+func (rows changeColumns) clone() changeColumns {
+	if len(rows.Operations) == 0 {
+		return changeColumns{}
+	}
+	return changeColumns{
+		LSNs:        append([]uint64(nil), rows.LSNs...),
+		Sources:     append([]uint64(nil), rows.Sources...),
+		Targets:     append([]uint64(nil), rows.Targets...),
+		Collections: append([]string(nil), rows.Collections...),
+		IDs:         append([]string(nil), rows.IDs...),
+		Operations:  append([]string(nil), rows.Operations...),
+		Kinds:       append([]uint8(nil), rows.Kinds...),
+	}
 }
 func (rows changeColumns) at(i uint32) changeMutation {
 	return changeMutation{LSN: rows.LSNs[i], Source: rows.Sources[i], Target: rows.Targets[i], Collection: rows.Collections[i], ID: rows.IDs[i], Operation: rows.Operations[i], Kind: rows.Kinds[i]}

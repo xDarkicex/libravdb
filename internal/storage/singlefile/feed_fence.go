@@ -58,7 +58,7 @@ func (e *Engine) openExistingFenced() error {
 		return err
 	}
 	if string(header.Magic[:]) == fileMagic {
-		if err := e.openExisting(); err != nil {
+		if err := e.openExistingWithHeader(header); err != nil {
 			return err
 		}
 		if err := e.writesAvailable(); err != nil {
