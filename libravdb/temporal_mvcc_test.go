@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"testing"
 	"time"
+
+	"github.com/xDarkicex/libravdb/internal/testutil"
 )
 
 // TestMVCC_InsertUpdateDelete verifies visibility across the full lifecycle.
@@ -13,7 +15,7 @@ func TestMVCC_InsertUpdateDelete(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	col, err := db.CreateCollection(context.Background(), "c", WithDimension(3))
 	if err != nil {
@@ -103,7 +105,7 @@ func TestMVCC_CurrentReadUnaffected(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	col, err := db.CreateCollection(context.Background(), "c", WithDimension(3))
 	if err != nil {
@@ -151,7 +153,7 @@ func TestMVCC_SurvivesReopen(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Reopen: %v", err)
 	}
-	defer db2.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db2.Drop(context.Background())) }()
 
 	col2, err := db2.GetCollection("c")
 	if err != nil {
@@ -175,7 +177,7 @@ func TestMVCC_BeforeFirstCommit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	col, err := db.CreateCollection(context.Background(), "c", WithDimension(3))
 	if err != nil {
@@ -201,7 +203,7 @@ func TestMVCC_ListVisibleAtLSN(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	col, err := db.CreateCollection(context.Background(), "c", WithDimension(3))
 	if err != nil {

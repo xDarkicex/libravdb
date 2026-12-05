@@ -7,7 +7,7 @@ import (
 
 // workerPool manages a pool of workers for concurrent batch processing
 type workerPool struct {
-	jobs     chan func() error
+	jobs     chan func()
 	wg       sync.WaitGroup
 	submitWg sync.WaitGroup
 	workers  int
@@ -23,7 +23,7 @@ func newWorkerPool(workers int) *workerPool {
 
 	pool := &workerPool{
 		workers: workers,
-		jobs:    make(chan func() error, workers*2), // Buffer to prevent blocking
+		jobs:    make(chan func(), workers*2), // Buffer to prevent blocking
 	}
 
 	// Start workers
@@ -40,12 +40,12 @@ func (p *workerPool) worker() {
 	defer p.wg.Done()
 
 	for job := range p.jobs {
-		job() // Ignore errors for now, handle them in the job itself
+		job()
 	}
 }
 
 // submit submits a job to the worker pool
-func (p *workerPool) submit(job func() error) {
+func (p *workerPool) submit(job func()) {
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()

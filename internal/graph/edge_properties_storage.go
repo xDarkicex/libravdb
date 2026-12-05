@@ -165,39 +165,6 @@ func (g *graphStore) propertyBytes(ref uint64) ([]byte, error) {
 	return g.readPropertyStream(root, offset+4, int(length))
 }
 
-func (g *graphStore) clonePropertyChain(root uint32, pool *memory.ShardedFreeList, shard int) (uint32, error) {
-	if root == 0 {
-		return 0, nil
-	}
-	old := g.propertyReg.Get(root)
-	if old == nil {
-		return 0, fmt.Errorf("missing edge property root page %d", root)
-	}
-	var newRoot, previous uint32
-	for old != nil {
-		page, id, err := g.newPropertyPage(pool, shard)
-		if err != nil {
-			return 0, err
-		}
-		*page = *old
-		page.Next = 0
-		if newRoot == 0 {
-			newRoot = id
-		} else if prev := g.propertyReg.Get(previous); prev != nil {
-			prev.Next = id
-		}
-		previous = id
-		if old.Next == 0 {
-			break
-		}
-		old = g.propertyReg.Get(old.Next)
-		if old == nil {
-			return 0, fmt.Errorf("missing edge property overflow page")
-		}
-	}
-	return newRoot, nil
-}
-
 func (g *graphStore) retirePropertyChain(root uint32) error {
 	for root != 0 {
 		page := g.propertyReg.Get(root)
@@ -216,40 +183,4 @@ func (g *graphStore) retirePropertyChain(root uint32) error {
 		root = next
 	}
 	return nil
-}
-
-func (g *graphStore) rewritePropertyRefs(head *EdgeTablePage, oldRoot, newRoot uint32) {
-	if oldRoot == 0 || oldRoot == newRoot {
-		return
-	}
-	remaining := head.Header.Count
-	page := head
-	for page != nil && remaining > 0 {
-		count := remaining
-		if count > EdgePageCapacity {
-			count = EdgePageCapacity
-		}
-		inline := count
-		if inline > EdgePageInlineCapacity {
-			inline = EdgePageInlineCapacity
-		}
-		for i := 0; i < int(inline); i++ {
-			if propertyRefRoot(page.Inline[i].PropertyRef) == oldRoot {
-				page.Inline[i].PropertyRef = makePropertyRef(newRoot, propertyRefOffset(page.Inline[i].PropertyRef))
-			}
-		}
-		if count > EdgePageInlineCapacity {
-			extra := unsafe.Slice((*Edge)(unsafe.Pointer(&page.Padding[0])), EdgePageOverflowCapacity)
-			for i := 0; i < int(count-EdgePageInlineCapacity); i++ {
-				if propertyRefRoot(extra[i].PropertyRef) == oldRoot {
-					extra[i].PropertyRef = makePropertyRef(newRoot, propertyRefOffset(extra[i].PropertyRef))
-				}
-			}
-		}
-		remaining -= count
-		if page.Header.Overflow == 0 {
-			break
-		}
-		page = g.pageReg.Get(page.Header.Overflow)
-	}
 }

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/xDarkicex/libravdb/internal/quant"
+	"github.com/xDarkicex/libravdb/internal/testutil"
 	"github.com/xDarkicex/libravdb/internal/util"
 )
 
@@ -140,7 +141,7 @@ func buildHugeV3(t *testing.T, dim, nClusters, entriesPer int) []byte {
 	// PQ with Codebooks=2, Bits=4 → CodeSize=1 byte.
 	cfg := &quant.QuantizationConfig{Type: quant.ProductQuantization, Codebooks: 2, Bits: 4, TrainRatio: 0.5, CacheSize: 100}
 	q := quant.NewProductQuantizer()
-	q.Configure(cfg)
+	testutil.CheckError(t, q.Configure(cfg))
 	train := make([][]float32, 64)
 	for i := range train {
 		v := make([]float32, dim)

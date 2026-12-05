@@ -53,9 +53,9 @@ func (idx *Index) ComputeCommunities(ctx context.Context, budget int) (*Communit
 
 	// 2. Initialize communities: each node starts in its own community
 	nodeToComm := make([]uint32, maxNode)
-	commDeg := make(map[uint32]float64, maxNode)  // Sigma_tot
-	nodeDeg := make(map[uint32]float64, maxNode)  // k_i
-	
+	commDeg := make(map[uint32]float64, maxNode) // Sigma_tot
+	nodeDeg := make(map[uint32]float64, maxNode) // k_i
+
 	// Pre-calculate degrees to save time
 	for i := uint32(1); i < maxNode; i++ {
 		node := idx.nodes.Get(i)
@@ -114,7 +114,7 @@ func (idx *Index) ComputeCommunities(ctx context.Context, budget int) (*Communit
 			for nComm, kiIn := range neighborComms {
 				sigmaTot := commDeg[nComm]
 				dq := (kiIn / (2.0 * numEdges)) - ((sigmaTot * ki) / (4.0 * numEdges * numEdges))
-				
+
 				if dq > bestDeltaQ && dq > tau {
 					bestDeltaQ = dq
 					bestComm = nComm
@@ -135,7 +135,7 @@ func (idx *Index) ComputeCommunities(ctx context.Context, budget int) (*Communit
 	commMembers := make(map[uint32][]uint32)
 	remapped := make(map[uint32]uint32)
 	nextCommID := uint32(1)
-	
+
 	for nodeID, oldCommID := range nodeToComm {
 		if nodeID == 0 {
 			continue // Sentinel
@@ -167,7 +167,7 @@ func (idx *Index) ComputeCommunities(ctx context.Context, budget int) (*Communit
 				mean[d] += vec[d]
 			}
 		}
-		
+
 		count := float32(len(members))
 		if count == 0 {
 			continue
@@ -175,7 +175,7 @@ func (idx *Index) ComputeCommunities(ctx context.Context, budget int) (*Communit
 		for d := 0; d < idx.config.Dimension; d++ {
 			mean[d] /= count
 		}
-		
+
 		// Calculate max radius
 		var maxRadius float32
 		for _, memberID := range members {
@@ -192,7 +192,7 @@ func (idx *Index) ComputeCommunities(ctx context.Context, budget int) (*Communit
 				maxRadius = dist
 			}
 		}
-		
+
 		bounds[commID] = &CommunityBounds{
 			Mean:   mean,
 			Radius: maxRadius,
@@ -208,13 +208,13 @@ func (idx *Index) ComputeCommunities(ctx context.Context, budget int) (*Communit
 // Serialize encodes the CommunityRegistry into a binary format.
 func (c *CommunityRegistry) Serialize() ([]byte, error) {
 	var buf bytes.Buffer
-	
+
 	// Magic bytes and version
 	buf.Write([]byte("LIBRACMM"))
 	if err := binary.Write(&buf, binary.LittleEndian, uint32(1)); err != nil {
 		return nil, err
 	}
-	
+
 	// Write lengths
 	if err := binary.Write(&buf, binary.LittleEndian, uint32(len(c.Bounds))); err != nil {
 		return nil, err
@@ -222,7 +222,7 @@ func (c *CommunityRegistry) Serialize() ([]byte, error) {
 	if err := binary.Write(&buf, binary.LittleEndian, uint32(len(c.NodeToComm))); err != nil {
 		return nil, err
 	}
-	
+
 	// Write Bounds map
 	for commID, bounds := range c.Bounds {
 		if err := binary.Write(&buf, binary.LittleEndian, commID); err != nil {
@@ -238,19 +238,19 @@ func (c *CommunityRegistry) Serialize() ([]byte, error) {
 			return nil, err
 		}
 	}
-	
+
 	// Write NodeToComm
 	if err := binary.Write(&buf, binary.LittleEndian, c.NodeToComm); err != nil {
 		return nil, err
 	}
-	
+
 	return buf.Bytes(), nil
 }
 
 // DeserializeCommunityRegistry decodes a CommunityRegistry from binary format.
 func DeserializeCommunityRegistry(data []byte) (*CommunityRegistry, error) {
 	buf := bytes.NewReader(data)
-	
+
 	magic := make([]byte, 8)
 	if _, err := io.ReadFull(buf, magic); err != nil {
 		return nil, fmt.Errorf("failed to read magic bytes: %w", err)
@@ -258,7 +258,7 @@ func DeserializeCommunityRegistry(data []byte) (*CommunityRegistry, error) {
 	if string(magic) != "LIBRACMM" {
 		return nil, fmt.Errorf("invalid magic bytes: expected LIBRACMM, got %s", magic)
 	}
-	
+
 	var version uint32
 	if err := binary.Read(buf, binary.LittleEndian, &version); err != nil {
 		return nil, err
@@ -266,7 +266,7 @@ func DeserializeCommunityRegistry(data []byte) (*CommunityRegistry, error) {
 	if version != 1 {
 		return nil, fmt.Errorf("unsupported community registry version: %d", version)
 	}
-	
+
 	var boundsLen, nodeToCommLen uint32
 	if err := binary.Read(buf, binary.LittleEndian, &boundsLen); err != nil {
 		return nil, err
@@ -274,40 +274,40 @@ func DeserializeCommunityRegistry(data []byte) (*CommunityRegistry, error) {
 	if err := binary.Read(buf, binary.LittleEndian, &nodeToCommLen); err != nil {
 		return nil, err
 	}
-	
+
 	bounds := make(map[uint32]*CommunityBounds, boundsLen)
 	for i := uint32(0); i < boundsLen; i++ {
 		var commID uint32
 		if err := binary.Read(buf, binary.LittleEndian, &commID); err != nil {
 			return nil, err
 		}
-		
+
 		var meanLen uint32
 		if err := binary.Read(buf, binary.LittleEndian, &meanLen); err != nil {
 			return nil, err
 		}
-		
+
 		mean := make([]float32, meanLen)
 		if err := binary.Read(buf, binary.LittleEndian, &mean); err != nil {
 			return nil, err
 		}
-		
+
 		var radius float32
 		if err := binary.Read(buf, binary.LittleEndian, &radius); err != nil {
 			return nil, err
 		}
-		
+
 		bounds[commID] = &CommunityBounds{
 			Mean:   mean,
 			Radius: radius,
 		}
 	}
-	
+
 	nodeToComm := make([]uint32, nodeToCommLen)
 	if err := binary.Read(buf, binary.LittleEndian, &nodeToComm); err != nil {
 		return nil, err
 	}
-	
+
 	return &CommunityRegistry{
 		Bounds:     bounds,
 		NodeToComm: nodeToComm,

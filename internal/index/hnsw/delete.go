@@ -212,13 +212,6 @@ func (h *Index) removeConnection(fromID, toID uint32, level int) {
 	}
 }
 
-// deleteBacklink is now integrated into removeConnection,
-// keeping it as a no-op just in case it's called elsewhere,
-// though it shouldn't be needed if bidirectional removal is always synchronized.
-func (h *Index) deleteBacklink(fromID, toID uint32, level int) {
-	// Handled by removeConnection directly now to avoid deadlocks.
-}
-
 // reconnectNeighborsOptimized attempts to reconnect neighbors with precomputed distances
 func (h *Index) reconnectNeighborsOptimized(ctx context.Context, neighbors []uint32, level int, deletedNode *Node) error {
 	if len(neighbors) < 2 {

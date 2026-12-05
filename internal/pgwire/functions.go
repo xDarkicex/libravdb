@@ -355,13 +355,6 @@ func handleSystemFunction(sql string, db *libravdb.Database) (*libravdb.SearchRe
 	}, columns, true
 }
 
-// handleInformationSchema returns empty results for information_schema queries.
-// information_schema is not supported; ORMs that encounter an empty result set
-// typically fall back to pg_catalog introspection, which is fully supported.
-func handleInformationSchema(sql string) (*libravdb.SearchResults, []ColumnMeta, bool) {
-	return handleInformationSchemaWithParams(sql, nil, nil)
-}
-
 func handleInformationSchemaWithParams(sql string, db *libravdb.Database, params *optimizer.ParameterSet) (*libravdb.SearchResults, []ColumnMeta, bool) {
 	upper := strings.ToUpper(sql)
 	switch {
@@ -1389,18 +1382,6 @@ func columnOIDs(columns []ColumnMeta) []uint16 {
 		oids[i] = uint16(columns[i].TypeOID)
 	}
 	return oids
-}
-
-// containsFunc checks if a function call appears in the SQL (case-insensitive).
-func containsFunc(sql, fn string) bool {
-	// Strip whitespace for matching
-	clean := strings.Map(func(r rune) rune {
-		if r == ' ' || r == '\t' || r == '\n' {
-			return -1
-		}
-		return r
-	}, sql)
-	return strings.Contains(strings.ToUpper(clean), fn)
 }
 
 func standaloneSystemFunction(sql, fn string) bool {

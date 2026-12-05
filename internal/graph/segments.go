@@ -2,6 +2,7 @@ package graph
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"math"
@@ -174,7 +175,7 @@ func (g *graphStore) FlushToSegment(path string) error {
 }
 
 // LoadFromSegment mmaps a segment file and populates the graph, then triggers WAL replay.
-func (g *graphStore) LoadFromSegment(path string) error {
+func (g *graphStore) LoadFromSegment(path string) (retErr error) {
 	f, err := os.Open(path)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -197,7 +198,11 @@ func (g *graphStore) LoadFromSegment(path string) error {
 	if err != nil {
 		return fmt.Errorf("mmap failed: %w", err)
 	}
-	defer memory.Munmap(data)
+	defer func() {
+		if err := memory.Munmap(data); err != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("unmap segment: %w", err))
+		}
+	}()
 
 	header, err := DeserializeSegmentHeader(data)
 	if err != nil {

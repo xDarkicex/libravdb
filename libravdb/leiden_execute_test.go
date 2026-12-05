@@ -8,6 +8,7 @@ import (
 
 	"github.com/xDarkicex/lexer/parser"
 	"github.com/xDarkicex/libravdb/internal/graph"
+	"github.com/xDarkicex/libravdb/internal/testutil"
 )
 
 // =============================================================================
@@ -15,6 +16,7 @@ import (
 // =============================================================================
 
 type execHarness struct {
+	t   testing.TB
 	db  *Database
 	gr  Graph
 	col *Collection
@@ -26,7 +28,7 @@ func newExecHarness(t *testing.T) *execHarness {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	t.Cleanup(func() { db.Drop(context.Background()) })
+	t.Cleanup(func() { testutil.CheckError(t, db.Drop(context.Background())) })
 
 	gr, err := NewGraph(GraphConfig{})
 	if err != nil {
@@ -39,12 +41,13 @@ func newExecHarness(t *testing.T) *execHarness {
 		t.Fatalf("CreateCollection: %v", err)
 	}
 
-	return &execHarness{db: db, gr: gr, col: col}
+	return &execHarness{t: t, db: db, gr: gr, col: col}
 }
 
 func (h *execHarness) insert(id string) uint64 {
-	h.col.Insert(context.Background(), id, []float32{1, 0, 0}, nil)
-	nid, _ := h.db.GetNodeID(context.Background(), "nodes", id)
+	testutil.CheckError(h.t, h.col.Insert(context.Background(), id, []float32{1, 0, 0}, nil))
+	nid, err := h.db.GetNodeID(context.Background(), "nodes", id)
+	testutil.CheckError(h.t, err)
 	return nid
 }
 
@@ -56,8 +59,8 @@ func (h *execHarness) insertLabeled(id, label string) uint64 {
 
 func (h *execHarness) addEdge(src, tgt uint64, kind uint8) {
 	txn := h.gr.BeginTxn()
-	txn.AddEdge(src, tgt, 1.0, kind)
-	txn.Commit(context.Background())
+	testutil.CheckError(h.t, txn.AddEdge(src, tgt, 1.0, kind))
+	testutil.CheckError(h.t, txn.Commit(context.Background()))
 }
 
 func (h *execHarness) bindAndExecute(t *testing.T, epoch *EpochTx, edgeKind string, kind uint8, minHops, maxHops int, dir LeidenMatchDirection) *LeidenExecutionResult {
@@ -124,7 +127,7 @@ func TestLeidenExecute_Basic(t *testing.T) {
 	h.addEdge(s2, t1, 10)
 
 	epoch, _ := h.db.BeginEpochTx(context.Background())
-	defer epoch.Rollback(context.Background())
+	defer func() { testutil.CheckError(t, epoch.Rollback(context.Background())) }()
 
 	result := h.bindAndExecute(t, epoch, "LINK", 10, 1, 1, LeidenMatchOutbound)
 
@@ -187,7 +190,7 @@ func TestLeidenExecute_SnapshotIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BeginEpochTxAt: %v", err)
 	}
-	defer epoch.Rollback(context.Background())
+	defer func() { testutil.CheckError(t, epoch.Rollback(context.Background())) }()
 
 	result := h.bindAndExecute(t, epoch, "LINK", 10, 1, 1, LeidenMatchOutbound)
 
@@ -216,12 +219,12 @@ func TestLeidenExecute_StagedOverlay(t *testing.T) {
 	s1 := h.insertLabeled("s1", "seeds")
 
 	epoch, _ := h.db.BeginEpochTx(context.Background())
-	defer epoch.Rollback(context.Background())
+	defer func() { testutil.CheckError(t, epoch.Rollback(context.Background())) }()
 
 	// Stage a record and edge.
-	epoch.Insert(context.Background(), "nodes", "staged", []float32{0, 1, 0}, nil)
+	testutil.CheckError(t, epoch.Insert(context.Background(), "nodes", "staged", []float32{0, 1, 0}, nil))
 	stagedNID, _ := epoch.LookupNodeID(context.Background(), "nodes", "staged")
-	epoch.AddGraphEdge("nodes", s1, stagedNID, 1.0, 10)
+	testutil.CheckError(t, epoch.AddGraphEdge("nodes", s1, stagedNID, 1.0, 10))
 
 	result := h.bindAndExecute(t, epoch, "LINK", 10, 1, 1, LeidenMatchOutbound)
 
@@ -258,18 +261,18 @@ func TestLeidenExecute_SavepointRollback(t *testing.T) {
 	h.addEdge(s1, base, 10)
 
 	epoch, _ := h.db.BeginEpochTx(context.Background())
-	defer epoch.Rollback(context.Background())
+	defer func() { testutil.CheckError(t, epoch.Rollback(context.Background())) }()
 
 	// Baseline execution.
 	baseline := h.bindAndExecute(t, epoch, "LINK", 10, 1, 1, LeidenMatchOutbound)
 
 	// Savepoint.
-	epoch.Savepoint("sp")
+	testutil.CheckError(t, epoch.Savepoint("sp"))
 
 	// Stage a bridge node that changes the Leiden result.
-	epoch.Insert(context.Background(), "nodes", "bridge", []float32{1, 1, 1}, nil)
+	testutil.CheckError(t, epoch.Insert(context.Background(), "nodes", "bridge", []float32{1, 1, 1}, nil))
 	bridgeNID, _ := epoch.LookupNodeID(context.Background(), "nodes", "bridge")
-	epoch.AddGraphEdge("nodes", s1, bridgeNID, 1.0, 10)
+	testutil.CheckError(t, epoch.AddGraphEdge("nodes", s1, bridgeNID, 1.0, 10))
 
 	// Execute — should see bridge.
 	branched := h.bindAndExecute(t, epoch, "LINK", 10, 1, 1, LeidenMatchOutbound)
@@ -278,7 +281,7 @@ func TestLeidenExecute_SavepointRollback(t *testing.T) {
 	}
 
 	// Rollback.
-	epoch.RollbackTo("sp")
+	testutil.CheckError(t, epoch.RollbackTo("sp"))
 
 	// Execute again — must match baseline exactly.
 	restored := h.bindAndExecute(t, epoch, "LINK", 10, 1, 1, LeidenMatchOutbound)
@@ -357,7 +360,7 @@ func TestLeidenExecute_DefensiveOwnership(t *testing.T) {
 	h.addEdge(s1, t1, 10)
 
 	epoch, _ := h.db.BeginEpochTx(context.Background())
-	defer epoch.Rollback(context.Background())
+	defer func() { testutil.CheckError(t, epoch.Rollback(context.Background())) }()
 
 	first := h.bindAndExecute(t, epoch, "LINK", 10, 1, 1, LeidenMatchOutbound)
 
@@ -392,7 +395,7 @@ func TestLeidenExecute_InvalidBoundPlans(t *testing.T) {
 	h.insertLabeled("s1", "seeds")
 
 	epoch, _ := h.db.BeginEpochTx(context.Background())
-	defer epoch.Rollback(context.Background())
+	defer func() { testutil.CheckError(t, epoch.Rollback(context.Background())) }()
 
 	// Nil bound plan.
 	_, err := epoch.ExecuteBoundLeidenMatchPlan(context.Background(), nil)
@@ -430,7 +433,7 @@ func TestLeidenExecute_InvalidBoundPlans(t *testing.T) {
 
 	// Closed epoch.
 	epoch2, _ := h.db.BeginEpochTx(context.Background())
-	epoch2.Rollback(context.Background())
+	testutil.CheckError(t, epoch2.Rollback(context.Background()))
 	_, err = epoch2.ExecuteBoundLeidenMatchPlan(context.Background(), &BoundLeidenMatchPlan{
 		Spec: LeidenMatchSpec{Collection: "nodes", SeedNodeIDs: []uint64{1}, MinHops: 0, MaxHops: 1, Direction: LeidenMatchOutbound},
 	})
@@ -441,7 +444,7 @@ func TestLeidenExecute_InvalidBoundPlans(t *testing.T) {
 
 	// Cancelled context.
 	epoch3, _ := h.db.BeginEpochTx(context.Background())
-	defer epoch3.Rollback(context.Background())
+	defer func() { testutil.CheckError(t, epoch3.Rollback(context.Background())) }()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	_, err = epoch3.ExecuteBoundLeidenMatchPlan(ctx, &BoundLeidenMatchPlan{
@@ -477,7 +480,7 @@ func TestLeidenExecute_NoMutation(t *testing.T) {
 	h.addEdge(s1, t1, 10)
 
 	epoch, _ := h.db.BeginEpochTx(context.Background())
-	defer epoch.Rollback(context.Background())
+	defer func() { testutil.CheckError(t, epoch.Rollback(context.Background())) }()
 
 	genBefore := epoch.generation
 	recordsBefore, _ := epoch.ListRecords(context.Background(), "nodes")
@@ -514,7 +517,7 @@ func TestLeidenExecute_Determinism(t *testing.T) {
 	h.addEdge(s1, t1, 10)
 
 	epoch, _ := h.db.BeginEpochTx(context.Background())
-	defer epoch.Rollback(context.Background())
+	defer func() { testutil.CheckError(t, epoch.Rollback(context.Background())) }()
 
 	var first *LeidenExecutionResult
 	for i := 0; i < 10; i++ {
@@ -553,7 +556,7 @@ func TestLeidenExecute_ErrorPhaseReporting(t *testing.T) {
 
 	// Force an error inside the execution pipeline (invalid collection).
 	epoch, _ := h.db.BeginEpochTx(context.Background())
-	defer epoch.Rollback(context.Background())
+	defer func() { testutil.CheckError(t, epoch.Rollback(context.Background())) }()
 
 	_, err := epoch.ExecuteBoundLeidenMatchPlan(context.Background(), &BoundLeidenMatchPlan{
 		Spec: LeidenMatchSpec{
@@ -574,7 +577,7 @@ func TestLeidenExecute_ErrorPhaseReporting(t *testing.T) {
 
 	// Closed epoch — should be caught in validation.
 	epoch2, _ := h.db.BeginEpochTx(context.Background())
-	epoch2.Rollback(context.Background())
+	testutil.CheckError(t, epoch2.Rollback(context.Background()))
 	_, err = epoch2.ExecuteBoundLeidenMatchPlan(context.Background(), &BoundLeidenMatchPlan{
 		Spec: LeidenMatchSpec{Collection: "nodes", SeedNodeIDs: []uint64{1}, MinHops: 0, MaxHops: 1, Direction: LeidenMatchOutbound},
 	})
@@ -601,7 +604,7 @@ func TestLeidenExecute_FullPipeline(t *testing.T) {
 	h.addEdge(s1, t2, 50)
 
 	epoch, _ := h.db.BeginEpochTx(context.Background())
-	defer epoch.Rollback(context.Background())
+	defer func() { testutil.CheckError(t, epoch.Rollback(context.Background())) }()
 
 	// Lower a plan from SQL (no terminal label — not yet supported).
 	sql := `COMPUTE LEIDEN FROM MATCH (r:roots)-[:CONNECT*1..2]->(target)`

@@ -3,6 +3,7 @@ package hnsw
 import (
 	"context"
 	"fmt"
+	"log"
 	"math/bits"
 	"runtime"
 	"slices"
@@ -688,10 +689,6 @@ func (h *Index) acquireFilteredSearchScratchWithEF(ef int) *searchScratch {
 	return h.acquireSearchScratchWithNodeCountEFAndFilter(h.nodes.Len(), ef, true)
 }
 
-func (h *Index) acquireSearchScratchWithNodeCount(nodeCount int) *searchScratch {
-	return h.acquireSearchScratchWithNodeCountAndEF(nodeCount, 0)
-}
-
 func (h *Index) acquireSearchScratchWithNodeCountAndEF(nodeCount int, ef int) *searchScratch {
 	return h.acquireSearchScratchWithNodeCountEFAndFilter(nodeCount, ef, false)
 }
@@ -758,7 +755,9 @@ func (h *Index) prepareSearchScratch(scratch *searchScratch, nodeCount int, ef i
 	}
 	if scratch.arena == nil || scratch.arenaBytes < needed {
 		if scratch.arena != nil {
-			scratch.arena.Free()
+			if err := scratch.arena.Free(); err != nil {
+				log.Printf("hnsw: free resized search scratch arena: %v", err)
+			}
 			scratch.arena = nil
 			scratch.arenaBytes = 0
 		}
@@ -870,21 +869,6 @@ func (h *Index) releaseSearchScratch(scratch *searchScratch) {
 	}
 }
 
-// greedySearchLevel performs the ef=1 greedy descent used by HNSW on upper layers.
-func (h *Index) greedySearchLevel(ctx context.Context, query []float32, entryPoint *Node, level int, queryState any) (*util.Candidate, error) {
-	candidate, ok, err := h.greedySearchLevelValue(ctx, query, entryPoint, level, queryState)
-	if err != nil {
-		return nil, err
-	}
-	if !ok {
-		return nil, nil
-	}
-	return &util.Candidate{
-		ID:       candidate.ID,
-		Distance: candidate.Distance,
-	}, nil
-}
-
 func (h *Index) greedySearchLevelValue(ctx context.Context, query []float32, entryPoint *Node, level int, queryState any) (util.Candidate, bool, error) {
 	if entryPoint == nil {
 		return util.Candidate{}, false, nil
@@ -979,25 +963,6 @@ func (h *Index) greedySearchLevelValue(ctx context.Context, query []float32, ent
 	}, true, nil
 }
 
-func (h *Index) searchLevel(ctx context.Context, query []float32, entryPoint *Node, ef int, level int, queryState any, filter interface{ Test(idx uint64) bool }) ([]*util.Candidate, error) {
-	return h.searchLevelWithOptions(ctx, query, entryPoint, ef, level, true, queryState, filter)
-}
-
-func (h *Index) searchLevelForConstruction(query []float32, entryPoint *Node, ef int, level int, queryState any) ([]util.Candidate, error) {
-	scratch := h.acquireSearchScratchWithEF(ef)
-	defer h.releaseSearchScratch(scratch)
-
-	return h.searchLevelValuesWithScratch(context.Background(), query, entryPoint, ef, level, false, scratch, queryState, nil, false)
-}
-
-// searchAndSelectForConstruction finds neighbors at a specific level and selects the best ones for construction
-func (h *Index) searchAndSelectForConstruction(query []float32, entryPoint *Node, ef int, level int, maxM int, queryState any) ([]util.Candidate, error) {
-	scratch := h.acquireSearchScratchWithEF(ef)
-	defer h.releaseSearchScratch(scratch)
-
-	return h.searchAndSelectForConstructionWithScratch(query, entryPoint, ef, level, maxM, scratch, queryState)
-}
-
 func (h *Index) searchAndSelectForConstructionWithScratch(
 	query []float32,
 	entryPoint *Node,
@@ -1041,35 +1006,6 @@ func (h *Index) searchAndSelectForConstructionWithScratch(
 		selected = selected[:maxM]
 	}
 	return selected, nil
-}
-
-func (h *Index) searchLevelWithOptions(ctx context.Context, query []float32, entryPoint *Node, ef int, level int, sortResults bool, queryState any, filter interface{ Test(idx uint64) bool }) ([]*util.Candidate, error) {
-	var scratch *searchScratch
-	if filter != nil {
-		scratch = h.acquireFilteredSearchScratchWithEF(ef)
-	} else {
-		scratch = h.acquireSearchScratchWithEF(ef)
-	}
-	defer h.releaseSearchScratch(scratch)
-	scratch.filteredTarget = ef
-
-	values, err := h.searchLevelValuesWithScratch(ctx, query, entryPoint, ef, level, sortResults, scratch, queryState, filter, true)
-	if err != nil {
-		return nil, err
-	}
-	if len(values) == 0 {
-		return []*util.Candidate{}, nil
-	}
-
-	result := make([]*util.Candidate, len(values))
-	for i := range values {
-		candidateCopy := values[i]
-		result[i] = &util.Candidate{
-			ID:       candidateCopy.ID,
-			Distance: candidateCopy.Distance,
-		}
-	}
-	return result, nil
 }
 
 func (h *Index) searchLevelValuesWithScratch(ctx context.Context, query []float32, entryPoint *Node, ef int, level int, sortResults bool, scratch *searchScratch, queryState any, filter interface{ Test(idx uint64) bool }, isQuery bool) ([]util.Candidate, error) {

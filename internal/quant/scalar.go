@@ -1,8 +1,8 @@
 package quant
 
 import (
-	"encoding/binary"
 	"context"
+	"encoding/binary"
 	"fmt"
 	"math"
 	"sync"

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/xDarkicex/libravdb/internal/graph"
+	"github.com/xDarkicex/libravdb/internal/testutil"
 )
 
 // =============================================================================
@@ -19,12 +20,12 @@ func TestE3_FullCurrentStateScratchpad(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	gr, _ := NewGraph(GraphConfig{})
 	defer gr.Close()
 	col, _ := db.CreateCollection(context.Background(), "docs", WithDimension(3), WithGraph(gr))
-	col.Insert(context.Background(), "Server_Crash", []float32{1, 0, 0}, nil)
+	testutil.CheckError(t, col.Insert(context.Background(), "Server_Crash", []float32{1, 0, 0}, nil))
 	graph.RegisterEdgeKind("CAUSES", 50)
 
 	// Capture WAL LSN before epoch.
@@ -50,7 +51,7 @@ func TestE3_FullCurrentStateScratchpad(t *testing.T) {
 	gtx, _ := epoch.GraphTxn("docs")
 	ha, _ := epoch.LookupNodeID(context.Background(), "docs", "Hypothesis_A")
 	sc, _ := db.GetNodeID(context.Background(), "docs", "Server_Crash")
-	gtx.AddEdge(ha, sc, 1.0, 50)
+	testutil.CheckError(t, gtx.AddEdge(ha, sc, 1.0, 50))
 
 	// Verify within-epoch graph traversal sees the staged edge.
 	haNeighbors, _ := gtx.NeighborsOverlay(ha)
@@ -107,15 +108,15 @@ func TestE3_HistoricalScratchpad(t *testing.T) {
 		gr, _ := NewGraph(GraphConfig{})
 		defer gr.Close()
 		col, _ := db.CreateCollection(context.Background(), "docs", WithDimension(3), WithGraph(gr))
-		col.Insert(context.Background(), "Baseline", []float32{1, 0, 0}, nil)
-		col.Insert(context.Background(), "Target", []float32{0, 1, 0}, nil)
+		testutil.CheckError(t, col.Insert(context.Background(), "Baseline", []float32{1, 0, 0}, nil))
+		testutil.CheckError(t, col.Insert(context.Background(), "Target", []float32{0, 1, 0}, nil))
 		bNode, _ := db.GetNodeID(context.Background(), "docs", "Baseline")
 		tNode, _ := db.GetNodeID(context.Background(), "docs", "Target")
 
 		graph.RegisterEdgeKind("LINKS", 1)
 		gtx := gr.BeginTxn()
-		gtx.AddEdge(bNode, tNode, 1.0, 1)
-		gtx.Commit(context.Background())
+		testutil.CheckError(t, gtx.AddEdge(bNode, tNode, 1.0, 1))
+		testutil.CheckError(t, gtx.Commit(context.Background()))
 		time.Sleep(100 * time.Millisecond)
 
 		t0 = time.Now().UTC()
@@ -133,7 +134,7 @@ func TestE3_HistoricalScratchpad(t *testing.T) {
 		defer db.Close()
 
 		col, _ := db.GetCollection("docs")
-		col.Insert(context.Background(), "PostBaseline", []float32{0, 0, 1}, nil)
+		testutil.CheckError(t, col.Insert(context.Background(), "PostBaseline", []float32{0, 0, 1}, nil))
 		t.Logf("Phase 2: PostBaseline committed after t0")
 	}()
 
@@ -190,7 +191,7 @@ func TestE3_HistoricalScratchpad(t *testing.T) {
 	}
 	t.Logf("Phase 3: staged Hypothesis visible in epoch ✓")
 
-	epoch.Rollback(context.Background())
+	testutil.CheckError(t, epoch.Rollback(context.Background()))
 	t.Log("✅ test B: historical scratchpad via BeginEpochTxAt")
 }
 
@@ -215,7 +216,7 @@ func TestE3_CommitConflict(t *testing.T) {
 		gr, _ := NewGraph(GraphConfig{})
 		defer gr.Close()
 		col, _ = db.CreateCollection(context.Background(), "docs", WithDimension(3), WithGraph(gr))
-		col.Insert(context.Background(), "Existing", []float32{1, 0, 0}, nil)
+		testutil.CheckError(t, col.Insert(context.Background(), "Existing", []float32{1, 0, 0}, nil))
 		time.Sleep(50 * time.Millisecond)
 
 		epoch, err = db.BeginEpochTx(context.Background())
@@ -223,10 +224,10 @@ func TestE3_CommitConflict(t *testing.T) {
 			t.Fatalf("BeginEpochTx: %v", err)
 		}
 		t.Logf("Phase 1: epoch at LSN %d, staged update to 'Existing'", epoch.SnapshotLSN())
-		epoch.Update(context.Background(), "docs", "Existing", []float32{0, 1, 0}, nil)
+		testutil.CheckError(t, epoch.Update(context.Background(), "docs", "Existing", []float32{0, 1, 0}, nil))
 
 		// Concurrent mutation outside epoch.
-		col.Insert(context.Background(), "Existing_v2", []float32{1, 1, 1}, nil)
+		testutil.CheckError(t, col.Insert(context.Background(), "Existing_v2", []float32{1, 1, 1}, nil))
 		t.Logf("Phase 1: concurrent mutation committed (Existing_v2 inserted)")
 	}()
 
@@ -253,7 +254,7 @@ func TestE3_Leiden_TwoCliquesBridge(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	gr, _ := NewGraph(GraphConfig{})
 	defer gr.Close()
@@ -262,7 +263,7 @@ func TestE3_Leiden_TwoCliquesBridge(t *testing.T) {
 	// Create 6 nodes: clique A (1,2,3), clique B (4,5,6), bridge 3-4.
 	for i := 1; i <= 6; i++ {
 		id := fmt.Sprintf("n%d", i)
-		col.Insert(context.Background(), id, []float32{float32(i), 0, 0}, nil)
+		testutil.CheckError(t, col.Insert(context.Background(), id, []float32{float32(i), 0, 0}, nil))
 	}
 	// Get node IDs.
 	nodes := make([]uint64, 7) // 1-indexed
@@ -281,13 +282,13 @@ func TestE3_Leiden_TwoCliquesBridge(t *testing.T) {
 	}
 	for _, e := range edges {
 		txn := gr.BeginTxn()
-		txn.AddEdge(nodes[e[0]], nodes[e[1]], 1.0, 1)
-		txn.Commit(context.Background())
+		testutil.CheckError(t, txn.AddEdge(nodes[e[0]], nodes[e[1]], 1.0, 1))
+		testutil.CheckError(t, txn.Commit(context.Background()))
 	}
 
 	// Run Leiden on this graph (using epoch).
 	epoch, _ := db.BeginEpochTx(context.Background())
-	defer epoch.Rollback(context.Background())
+	defer func() { testutil.CheckError(t, epoch.Rollback(context.Background())) }()
 
 	result, err := epoch.ComputeLeiden(context.Background(), EpochLeidenOptions{
 		Seeds:                []uint64{nodes[1], nodes[2], nodes[3], nodes[4], nodes[5], nodes[6]},
@@ -346,7 +347,7 @@ func TestE3_Leiden_Budget(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	gr, _ := NewGraph(GraphConfig{})
 	defer gr.Close()
@@ -354,7 +355,7 @@ func TestE3_Leiden_Budget(t *testing.T) {
 
 	// Create 10 nodes in a chain.
 	for i := 1; i <= 10; i++ {
-		col.Insert(context.Background(), fmt.Sprintf("n%d", i), []float32{float32(i), 0, 0}, nil)
+		testutil.CheckError(t, col.Insert(context.Background(), fmt.Sprintf("n%d", i), []float32{float32(i), 0, 0}, nil))
 	}
 	nodes := make([]uint64, 11)
 	for i := 1; i <= 10; i++ {
@@ -363,17 +364,17 @@ func TestE3_Leiden_Budget(t *testing.T) {
 	graph.RegisterEdgeKind("E", 1)
 	for i := 1; i < 10; i++ {
 		txn := gr.BeginTxn()
-		txn.AddEdge(nodes[i], nodes[i+1], 1.0, 1)
-		txn.Commit(context.Background())
+		testutil.CheckError(t, txn.AddEdge(nodes[i], nodes[i+1], 1.0, 1))
+		testutil.CheckError(t, txn.Commit(context.Background()))
 	}
 
 	epoch, _ := db.BeginEpochTx(context.Background())
-	defer epoch.Rollback(context.Background())
+	defer func() { testutil.CheckError(t, epoch.Rollback(context.Background())) }()
 
 	// Stage edges in the epoch so the subgraph has them.
 	gtx, _ := epoch.GraphTxn("docs")
 	for i := 1; i < 10; i++ {
-		gtx.AddEdge(nodes[i], nodes[i+1], 1.0, 1)
+		testutil.CheckError(t, gtx.AddEdge(nodes[i], nodes[i+1], 1.0, 1))
 	}
 
 	// Force budget: MaxVertices=3 should truncate as BFS expands from seed.
@@ -400,7 +401,7 @@ func TestE3_Leiden_Determinism(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	gr, _ := NewGraph(GraphConfig{})
 	defer gr.Close()
@@ -410,13 +411,13 @@ func TestE3_Leiden_Determinism(t *testing.T) {
 	// Create a small fixed graph: triangle.
 	nodes := make([]uint64, 4)
 	for i := 1; i <= 3; i++ {
-		col.Insert(context.Background(), fmt.Sprintf("n%d", i), []float32{float32(i), 0, 0}, nil)
+		testutil.CheckError(t, col.Insert(context.Background(), fmt.Sprintf("n%d", i), []float32{float32(i), 0, 0}, nil))
 		nodes[i], _ = db.GetNodeID(context.Background(), "docs", fmt.Sprintf("n%d", i))
 	}
 	for _, e := range [][2]uint64{{1, 2}, {2, 3}, {1, 3}} {
 		txn := gr.BeginTxn()
-		txn.AddEdge(nodes[e[0]], nodes[e[1]], 1.0, 1)
-		txn.Commit(context.Background())
+		testutil.CheckError(t, txn.AddEdge(nodes[e[0]], nodes[e[1]], 1.0, 1))
+		testutil.CheckError(t, txn.Commit(context.Background()))
 	}
 
 	var first *EpochLeidenResult
@@ -430,7 +431,7 @@ func TestE3_Leiden_Determinism(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ComputeLeiden run %d: %v", run, err)
 		}
-		epoch.Rollback(context.Background())
+		testutil.CheckError(t, epoch.Rollback(context.Background()))
 
 		if first == nil {
 			first = result
@@ -452,20 +453,20 @@ func TestE3_Leiden_NoGlobalMutation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	gr, _ := NewGraph(GraphConfig{})
 	defer gr.Close()
 	col, _ := db.CreateCollection(context.Background(), "docs", WithDimension(3), WithGraph(gr))
 	graph.RegisterEdgeKind("E", 1)
 
-	col.Insert(context.Background(), "a", []float32{1, 0, 0}, nil)
-	col.Insert(context.Background(), "b", []float32{0, 1, 0}, nil)
+	testutil.CheckError(t, col.Insert(context.Background(), "a", []float32{1, 0, 0}, nil))
+	testutil.CheckError(t, col.Insert(context.Background(), "b", []float32{0, 1, 0}, nil))
 	a, _ := db.GetNodeID(context.Background(), "docs", "a")
 	b, _ := db.GetNodeID(context.Background(), "docs", "b")
 	txn := gr.BeginTxn()
-	txn.AddEdge(a, b, 1.0, 1)
-	txn.Commit(context.Background())
+	testutil.CheckError(t, txn.AddEdge(a, b, 1.0, 1))
+	testutil.CheckError(t, txn.Commit(context.Background()))
 
 	// Record pre-Leiden state.
 	edgesBefore, _ := gr.Neighbors(a)
@@ -473,7 +474,7 @@ func TestE3_Leiden_NoGlobalMutation(t *testing.T) {
 	// Run Leiden with explicit seeds and staged edge.
 	epoch, _ := db.BeginEpochTx(context.Background())
 	gtx, _ := epoch.GraphTxn("docs")
-	gtx.AddEdge(a, b, 1.0, 1)
+	testutil.CheckError(t, gtx.AddEdge(a, b, 1.0, 1))
 	_, err = epoch.ComputeLeiden(context.Background(), EpochLeidenOptions{
 		Seeds:         []uint64{a, b},
 		ExpansionHops: 1,
@@ -481,7 +482,7 @@ func TestE3_Leiden_NoGlobalMutation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ComputeLeiden: %v", err)
 	}
-	epoch.Rollback(context.Background())
+	testutil.CheckError(t, epoch.Rollback(context.Background()))
 
 	// Verify no mutation to live graph.
 	edgesAfter, _ := gr.Neighbors(a)

@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/xDarkicex/libravdb/internal/graph"
+	"github.com/xDarkicex/libravdb/internal/testutil"
 )
 
 // =============================================================================
@@ -16,7 +17,7 @@ func TestExecutor_LiveGraphResultResolution(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	gr, err := NewGraph(GraphConfig{})
 	if err != nil {
@@ -82,7 +83,7 @@ func TestSession_Savepoint_GraphInsertGeneration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	gr, err := NewGraph(GraphConfig{})
 	if err != nil {
@@ -153,7 +154,7 @@ func TestEpoch_Savepoint_OrderedGraphReplay(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	gr, err := NewGraph(GraphConfig{})
 	if err != nil {
@@ -210,7 +211,7 @@ func TestEpoch_Savepoint_OrderedGraphReplay(t *testing.T) {
 		if err != nil {
 			t.Fatalf("BeginEpochTx: %v", err)
 		}
-		defer epoch.Rollback(context.Background())
+		defer func() { testutil.CheckError(t, epoch.Rollback(context.Background())) }()
 
 		// REMOVE A1→B1
 		if err := epoch.RemoveGraphEdge("docs", a1, b1, 20); err != nil {
@@ -263,7 +264,7 @@ func TestEpoch_Savepoint_OrderedGraphReplay(t *testing.T) {
 		if err != nil {
 			t.Fatalf("BeginEpochTx: %v", err)
 		}
-		defer epoch.Rollback(context.Background())
+		defer func() { testutil.CheckError(t, epoch.Rollback(context.Background())) }()
 
 		if err := epoch.Savepoint("sp"); err != nil {
 			t.Fatalf("Savepoint: %v", err)
@@ -313,7 +314,7 @@ func TestEpoch_Savepoint_OrderedGraphReplay(t *testing.T) {
 		if err != nil {
 			t.Fatalf("BeginEpochTx: %v", err)
 		}
-		defer epoch.Rollback(context.Background())
+		defer func() { testutil.CheckError(t, epoch.Rollback(context.Background())) }()
 
 		// ADD A3→B3
 		if err := epoch.AddGraphEdge("docs", a3, b3, 1.0, 20); err != nil {
@@ -387,7 +388,7 @@ func TestEpoch_Savepoint_OrderedGraphReplay(t *testing.T) {
 		if err != nil {
 			t.Fatalf("BeginEpochTx: %v", err)
 		}
-		defer epoch.Rollback(context.Background())
+		defer func() { testutil.CheckError(t, epoch.Rollback(context.Background())) }()
 
 		// REMOVE base A1→B1 (which exists from Case 1).
 		if err := epoch.RemoveGraphEdge("docs", a1, b1, 20); err != nil {
@@ -489,7 +490,7 @@ func TestSession_Savepoint_GraphBranchRollback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	gr, err := NewGraph(GraphConfig{})
 	if err != nil {
@@ -608,7 +609,7 @@ func TestEpoch_Savepoint_RepeatableRollback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	gr, err := NewGraph(GraphConfig{})
 	if err != nil {
@@ -634,7 +635,7 @@ func TestEpoch_Savepoint_RepeatableRollback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BeginEpochTx: %v", err)
 	}
-	defer epoch.Rollback(context.Background())
+	defer func() { testutil.CheckError(t, epoch.Rollback(context.Background())) }()
 
 	if err := epoch.Insert(context.Background(), "docs", "outer", []float32{1, 1, 0}, nil); err != nil {
 		t.Fatalf("Insert outer: %v", err)
@@ -720,7 +721,7 @@ func TestEpoch_Savepoint_CommitReopenExclusion(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	gr, err := NewGraph(GraphConfig{})
 	if err != nil {

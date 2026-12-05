@@ -23,10 +23,10 @@ type MmapRawVectorStore struct {
 
 func NewMmapRawVectorStore(dim int, active int, mmap *memory.MemoryMap) *MmapRawVectorStore {
 	pool, err := mem.NewPool(mem.AllocatorConfig{
-		PoolSize:  16 * 1024 * 1024,
-		SlabSize:  2 * 1024 * 1024,
-		SlabCount: 8,
-		Prealloc:  false,
+		PoolSize:      16 * 1024 * 1024,
+		SlabSize:      2 * 1024 * 1024,
+		SlabCount:     8,
+		Prealloc:      false,
 		MadviseRandom: true,
 	}, 64)
 	if err != nil {

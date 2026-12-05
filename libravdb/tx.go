@@ -1164,10 +1164,6 @@ func (tx *transaction) validateStage(ctx context.Context, collection, id string,
 	return nil
 }
 
-func (db *Database) commitTx(ctx context.Context, ops []txMutation) error {
-	return db.commitTxWithGraph(ctx, ops, nil, nil, nil)
-}
-
 // commitTxWithGraph commits record operations through the standard flow,
 // appends graph TxOperations to the same WAL transaction, and calls
 // graphApplyFn to publish graph topology in-memory only after durable success.

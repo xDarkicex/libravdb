@@ -111,35 +111,6 @@ func (h *Index) pickEntryNodeValues(entryPoints []util.Candidate) *Node {
 	return h.nodes.Get(entryID)
 }
 
-func (h *Index) fallbackEntryPoints(searchVector []float32, node *Node) []*util.Candidate {
-	if node == nil {
-		return nil
-	}
-
-	entryID := h.findNodeID(node)
-	if entryID == ^uint32(0) || int(entryID) >= h.nodes.Len() {
-		return nil
-	}
-
-	distance, err := h.computeDistanceOptimized(searchVector, node, nil)
-	if err != nil {
-		return nil
-	}
-	if distance < 0 {
-		distance = 0
-	}
-
-	return []*util.Candidate{{
-		ID:       entryID,
-		Distance: distance,
-	}}
-}
-
-func (h *Index) fallbackEntryPointsValues(searchVector []float32, node *Node) []util.Candidate {
-	var singleEntry [1]util.Candidate
-	return h.appendFallbackEntryPoint(nil, searchVector, node, &singleEntry)
-}
-
 func (h *Index) appendFallbackEntryPoint(dst []util.Candidate, searchVector []float32, node *Node, single *[1]util.Candidate) []util.Candidate {
 	if node == nil {
 		return nil
@@ -168,52 +139,6 @@ func (h *Index) appendFallbackEntryPoint(dst []util.Candidate, searchVector []fl
 		Distance: distance,
 	})
 	return dst
-}
-
-// Legacy method for backward compatibility - delegates to optimized version
-func (h *Index) selectNeighborsHeuristic(queryVector []float32, candidates []*util.Candidate, level int) []*util.Candidate {
-	if h.neighborSelector == nil {
-		h.neighborSelector = NewNeighborSelector(h.config.M, h.config.level0LinkMultiplier())
-	}
-	return h.neighborSelector.SelectNeighborsOptimized(queryVector, candidates, level, h)
-}
-
-// Legacy method for backward compatibility - delegates to optimized version
-func (h *Index) connectBidirectional(nodeID uint32, neighbors []*util.Candidate, level int) {
-	node := h.nodes.Get(nodeID)
-
-	for _, neighbor := range neighbors {
-		if int(neighbor.ID) >= h.nodes.Len() {
-			continue
-		}
-		h.appendWithSpinlock(node, node.Links[level], neighbor.ID, h.config.M, level)
-
-		// Add backlink to neighbor
-		neighborNode := h.nodes.Get(neighbor.ID)
-		if neighborNode != nil && level < (neighborNode.Level+1) {
-			h.appendWithSpinlock(neighborNode, neighborNode.Backlinks[level], nodeID, h.config.M, level)
-		}
-	}
-
-	for _, neighbor := range neighbors {
-		if int(neighbor.ID) >= h.nodes.Len() {
-			continue
-		}
-		neighborNode := h.nodes.Get(neighbor.ID)
-		if neighborNode == nil || level >= (neighborNode.Level+1) {
-			continue
-		}
-
-		if !h.appendWithSpinlock(neighborNode, neighborNode.Links[level], nodeID, h.config.M, level) {
-			h.pruneNeighborConnections([]*util.Candidate{neighbor}, level)
-			h.appendWithSpinlock(neighborNode, neighborNode.Links[level], nodeID, h.config.M, level)
-		}
-
-		// Add backlink to node
-		if node != nil && level < (node.Level+1) {
-			h.appendWithSpinlock(node, node.Backlinks[level], neighbor.ID, h.config.M, level)
-		}
-	}
 }
 
 func (h *Index) connectBidirectionalOptimizedValues(nodeID uint32, neighbors []util.Candidate, level int) {
@@ -251,54 +176,6 @@ func (h *Index) connectBidirectionalOptimizedValues(nodeID uint32, neighbors []u
 			h.appendWithSpinlock(node, node.Backlinks[level], neighbor.ID, h.config.M, level)
 		}
 	}
-}
-
-// pruneNeighborConnectionsOptimized ensures neighbors don't exceed maxM connections using optimized algorithm
-func (h *Index) pruneNeighborConnectionsOptimized(neighbors []*util.Candidate, level int) {
-	if h.neighborSelector == nil {
-		h.neighborSelector = NewNeighborSelector(h.config.M, h.config.level0LinkMultiplier())
-	}
-
-	pruneThreshold := linkArrayCapacity(h.config.M, level) - 1
-	for _, neighbor := range neighbors {
-		if int(neighbor.ID) >= h.nodes.Len() {
-			continue
-		}
-		neighborNode := h.nodes.Get(neighbor.ID)
-		if neighborNode == nil || level >= (neighborNode.Level+1) || len(h.getNodeLinks(neighborNode, level)) <= pruneThreshold {
-			continue
-		}
-		if err := h.neighborSelector.PruneConnections(neighbor.ID, level, h); err != nil {
-			// Log error but continue - this is not critical for correctness
-			continue
-		}
-	}
-}
-
-func (h *Index) pruneNeighborConnectionsOptimizedValues(neighbors []util.Candidate, level int) {
-	if h.neighborSelector == nil {
-		h.neighborSelector = NewNeighborSelector(h.config.M, h.config.level0LinkMultiplier())
-	}
-
-	pruneThreshold := linkArrayCapacity(h.config.M, level) - 1
-	for _, neighbor := range neighbors {
-		if int(neighbor.ID) >= h.nodes.Len() {
-			continue
-		}
-		neighborNode := h.nodes.Get(neighbor.ID)
-		if neighborNode == nil || level >= (neighborNode.Level+1) || len(h.getNodeLinks(neighborNode, level)) <= pruneThreshold {
-			continue
-		}
-		if err := h.neighborSelector.PruneConnections(neighbor.ID, level, h); err != nil {
-			continue
-		}
-	}
-}
-
-// Legacy methods for backward compatibility
-// pruneNeighborConnections ensures neighbors don't exceed maxM connections
-func (h *Index) pruneNeighborConnections(neighbors []*util.Candidate, level int) {
-	h.pruneNeighborConnectionsOptimized(neighbors, level)
 }
 
 func levelMaxLinks(base int, level int) int {

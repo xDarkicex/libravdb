@@ -9,6 +9,7 @@ import (
 
 	"github.com/xDarkicex/libravdb/internal/index/hnsw"
 	"github.com/xDarkicex/libravdb/internal/memory"
+	"github.com/xDarkicex/libravdb/internal/testutil"
 	"github.com/xDarkicex/libravdb/internal/util"
 )
 
@@ -88,7 +89,7 @@ func TestMemoryMappingIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to start memory manager: %v", err)
 	}
-	defer memManager.Stop()
+	defer func() { testutil.CheckError(t, memManager.Stop()) }()
 
 	// Wait for automatic memory mapping to potentially trigger
 	time.Sleep(300 * time.Millisecond)
@@ -255,7 +256,7 @@ func TestMemoryPressureHandling(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to start memory manager: %v", err)
 	}
-	defer memManager.Stop()
+	defer func() { testutil.CheckError(t, memManager.Stop()) }()
 
 	// Get initial memory usage
 	initialUsage := memManager.GetUsage()

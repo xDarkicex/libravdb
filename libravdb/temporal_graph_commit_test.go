@@ -3,6 +3,8 @@ package libravdb
 import (
 	"context"
 	"testing"
+
+	"github.com/xDarkicex/libravdb/internal/testutil"
 )
 
 func TestCombinedEpochRecordAndGraphShareCommitLSN(t *testing.T) {
@@ -11,7 +13,7 @@ func TestCombinedEpochRecordAndGraphShareCommitLSN(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
-	defer db.Drop(ctx)
+	defer func() { testutil.CheckError(t, db.Drop(ctx)) }()
 
 	graphStore, err := NewGraph(GraphConfig{})
 	if err != nil {

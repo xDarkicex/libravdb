@@ -6,6 +6,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/xDarkicex/libravdb/internal/testutil"
 )
 
 func TestNewManager(t *testing.T) {
@@ -115,10 +117,10 @@ func TestMemoryPressureCallbacks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Start failed: %v", err)
 	}
-	defer mgr.Stop()
+	defer func() { testutil.CheckError(t, mgr.Stop()) }()
 
 	// Set a very low limit to trigger pressure
-	mgr.SetLimit(1024) // 1KB - very low
+	testutil.CheckError(t, mgr.SetLimit(1024)) // 1KB - very low
 
 	// Wait for callback
 	time.Sleep(200 * time.Millisecond)
@@ -147,7 +149,7 @@ func TestMemoryReleaseCallbacks(t *testing.T) {
 	})
 
 	// Trigger GC to simulate memory release
-	mgr.TriggerGC()
+	testutil.CheckError(t, mgr.TriggerGC())
 
 	// The callback might not be called immediately since GC might not free much
 	// This test mainly verifies the callback registration works
@@ -215,10 +217,10 @@ func TestMemoryLimitEnforcement(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Start failed: %v", err)
 	}
-	defer mgr.Stop()
+	defer func() { testutil.CheckError(t, mgr.Stop()) }()
 
 	// Set a low limit to trigger eviction
-	mgr.SetLimit(10 * 1024) // 10KB - very low
+	testutil.CheckError(t, mgr.SetLimit(10*1024)) // 10KB - very low
 
 	// Wait for memory management to kick in
 	time.Sleep(200 * time.Millisecond)
@@ -247,7 +249,7 @@ func TestGetUsage(t *testing.T) {
 	}
 
 	// Test with limit set
-	mgr.SetLimit(1024 * 1024)
+	testutil.CheckError(t, mgr.SetLimit(1024*1024))
 	usage = mgr.GetUsage()
 
 	if usage.Limit != 1024*1024 {

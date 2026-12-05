@@ -23,18 +23,6 @@ func selectHasTemporalRange(doc *parser.QueryDoc, stmt *parser.SelectStmt) bool 
 	return ref.ID >= 0 && int(ref.ID) < len(doc.TableExprs) && doc.TableExprs[ref.ID].TemporalRange
 }
 
-func selectHasTemporalSnapshot(doc *parser.QueryDoc, stmt *parser.SelectStmt) bool {
-	if doc == nil || stmt == nil || stmt.FromTable.Kind != parser.NodeKindTableExpr {
-		return false
-	}
-	ref := stmt.FromTable
-	if ref.ID < 0 || int(ref.ID) >= len(doc.TableExprs) {
-		return false
-	}
-	table := &doc.TableExprs[ref.ID]
-	return table.Temporal || table.TemporalLSN || table.TemporalRange
-}
-
 func parseTemporalLSN(src []byte, start, end uint32, params *optimizer.ParameterSet) (uint64, error) {
 	if start >= end || end > uint32(len(src)) {
 		return 0, fmt.Errorf("empty LSN bound")

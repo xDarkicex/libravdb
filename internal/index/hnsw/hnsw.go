@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -281,8 +282,7 @@ func NewHNSW(config *Config) (*Index, error) {
 		Prealloc:  false,
 	}, 64, 64)
 	if err != nil {
-		linkSFL.Free()
-		return nil, fmt.Errorf("failed to create link0SFL: %w", err)
+		return nil, cleanupHNSW(fmt.Errorf("failed to create link0SFL: %w", err), linkSFL.Free)
 	}
 
 	nodeSlotSize := alignedSFLSlotSize(uint64(SFLMetadataOverhead) + inlineNodeSlotPayloadSize(config.M))
@@ -294,9 +294,7 @@ func NewHNSW(config *Config) (*Index, error) {
 		Prealloc:  false,
 	}, 64, 64)
 	if err != nil {
-		linkSFL.Free()
-		link0SFL.Free()
-		return nil, fmt.Errorf("failed to create nodeSFL: %w", err)
+		return nil, cleanupHNSW(fmt.Errorf("failed to create nodeSFL: %w", err), linkSFL.Free, link0SFL.Free)
 	}
 
 	inFlight := newInFlightRegistry(nil)
@@ -314,45 +312,26 @@ func NewHNSW(config *Config) (*Index, error) {
 		Alignment: 128,
 	})
 	if err != nil {
-		linkSFL.Free()
-		link0SFL.Free()
-		nodeSFL.Free()
-		return nil, fmt.Errorf("failed to create idToIndex map: %w", err)
+		return nil, cleanupHNSW(fmt.Errorf("failed to create idToIndex map: %w", err), linkSFL.Free, link0SFL.Free, nodeSFL.Free)
 	}
 	registryPool, err := newSegmentedArrayPool()
 	if err != nil {
-		_ = idToIndexMap.Free()
-		linkSFL.Free()
-		link0SFL.Free()
-		nodeSFL.Free()
-		return nil, fmt.Errorf("failed to create off-heap registry pool: %w", err)
+		return nil, cleanupHNSW(fmt.Errorf("failed to create off-heap registry pool: %w", err), idToIndexMap.Free, linkSFL.Free, link0SFL.Free, nodeSFL.Free)
 	}
 	nodes, err := newSegmentedNodeArrayWithPool(registryPool)
 	if err != nil {
-		_ = idToIndexMap.Free()
 		registryPool.Free()
-		linkSFL.Free()
-		link0SFL.Free()
-		nodeSFL.Free()
-		return nil, fmt.Errorf("failed to create off-heap node registry: %w", err)
+		return nil, cleanupHNSW(fmt.Errorf("failed to create off-heap node registry: %w", err), idToIndexMap.Free, linkSFL.Free, link0SFL.Free, nodeSFL.Free)
 	}
 	ordinalToID, err := newSegmentedStringArrayWithPool(registryPool)
 	if err != nil {
-		_ = idToIndexMap.Free()
 		registryPool.Free()
-		linkSFL.Free()
-		link0SFL.Free()
-		nodeSFL.Free()
-		return nil, fmt.Errorf("failed to create off-heap ordinal registry: %w", err)
+		return nil, cleanupHNSW(fmt.Errorf("failed to create off-heap ordinal registry: %w", err), idToIndexMap.Free, linkSFL.Free, link0SFL.Free, nodeSFL.Free)
 	}
 	reclamation, err := newReclamationDomain(config.RawStoreCap)
 	if err != nil {
-		_ = idToIndexMap.Free()
 		registryPool.Free()
-		linkSFL.Free()
-		link0SFL.Free()
-		nodeSFL.Free()
-		return nil, err
+		return nil, cleanupHNSW(err, idToIndexMap.Free, linkSFL.Free, link0SFL.Free, nodeSFL.Free)
 	}
 
 	index := &Index{
@@ -683,14 +662,6 @@ func isInlineLevel0LinkPtr(node *Node, baseM int, ptr *uint32) bool {
 	links := (*uint32)(unsafe.Pointer(base))
 	backlinks := (*uint32)(unsafe.Pointer(base + uintptr(linkCap*4)))
 	return ptr == links || ptr == backlinks
-}
-
-func initialNodeLinkCapacity(baseM int, level int) int {
-	maxLinks := levelMaxLinks(baseM, level)
-	if level == 0 {
-		return maxLinks + max(8, maxLinks/2)
-	}
-	return maxLinks
 }
 
 func linkArrayCapacity(baseM int, level int) int {
@@ -1080,24 +1051,6 @@ func (h *Index) searchExact(ctx context.Context, query []float32, k int, filter 
 	return results, nil
 }
 
-func (h *Index) rerankSearchCandidates(query []float32, candidates []*util.Candidate) {
-	if h.quantizer == nil || len(candidates) == 0 {
-		return
-	}
-	for _, candidate := range candidates {
-		node := h.nodes.Get(candidate.ID)
-		if node == nil {
-			continue
-		}
-		vec, err := h.getNodeVector(node)
-		if err != nil || vec == nil {
-			continue
-		}
-		candidate.Distance = h.distance(query, vec)
-	}
-	slices.SortFunc(candidates, compareCandidatePtrs)
-}
-
 func (h *Index) rerankSearchCandidateValues(query []float32, candidates []util.Candidate) {
 	if h.quantizer == nil || len(candidates) == 0 {
 		return
@@ -1212,6 +1165,7 @@ func (h *Index) calculateMemoryUsage() int64 {
 
 // Close shuts down the index
 func (h *Index) Close() error {
+	var closeErrs []error
 	h.stopRepairWorker()
 	h.setEntryPoint(nil)
 	h.searchScratchFree.Store(0)
@@ -1223,7 +1177,9 @@ func (h *Index) Close() error {
 	h.compressedMu.Unlock()
 	for i := range h.searchScratches {
 		if arena := h.searchScratches[i].arena; arena != nil {
-			_ = arena.Free()
+			if err := arena.Free(); err != nil {
+				closeErrs = append(closeErrs, fmt.Errorf("free search scratch arena: %w", err))
+			}
 			h.searchScratches[i].arena = nil
 		}
 	}
@@ -1231,26 +1187,36 @@ func (h *Index) Close() error {
 
 	// Free off-heap link storage.
 	if h.nodeSFL != nil {
-		h.nodeSFL.Free()
+		if err := h.nodeSFL.Free(); err != nil {
+			closeErrs = append(closeErrs, fmt.Errorf("free node pool: %w", err))
+		}
 		h.nodeSFL = nil
 	}
 	if h.linkSFL != nil {
-		h.linkSFL.Free()
+		if err := h.linkSFL.Free(); err != nil {
+			closeErrs = append(closeErrs, fmt.Errorf("free link pool: %w", err))
+		}
 		h.linkSFL = nil
 	}
 	if h.link0SFL != nil {
-		h.link0SFL.Free()
+		if err := h.link0SFL.Free(); err != nil {
+			closeErrs = append(closeErrs, fmt.Errorf("free level-zero link pool: %w", err))
+		}
 		h.link0SFL = nil
 	}
 
 	// Clear all data structures. Registry directories and chunks are off-heap
 	// and share registryPool, so detach them before unmapping the pool.
 	if h.nodes != nil {
-		_ = h.nodes.Close()
+		if err := h.nodes.Close(); err != nil {
+			closeErrs = append(closeErrs, fmt.Errorf("close node registry: %w", err))
+		}
 		h.nodes = nil
 	}
 	if h.ordinalToID != nil {
-		_ = h.ordinalToID.Close()
+		if err := h.ordinalToID.Close(); err != nil {
+			closeErrs = append(closeErrs, fmt.Errorf("close ordinal registry: %w", err))
+		}
 		h.ordinalToID = nil
 	}
 	if h.registryPool != nil {
@@ -1258,7 +1224,9 @@ func (h *Index) Close() error {
 		h.registryPool = nil
 	}
 	if h.idToIndex != nil {
-		_ = h.idToIndex.Free()
+		if err := h.idToIndex.Free(); err != nil {
+			closeErrs = append(closeErrs, fmt.Errorf("free ID map: %w", err))
+		}
 		h.idToIndex = nil
 	}
 
@@ -1266,17 +1234,31 @@ func (h *Index) Close() error {
 	h.size.Store(0)
 	h.nextOrdinal.Store(0)
 	if h.rawVectorStore != nil {
-		_ = h.rawVectorStore.Close()
+		if err := h.rawVectorStore.Close(); err != nil {
+			closeErrs = append(closeErrs, fmt.Errorf("close raw vector store: %w", err))
+		}
 	}
 	if h.reclamation != nil {
 		h.reclamation.close()
 		h.reclamation = nil
 	}
 	if h.quantizer != nil {
-		h.quantizer.Close()
+		if err := h.quantizer.Close(); err != nil {
+			closeErrs = append(closeErrs, fmt.Errorf("close quantizer: %w", err))
+		}
 	}
 
-	return nil
+	return errors.Join(closeErrs...)
+}
+
+func cleanupHNSW(cause error, cleanup ...func() error) error {
+	errs := []error{cause}
+	for _, release := range cleanup {
+		if err := release(); err != nil {
+			errs = append(errs, fmt.Errorf("release HNSW construction resource: %w", err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // generateLevel derives an independent uniform sample from the stable ordinal.

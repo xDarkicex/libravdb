@@ -3,6 +3,8 @@ package quant
 import (
 	"context"
 	"testing"
+
+	"github.com/xDarkicex/libravdb/internal/testutil"
 )
 
 func BenchmarkProductQuantizer_Train(b *testing.B) {
@@ -14,19 +16,19 @@ func BenchmarkProductQuantizer_Train(b *testing.B) {
 		TrainRatio: 0.1,
 		CacheSize:  1000,
 	}
-	pq.Configure(config)
+	testutil.CheckError(b, pq.Configure(config))
 
 	vectors := generateRandomVectors(10000, 128) // Large dataset
 	ctx := context.Background()
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		pq.Train(ctx, vectors)
+		testutil.CheckError(b, pq.Train(ctx, vectors))
 	}
 }
 
 func BenchmarkProductQuantizer_Compress(b *testing.B) {
-	pq := setupTrainedQuantizerForBench(128, 8, 8)
+	pq := setupTrainedQuantizerForBench(b, 128, 8, 8)
 	vector := generateRandomVector(128)
 
 	b.ResetTimer()
@@ -39,7 +41,7 @@ func BenchmarkProductQuantizer_Compress(b *testing.B) {
 }
 
 func BenchmarkProductQuantizer_Decompress(b *testing.B) {
-	pq := setupTrainedQuantizerForBench(128, 8, 8)
+	pq := setupTrainedQuantizerForBench(b, 128, 8, 8)
 	vector := generateRandomVector(128)
 	compressed, _ := pq.Compress(vector)
 
@@ -53,7 +55,7 @@ func BenchmarkProductQuantizer_Decompress(b *testing.B) {
 }
 
 func BenchmarkProductQuantizer_Distance(b *testing.B) {
-	pq := setupTrainedQuantizerForBench(128, 8, 8)
+	pq := setupTrainedQuantizerForBench(b, 128, 8, 8)
 	vector1 := generateRandomVector(128)
 	vector2 := generateRandomVector(128)
 	compressed1, _ := pq.Compress(vector1)
@@ -69,7 +71,7 @@ func BenchmarkProductQuantizer_Distance(b *testing.B) {
 }
 
 func BenchmarkProductQuantizer_DistanceToQuery(b *testing.B) {
-	pq := setupTrainedQuantizerForBench(128, 8, 8)
+	pq := setupTrainedQuantizerForBench(b, 128, 8, 8)
 	vector := generateRandomVector(128)
 	query := generateRandomVector(128)
 	compressed, _ := pq.Compress(vector)
@@ -112,10 +114,10 @@ func BenchmarkProductQuantizer_CompressionRatios(b *testing.B) {
 				Bits:       config.bits,
 				TrainRatio: 0.1,
 			}
-			pq.Configure(cfg)
+			testutil.CheckError(b, pq.Configure(cfg))
 
 			ctx := context.Background()
-			pq.Train(ctx, vectors)
+			testutil.CheckError(b, pq.Train(ctx, vectors))
 
 			testVector := generateRandomVector(dimension)
 
@@ -240,7 +242,8 @@ func BenchmarkQuantizerPrepareQuery(b *testing.B) {
 }
 
 // Helper function for benchmarks
-func setupTrainedQuantizerForBench(dimension, codebooks, bits int) *ProductQuantizer {
+func setupTrainedQuantizerForBench(b *testing.B, dimension, codebooks, bits int) *ProductQuantizer {
+	b.Helper()
 	pq := NewProductQuantizer()
 	config := &QuantizationConfig{
 		Type:       ProductQuantization,
@@ -250,7 +253,7 @@ func setupTrainedQuantizerForBench(dimension, codebooks, bits int) *ProductQuant
 		CacheSize:  100,
 	}
 
-	pq.Configure(config)
+	testutil.CheckError(b, pq.Configure(config))
 	vectors := generateRandomVectors(1000, dimension)
 	ctx := context.Background()
 	err := pq.Train(ctx, vectors)

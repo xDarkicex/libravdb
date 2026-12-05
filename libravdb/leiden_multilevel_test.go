@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/xDarkicex/libravdb/internal/graph"
+	"github.com/xDarkicex/libravdb/internal/testutil"
 )
 
 // =============================================================================
@@ -197,7 +198,7 @@ func TestLeiden_MultiLevelProjection(t *testing.T) {
 
 func TestLeiden_TwoCliqueHierarchy(t *testing.T) {
 	db, _ := Open(WithStoragePath(t.TempDir() + "/leiden_hierarchy.libravdb"))
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	gr, _ := NewGraph(GraphConfig{})
 	defer gr.Close()
@@ -206,7 +207,7 @@ func TestLeiden_TwoCliqueHierarchy(t *testing.T) {
 
 	nodes := make([]uint64, 7)
 	for i := 1; i <= 6; i++ {
-		col.Insert(context.Background(), fmt.Sprintf("n%d", i), []float32{float32(i), 0, 0}, nil)
+		testutil.CheckError(t, col.Insert(context.Background(), fmt.Sprintf("n%d", i), []float32{float32(i), 0, 0}, nil))
 		nodes[i], _ = db.GetNodeID(context.Background(), "docs", fmt.Sprintf("n%d", i))
 	}
 
@@ -215,21 +216,21 @@ func TestLeiden_TwoCliqueHierarchy(t *testing.T) {
 	// Weak bridge: 3-4
 	for _, e := range [][2]uint64{{1, 2}, {1, 3}, {2, 3}, {4, 5}, {4, 6}, {5, 6}} {
 		txn := gr.BeginTxn()
-		txn.AddEdge(nodes[e[0]], nodes[e[1]], 5.0, 1)
-		txn.Commit(context.Background())
+		testutil.CheckError(t, txn.AddEdge(nodes[e[0]], nodes[e[1]], 5.0, 1))
+		testutil.CheckError(t, txn.Commit(context.Background()))
 	}
 	txn := gr.BeginTxn()
-	txn.AddEdge(nodes[3], nodes[4], 0.5, 1)
-	txn.Commit(context.Background())
+	testutil.CheckError(t, txn.AddEdge(nodes[3], nodes[4], 0.5, 1))
+	testutil.CheckError(t, txn.Commit(context.Background()))
 
 	epoch, _ := db.BeginEpochTx(context.Background())
 	gtx, _ := epoch.GraphTxn("docs")
 	// Stage edges so they're visible in the epoch overlay.
 	for _, e := range [][2]uint64{{1, 2}, {1, 3}, {2, 3}, {4, 5}, {4, 6}, {5, 6}, {3, 4}} {
-		gtx.AddEdge(nodes[e[0]], nodes[e[1]], 5.0, 1)
+		testutil.CheckError(t, gtx.AddEdge(nodes[e[0]], nodes[e[1]], 5.0, 1))
 	}
 	// Override bridge weight as weak.
-	gtx.AddEdge(nodes[3], nodes[4], 0.5, 1)
+	testutil.CheckError(t, gtx.AddEdge(nodes[3], nodes[4], 0.5, 1))
 
 	seeds := []uint64{nodes[1], nodes[2], nodes[3], nodes[4], nodes[5], nodes[6]}
 	result, err := epoch.ComputeLeiden(context.Background(), EpochLeidenOptions{
@@ -281,7 +282,7 @@ func TestLeiden_TwoCliqueHierarchy(t *testing.T) {
 	}
 	t.Logf("all communities connected ✓")
 
-	epoch.Rollback(context.Background())
+	testutil.CheckError(t, epoch.Rollback(context.Background()))
 	t.Log("✅ test D: two-clique hierarchy")
 }
 
@@ -291,24 +292,24 @@ func TestLeiden_TwoCliqueHierarchy(t *testing.T) {
 
 func TestLeiden_RaceSafety(t *testing.T) {
 	db, _ := Open(WithStoragePath(t.TempDir() + "/leiden_race.libravdb"))
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	gr, _ := NewGraph(GraphConfig{})
 	defer gr.Close()
 	col, _ := db.CreateCollection(context.Background(), "docs", WithDimension(3), WithGraph(gr))
 	graph.RegisterEdgeKind("E", 1)
 
-	col.Insert(context.Background(), "a", []float32{1, 0, 0}, nil)
-	col.Insert(context.Background(), "b", []float32{0, 1, 0}, nil)
-	col.Insert(context.Background(), "c", []float32{0, 0, 1}, nil)
+	testutil.CheckError(t, col.Insert(context.Background(), "a", []float32{1, 0, 0}, nil))
+	testutil.CheckError(t, col.Insert(context.Background(), "b", []float32{0, 1, 0}, nil))
+	testutil.CheckError(t, col.Insert(context.Background(), "c", []float32{0, 0, 1}, nil))
 	a, _ := db.GetNodeID(context.Background(), "docs", "a")
 	b, _ := db.GetNodeID(context.Background(), "docs", "b")
 	c, _ := db.GetNodeID(context.Background(), "docs", "c")
 
 	txn := gr.BeginTxn()
-	txn.AddEdge(a, b, 1.0, 1)
-	txn.AddEdge(b, c, 1.0, 1)
-	txn.Commit(context.Background())
+	testutil.CheckError(t, txn.AddEdge(a, b, 1.0, 1))
+	testutil.CheckError(t, txn.AddEdge(b, c, 1.0, 1))
+	testutil.CheckError(t, txn.Commit(context.Background()))
 
 	var wg sync.WaitGroup
 	for i := 0; i < 5; i++ {
@@ -317,7 +318,7 @@ func TestLeiden_RaceSafety(t *testing.T) {
 			defer wg.Done()
 			epoch, _ := db.BeginEpochTx(context.Background())
 			gtx, _ := epoch.GraphTxn("docs")
-			gtx.AddEdge(a, c, 1.0, 1)
+			testutil.CheckError(t, gtx.AddEdge(a, c, 1.0, 1))
 			result, err := epoch.ComputeLeiden(context.Background(), EpochLeidenOptions{
 				Seeds:         []uint64{a, b, c},
 				ExpansionHops: 1,
@@ -329,7 +330,7 @@ func TestLeiden_RaceSafety(t *testing.T) {
 			if result == nil {
 				t.Error("nil result")
 			}
-			epoch.Rollback(context.Background())
+			testutil.CheckError(t, epoch.Rollback(context.Background()))
 		}()
 	}
 	wg.Wait()

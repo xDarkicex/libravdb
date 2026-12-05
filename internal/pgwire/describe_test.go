@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/xDarkicex/lexer/parser"
+	"github.com/xDarkicex/libravdb/internal/testutil"
 	"github.com/xDarkicex/libravdb/libravdb"
 )
 
@@ -582,7 +583,7 @@ func TestDescribeStatement_OverWire(t *testing.T) {
 
 	ctx := context.Background()
 	col, _ := db.GetCollection("docs")
-	col.Insert(ctx, "d1", []float32{1, 0, 0}, map[string]interface{}{"title": "hello", "score": 1.5, "rating": 5})
+	testutil.CheckError(t, col.Insert(ctx, "d1", []float32{1, 0, 0}, map[string]interface{}{"title": "hello", "score": 1.5, "rating": 5}))
 
 	srv := startTestServer(t, db)
 	defer srv.Close()
@@ -722,7 +723,7 @@ func TestDescribeThenExecuteWithParams_OverWire(t *testing.T) {
 
 	ctx := context.Background()
 	col, _ := db.GetCollection("docs")
-	col.Insert(ctx, "d1", []float32{1, 0, 0}, map[string]interface{}{"title": "hello", "score": 1.5, "rating": 5})
+	testutil.CheckError(t, col.Insert(ctx, "d1", []float32{1, 0, 0}, map[string]interface{}{"title": "hello", "score": 1.5, "rating": 5}))
 
 	srv := startTestServer(t, db)
 	defer srv.Close()

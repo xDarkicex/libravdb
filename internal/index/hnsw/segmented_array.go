@@ -136,20 +136,6 @@ type segmentedStringArray struct {
 	ownedPool bool
 }
 
-func newSegmentedStringArray() *segmentedStringArray {
-	pool, err := newSegmentedArrayPool()
-	if err != nil {
-		panic(fmt.Sprintf("create segmented string pool: %v", err))
-	}
-	array, err := newSegmentedStringArrayWithPool(pool)
-	if err != nil {
-		pool.Free()
-		panic(fmt.Sprintf("create segmented string array: %v", err))
-	}
-	array.ownedPool = true
-	return array
-}
-
 func newSegmentedStringArrayWithPool(pool *memory.Pool) (*segmentedStringArray, error) {
 	directory, err := memory.PoolAlloc[segmentedStringDirectory](pool)
 	if err != nil {

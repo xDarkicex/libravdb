@@ -5,6 +5,8 @@ import (
 	"math"
 	"math/rand"
 	"testing"
+
+	"github.com/xDarkicex/libravdb/internal/testutil"
 )
 
 func TestProductQuantizer_Configure(t *testing.T) {
@@ -420,7 +422,7 @@ func TestProductQuantizer_UntrainedOperations(t *testing.T) {
 		Bits:       8,
 		TrainRatio: 0.1,
 	}
-	pq.Configure(config)
+	testutil.CheckError(t, pq.Configure(config))
 
 	vector := make([]float32, 16)
 	compressed := make([]byte, 4)

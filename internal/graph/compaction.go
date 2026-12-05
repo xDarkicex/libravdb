@@ -2,6 +2,7 @@ package graph
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"os"
@@ -13,7 +14,7 @@ import (
 // CompactSegment reads a segment, validates its CRC and integrity,
 // and rewrites it sequentially to outPath. This serves as a migration
 // and defragmentation pass.
-func CompactSegment(inPath, outPath string) error {
+func CompactSegment(inPath, outPath string) (retErr error) {
 	fIn, err := os.Open(inPath)
 	if err != nil {
 		return err
@@ -32,7 +33,11 @@ func CompactSegment(inPath, outPath string) error {
 	if err != nil {
 		return err
 	}
-	defer memory.Munmap(data)
+	defer func() {
+		if err := memory.Munmap(data); err != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("unmap input segment: %w", err))
+		}
+	}()
 
 	header, err := DeserializeSegmentHeader(data)
 	if err != nil {

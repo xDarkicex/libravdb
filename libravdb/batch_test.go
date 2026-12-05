@@ -456,9 +456,8 @@ func TestWorkerPool_Basic(t *testing.T) {
 	// Submit some jobs
 	var counter int32
 	for i := 0; i < 10; i++ {
-		pool.submit(func() error {
+		pool.submit(func() {
 			atomic.AddInt32(&counter, 1)
-			return nil
 		})
 	}
 
@@ -482,11 +481,10 @@ func TestWorkerPool_WithErrors(t *testing.T) {
 	var errorCount int32
 	for i := 0; i < 5; i++ {
 		i := i
-		pool.submit(func() error {
+		pool.submit(func() {
 			if i == 2 {
 				atomic.AddInt32(&errorCount, 1)
 			}
-			return nil
 		})
 	}
 
@@ -507,9 +505,8 @@ func TestWorkerPool_ContextCancellation(t *testing.T) {
 	defer pool.close()
 
 	// Submit a job
-	pool.submit(func() error {
+	pool.submit(func() {
 		time.Sleep(100 * time.Millisecond)
-		return nil
 	})
 
 	// Create context with short timeout

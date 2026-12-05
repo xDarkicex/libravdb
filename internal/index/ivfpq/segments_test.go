@@ -492,7 +492,10 @@ func TestConcurrentCloseSearch(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		for i := 0; i < 50; i++ {
-			idx.Search(context.Background(), q, 5, nil)
+			_, err := idx.Search(context.Background(), q, 5, nil)
+			if err != nil && err.Error() != "index closed" {
+				t.Errorf("Search during concurrent Close: %v", err)
+			}
 		}
 	}()
 	go func() {

@@ -8,6 +8,8 @@ import (
 	"net"
 	"testing"
 	"time"
+
+	"github.com/xDarkicex/libravdb/internal/testutil"
 )
 
 type proxyTestConn struct {
@@ -137,7 +139,8 @@ func TestPROXYv1ActualTLSStartup(t *testing.T) {
 	cancel()
 	server.Close()
 	select {
-	case <-errCh:
+	case err := <-errCh:
+		testutil.CheckError(t, err)
 	case <-time.After(2 * time.Second):
 		t.Fatal("PROXY-enabled server did not stop")
 	}

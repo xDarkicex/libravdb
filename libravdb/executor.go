@@ -1131,7 +1131,7 @@ func (e *Executor) executeVectorProjectionAtLSN(ctx context.Context, plan *optim
 		score float32
 	}
 	var results []scored
-	col.ListVisibleAtLSN(ctx, plan.SnapshotLSN, func(r *Record) bool {
+	if err := col.ListVisibleAtLSN(ctx, plan.SnapshotLSN, func(r *Record) bool {
 		if len(r.Vector) == 0 || len(r.Vector) != len(plan.QueryVector) {
 			return true
 		}
@@ -1153,7 +1153,9 @@ func (e *Executor) executeVectorProjectionAtLSN(ctx context.Context, plan *optim
 		}
 		results = append(results, scored{rec: r, score: s})
 		return true
-	})
+	}); err != nil {
+		return nil, fmt.Errorf("list records at snapshot LSN %d: %w", plan.SnapshotLSN, err)
+	}
 	// Sort by the SQL operator's distance semantics. pgvector operators are
 	// distance expressions, so ascending is the default; DESC reverses it.
 	sort.SliceStable(results, func(i, j int) bool {
@@ -1689,32 +1691,6 @@ func predicateMatches(r *SearchResult, pred optimizer.RelationalPredicate) bool 
 	return scalarPredicateMatches(v, pred)
 }
 
-// compareColumn compares a column value with a literal, coercing both sides
-// to numbers when both parse as numbers so "10" > "9" is numeric, not lexical.
-func compareColumn(colVal, lit string, op uint8) bool {
-	if cf, cok := strconv.ParseFloat(colVal, 64); cok == nil {
-		if lf, lok := strconv.ParseFloat(lit, 64); lok == nil {
-			switch op {
-			case 12: // KindEquals
-				return cf == lf
-			case 13: // KindGreaterThan
-				return cf > lf
-			case 14: // KindLessThan
-				return cf < lf
-			}
-		}
-	}
-	switch op {
-	case 12: // KindEquals
-		return colVal == lit
-	case 13: // KindGreaterThan
-		return colVal > lit
-	case 14: // KindLessThan
-		return colVal < lit
-	}
-	return true // unknown operator → include
-}
-
 // executeGraphEpoch performs BFS graph traversal through the epoch overlay.
 // Each neighbor expansion uses NeighborsOverlay/InboundNeighborsOverlay so
 // staged edges are visible and concurrent commits at higher LSNs are invisible.
@@ -1878,65 +1854,6 @@ func (e *Executor) lookupNodeIDInContext(ctx context.Context, collection, id str
 		return epoch.LookupNodeID(ctx, collection, id)
 	}
 	return e.db.GetNodeID(ctx, collection, id)
-}
-
-// neighborsInContext returns the outbound neighbors for a node, using the
-// epoch overlay when present and falling back to live graph otherwise.
-func (e *Executor) neighborsInContext(ctx context.Context, gtx *graph.Txn, nodeID uint64) ([]graph.Edge, error) {
-	if gtx != nil {
-		return gtx.NeighborsOverlay(nodeID)
-	}
-	if epoch := epochFromContext(ctx); epoch != nil {
-		// Try to get the graph txn for the first epoch collection.
-		for _, colName := range epoch.graphNames() {
-			if txn, err := epoch.GraphTxn(colName); err == nil {
-				return txn.NeighborsOverlay(nodeID)
-			}
-		}
-	}
-	// Fallback: find any graph-enabled collection.
-	col := e.db.firstGraphCollection()
-	if col != nil {
-		g := col.GetGraph()
-		if g != nil {
-			return g.Neighbors(nodeID)
-		}
-	}
-	return nil, nil
-}
-
-// inboundNeighborsInContext returns the inbound neighbors for a node,
-// using the epoch overlay when present and falling back to live graph.
-func (e *Executor) inboundNeighborsInContext(ctx context.Context, gtx *graph.Txn, nodeID uint64) ([]graph.Edge, error) {
-	if gtx != nil {
-		return gtx.InboundNeighborsOverlay(nodeID)
-	}
-	if epoch := epochFromContext(ctx); epoch != nil {
-		for _, colName := range epoch.graphNames() {
-			if txn, err := epoch.GraphTxn(colName); err == nil {
-				return txn.InboundNeighborsOverlay(nodeID)
-			}
-		}
-	}
-	col := e.db.firstGraphCollection()
-	if col != nil {
-		g := col.GetGraph()
-		if g != nil {
-			return g.InboundNeighbors(nodeID)
-		}
-	}
-	return nil, nil
-}
-
-// graphNames returns the collection names for which graph transactions exist.
-func (e *EpochTx) graphNames() []string {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	names := make([]string, 0, len(e.graphs))
-	for n := range e.graphs {
-		names = append(names, n)
-	}
-	return names
 }
 
 // buildGraphResultsFromCandidates resolves candidate node IDs to record IDs,
@@ -2679,24 +2596,6 @@ func (e *Executor) executeVectorOperatorSQL(ctx context.Context, plan *optimizer
 	return e.buildSelectResults(ctx, col, rows, plan), nil
 }
 
-// buildSelectResult enriches a single search result with the record's metadata
-// projected to the plan's column list.
-func (e *Executor) buildSelectResult(ctx context.Context, col *Collection, sr *SearchResult, plan *optimizer.PhysicalPlan) *SearchResults {
-	results := &SearchResults{}
-	if sr == nil {
-		return results
-	}
-	sr = e.attachMetadata(ctx, col, sr, plan)
-	results.Results = []*SearchResult{sr}
-	results.Total = 1
-	results.Columns = plan.Projections
-	if len(results.Columns) == 0 {
-		results.Columns = collectionColumns(col)
-	}
-	results.ColumnTypes = collectionColumnTypes(col, results.Columns)
-	return results
-}
-
 // buildSelectResults enriches a batch of search results with record metadata
 // projected to the plan's column list, then applies ORDER BY if requested.
 func (e *Executor) buildSelectResults(ctx context.Context, col *Collection, results []*SearchResult, plan *optimizer.PhysicalPlan) *SearchResults {
@@ -2888,33 +2787,6 @@ func (e *Executor) compositePrimaryKeyColumns(collection string, available []str
 		return nil
 	}
 	return result
-}
-
-func (e *Executor) isPrimaryKeyColumn(collection, column string) bool {
-	if col, err := e.db.GetCollection(collection); err == nil {
-		for _, name := range col.Config().PrimaryKeyColumns {
-			if strings.EqualFold(name, column) {
-				return true
-			}
-		}
-	}
-	e.db.mu.RLock()
-	cat := e.db.catalog
-	e.db.mu.RUnlock()
-	if cat == nil {
-		return false
-	}
-	hashes, err := cat.PrimaryKeyColumnHashes(catalog.HashIdentifier(collection))
-	if err != nil {
-		return false
-	}
-	columnHash := catalog.HashIdentifier(column)
-	for _, hash := range hashes {
-		if hash == columnHash {
-			return true
-		}
-	}
-	return false
 }
 
 // autoIncrementID reports whether the physical id column is a PostgreSQL
@@ -3956,8 +3828,8 @@ func (e *Executor) executeInsertGraphEdge(ctx context.Context, plan *optimizer.P
 	// Direct path: stage via txn and commit immediately.
 	txn := g.BeginTxn()
 	if err := txn.AddEdgeWithPropertiesJSON(srcNode, tgtNode, 1.0, kind, properties); err != nil {
-		txn.Rollback()
-		return nil, fmt.Errorf("staging graph edge: %w", err)
+		rollbackErr := txn.Rollback()
+		return nil, errors.Join(fmt.Errorf("staging graph edge: %w", err), rollbackErr)
 	}
 	if err := txn.Commit(ctx); err != nil {
 		return nil, fmt.Errorf("committing graph edge: %w", err)
@@ -6128,17 +6000,6 @@ func joinRecordValue(record Record, column string) (string, bool) {
 	return "", false
 }
 
-func joinResultMetadata(left, right Record) map[string]interface{} {
-	metadata := cloneMetadata(left.Metadata)
-	if metadata == nil {
-		metadata = make(map[string]interface{})
-	}
-	for key, value := range right.Metadata {
-		metadata[key] = value
-	}
-	return metadata
-}
-
 // implicitGraphCollection resolves a native top-level MATCH to the graph
 // relation that can satisfy its declarative constraints. Native Cypher has no
 // SQL FROM name, so choosing an arbitrary map entry is incorrect when a
@@ -7512,13 +7373,6 @@ func (e *Executor) executeCommonNeighborGraphJoinEpoch(ctx context.Context, plan
 		}
 	}
 	return materializeChainedGraphJoinRows(rows, plan), nil
-}
-
-func collectEpochGraphJoinTerminals(gtx *graph.Txn, g Graph, start uint64, edges []EdgePlan, maxHops int, label string) ([]uint64, error) {
-	if label == "" {
-		return collectEpochGraphJoinTerminalsForLabels(gtx, g, start, edges, maxHops, nil)
-	}
-	return collectEpochGraphJoinTerminalsForLabels(gtx, g, start, edges, maxHops, []string{label})
 }
 
 func collectEpochGraphJoinTerminalsForLabels(gtx *graph.Txn, g Graph, start uint64, edges []EdgePlan, maxHops int, labels []string) ([]uint64, error) {

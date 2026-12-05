@@ -7,6 +7,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/xDarkicex/libravdb/internal/testutil"
 )
 
 func TestStreamingIntegration_MemoryUsage(t *testing.T) {
@@ -124,7 +126,7 @@ func TestStreamingIntegration_ContextTimeout(t *testing.T) {
 			ID:     fmt.Sprintf("entry_%d", i),
 			Vector: []float32{float32(i), float32(i + 1), float32(i + 2)},
 		}
-		stream.Send(entry)
+		testutil.CheckError(t, stream.Send(entry))
 	}
 
 	// Wait for timeout

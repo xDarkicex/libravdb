@@ -72,11 +72,11 @@ func NewPruner(metric MetricType, payload *[48]byte, distFunc func(c1, c2 uint32
 func (p Pruner) Intersects(queryCentroidID uint32, queryRadius float32) bool {
 	if p.metric == MetricCosine {
 		cap := (*ECBBSphericalCap)(unsafe.Pointer(p.payload))
-		
+
 		if cap.Radius == 0 {
 			return true // Uninitialized or infinite bounds
 		}
-		
+
 		if p.distFunc != nil {
 			dist := p.distFunc(cap.CentroidID, queryCentroidID)
 			// If distance between centroids > sum of their radii, they don't intersect.
@@ -84,10 +84,10 @@ func (p Pruner) Intersects(queryCentroidID uint32, queryRadius float32) bool {
 				return false
 			}
 		}
-		
+
 		return true
 	}
-	
+
 	// Fallback for L2 / unhandled metric:
 	return true
 }
@@ -98,12 +98,12 @@ func (p Pruner) Intersects(queryCentroidID uint32, queryRadius float32) bool {
 func DimensionAwareCapacity(dims uint32) int {
 	// We assume a 64-byte overhead per vector (for slab pointer / local graph routing inside the page)
 	nodeSize := 64 + (dims * 4)
-	
+
 	if nodeSize > 4032 {
 		// Multi-page vector span required (D > 992)
 		// Return 1, meaning it consumes the whole page (and spills over to subsequent contiguous pages).
 		return 1
 	}
-	
+
 	return 4032 / int(nodeSize)
 }

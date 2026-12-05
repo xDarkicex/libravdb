@@ -7,10 +7,10 @@ import (
 
 // Page layout constants.
 const (
-	PageSize       = 4096  // total slot size (matches EdgeTablePage)
-	UserDataOffset = 64    // ShardedFreeList metadata header
+	PageSize       = 4096                      // total slot size (matches EdgeTablePage)
+	UserDataOffset = 64                        // ShardedFreeList metadata header
 	UserDataSize   = PageSize - UserDataOffset // 4032 bytes usable
-	MaxKeyLen      = 2048  // keys must fit in half a page
+	MaxKeyLen      = 2048                      // keys must fit in half a page
 
 	// Page flags (match LMDB conventions where possible).
 	P_BRANCH uint16 = 0x01
@@ -20,16 +20,16 @@ const (
 // BTreeHeader is 32 bytes at the start of the user data area.
 // Same size as EdgeTableHeader for consistency with the page pool.
 type BTreeHeader struct {
-	Generation   uint32 // MVCC version counter (atomic increment on mutation)
-	PageSlot     uint32 // own PageRegistry slot ID
-	RightSibling uint32 // B-link: right sibling PageRegistry ID (0 = none)
-	LeftSibling  uint32 // B-link: left sibling PageRegistry ID (0 = none)
-	FirstChild   uint32 // branch pages only: child for keys < first key (0 for leaf)
-	Count        uint16 // number of keys in this page
-	Flags        uint16 // P_LEAF | P_BRANCH
-	Lower        uint16 // byte offset: end of ptr array (grows downward from UserDataSize)
-	Upper        uint16 // byte offset: end of node data (grows upward from sizeof(Header))
-	HyalineSlot  uint16 // shard index for Hyaline SMR
+	Generation   uint32  // MVCC version counter (atomic increment on mutation)
+	PageSlot     uint32  // own PageRegistry slot ID
+	RightSibling uint32  // B-link: right sibling PageRegistry ID (0 = none)
+	LeftSibling  uint32  // B-link: left sibling PageRegistry ID (0 = none)
+	FirstChild   uint32  // branch pages only: child for keys < first key (0 for leaf)
+	Count        uint16  // number of keys in this page
+	Flags        uint16  // P_LEAF | P_BRANCH
+	Lower        uint16  // byte offset: end of ptr array (grows downward from UserDataSize)
+	Upper        uint16  // byte offset: end of node data (grows upward from sizeof(Header))
+	HyalineSlot  uint16  // shard index for Hyaline SMR
 	_            [2]byte // pad to 32 bytes
 }
 
@@ -121,9 +121,9 @@ func (p *BTreePage) findKey(key []byte) (idx int, found bool) {
 // BTreeNode is a 12-byte header followed by key and optional value data.
 // Equivalent to LMDB's MDB_node.
 type BTreeNode struct {
-	KeyLen uint16 // key length in bytes
-	ValLen uint16 // value length in bytes (0 for branch nodes)
-	Child  uint32 // child page slot ID (branch only; 0 for leaf)
+	KeyLen uint16  // key length in bytes
+	ValLen uint16  // value length in bytes (0 for branch nodes)
+	Child  uint32  // child page slot ID (branch only; 0 for leaf)
 	_      [4]byte // pad to 12 bytes
 	// Followed by: key[KeyLen] + value[ValLen] (leaf) or key[KeyLen] only (branch)
 }

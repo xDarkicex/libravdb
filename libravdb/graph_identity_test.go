@@ -44,10 +44,18 @@ func TestGraphNodeIDIsValidNoAlloc(t *testing.T) {
 
 func TestGraphNodeIDValidateNoAlloc(t *testing.T) {
 	// Both valid and invalid Validate paths must be allocation-free.
-	if n := testing.AllocsPerRun(100, func() { GraphNodeID(0).Validate() }); n > 0 {
+	invalidIsSentinel := false
+	if n := testing.AllocsPerRun(100, func() { invalidIsSentinel = GraphNodeID(0).Validate() == ErrInvalidGraphNodeID }); n > 0 {
 		t.Errorf("Validate(invalid) allocated %f per call", n)
 	}
-	if n := testing.AllocsPerRun(100, func() { GraphNodeID(42).Validate() }); n > 0 {
+	if !invalidIsSentinel {
+		t.Error("Validate(invalid) must return ErrInvalidGraphNodeID")
+	}
+	validIsNil := false
+	if n := testing.AllocsPerRun(100, func() { validIsNil = GraphNodeID(42).Validate() == nil }); n > 0 {
 		t.Errorf("Validate(valid) allocated %f per call", n)
+	}
+	if !validIsNil {
+		t.Error("Validate(valid) must return nil")
 	}
 }

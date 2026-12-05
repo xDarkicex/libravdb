@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/xDarkicex/libravdb/internal/graph"
+	"github.com/xDarkicex/libravdb/internal/testutil"
 )
 
 // snapshotAtLatest returns a stable timestamp that can be fed back through
@@ -73,7 +74,7 @@ func TestTemporalAcceptanceMatrix_HistoricalRecordsAndVectorRanking(t *testing.T
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(ctx)
+	defer func() { testutil.CheckError(t, db.Drop(ctx)) }()
 
 	col, err := db.CreateCollection(ctx, "docs", WithDimension(3), WithMetric(L2Distance))
 	if err != nil {
@@ -155,7 +156,7 @@ func TestTemporalAcceptanceMatrix_HistoricalGraphVisibility(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(ctx)
+	defer func() { testutil.CheckError(t, db.Drop(ctx)) }()
 
 	g, err := NewGraph(GraphConfig{})
 	if err != nil {
@@ -245,7 +246,7 @@ func TestTemporalAcceptanceMatrix_HistoricalEpochOverlay(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(ctx)
+	defer func() { testutil.CheckError(t, db.Drop(ctx)) }()
 
 	g, err := NewGraph(GraphConfig{})
 	if err != nil {
@@ -366,7 +367,7 @@ func TestTemporalAcceptanceMatrix_HistoricalSavepointRollback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(ctx)
+	defer func() { testutil.CheckError(t, db.Drop(ctx)) }()
 	col, err := db.CreateCollection(ctx, "docs", WithDimension(3))
 	if err != nil {
 		t.Fatalf("CreateCollection: %v", err)
@@ -432,7 +433,7 @@ func TestTemporalAcceptanceMatrix_ConcurrentSessions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(ctx)
+	defer func() { testutil.CheckError(t, db.Drop(ctx)) }()
 	col, err := db.CreateCollection(ctx, "docs", WithDimension(3))
 	if err != nil {
 		t.Fatalf("CreateCollection: %v", err)

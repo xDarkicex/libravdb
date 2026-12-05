@@ -135,7 +135,7 @@ func TestV2NoQuantizerRoundTrip(t *testing.T) {
 func TestV3PQNilConfig(t *testing.T) {
 	const dim = 8
 	cfg := &Config{Dimension: dim, NClusters: 2, NProbes: 2, Metric: util.L2Distance,
-		Quantization: &quant.QuantizationConfig{Type: quant.ProductQuantization, Codebooks: 2, Bits: 4, TrainRatio: 1},
+		Quantization:  &quant.QuantizationConfig{Type: quant.ProductQuantization, Codebooks: 2, Bits: 4, TrainRatio: 1},
 		MaxIterations: 20, Tolerance: 1e-4, RandomSeed: 7,
 	}
 	idx, err := NewIVFPQ(cfg)
@@ -190,7 +190,7 @@ func TestV3PQNilConfig(t *testing.T) {
 func TestScalarRoundTrip(t *testing.T) {
 	const dim = 8
 	cfg := &Config{Dimension: dim, NClusters: 2, NProbes: 2, Metric: util.L2Distance,
-		Quantization: &quant.QuantizationConfig{Type: quant.ScalarQuantization, Bits: 8, TrainRatio: 1},
+		Quantization:  &quant.QuantizationConfig{Type: quant.ScalarQuantization, Bits: 8, TrainRatio: 1},
 		MaxIterations: 20, Tolerance: 1e-4, RandomSeed: 7,
 	}
 	idx, err := NewIVFPQ(cfg)
@@ -245,7 +245,7 @@ func TestScalarRoundTrip(t *testing.T) {
 func TestFSQRoundTrip(t *testing.T) {
 	const dim = 8
 	cfg := &Config{Dimension: dim, NClusters: 2, NProbes: 2, Metric: util.L2Distance,
-		Quantization: &quant.QuantizationConfig{Type: quant.FiniteScalarQuantization, Bits: 8, TrainRatio: 1},
+		Quantization:  &quant.QuantizationConfig{Type: quant.FiniteScalarQuantization, Bits: 8, TrainRatio: 1},
 		MaxIterations: 20, Tolerance: 1e-4, RandomSeed: 7,
 	}
 	idx, err := NewIVFPQ(cfg)
@@ -459,7 +459,6 @@ func buildV2Bytes(t *testing.T, dim, clusters, codebooks, bits, subDim int, cent
 	w.u32(cs)
 	return w.buf
 }
-
 
 // --- hardening: truncation at multiple structural boundaries ---
 
@@ -1062,8 +1061,8 @@ func TestV2PQCodebookExceedsCeiling(t *testing.T) {
 	w.u32(2)
 	w.u8(0)
 	w.u8(1)
-	w.u32(1024)  // codebooks
-	w.u8(4)      // bits
+	w.u32(1024) // codebooks
+	w.u8(4)     // bits
 	w.u32(20)
 	w.f64(1e-4)
 	w.i64(0)
@@ -1075,9 +1074,9 @@ func TestV2PQCodebookExceedsCeiling(t *testing.T) {
 			w.f32(0)
 		}
 	}
-	w.u32(1024)    // subspaces
-	w.u32(65536)   // centroidsPerSS
-	w.u32(4)       // subDim
+	w.u32(1024)  // subspaces
+	w.u32(65536) // centroidsPerSS
+	w.u32(4)     // subDim
 	cs := crc32.Checksum(w.buf, crc32.MakeTable(crc32.Castagnoli))
 	w.u32(cs)
 	if err := idx.DeserializeFromBytes(context.Background(), w.buf); err == nil {
@@ -1093,15 +1092,15 @@ func TestFSQDeserializeStateInvalidInvariants(t *testing.T) {
 	// Write valid header, then invalid levels/bitWidths.
 	buf := make([]byte, 0, 16+8*36)
 	w := &sliceWriter{buf: buf}
-	w.u32(8)     // dim
-	w.u32(8)     // bits
-	w.f64(0.5)   // trainRatio
+	w.u32(8)   // dim
+	w.u32(8)   // bits
+	w.f64(0.5) // trainRatio
 	// levels: write 5 (bitWidth should be 2), but write bitWidth=1
 	for i := 0; i < 8; i++ {
-		w.u32(5)   // level=5, bitsForLevel(5)==3
+		w.u32(5) // level=5, bitsForLevel(5)==3
 	}
 	for i := 0; i < 8; i++ {
-		w.u32(1)   // wrong: expected 3, got 1
+		w.u32(1) // wrong: expected 3, got 1
 	}
 	// Fill remaining f32 arrays with zeros.
 	for i := 0; i < 8*7; i++ {
@@ -1122,7 +1121,7 @@ func TestScalarLargeCodeRoundTrip(t *testing.T) {
 		t.Fatalf("test precondition: code size %d must be >256", codeSz)
 	}
 	cfg := &Config{Dimension: dim, NClusters: 2, NProbes: 2, Metric: util.L2Distance,
-		Quantization: &quant.QuantizationConfig{Type: quant.ScalarQuantization, Bits: bits, TrainRatio: 0.5},
+		Quantization:  &quant.QuantizationConfig{Type: quant.ScalarQuantization, Bits: bits, TrainRatio: 0.5},
 		MaxIterations: 10, Tolerance: 1e-4, RandomSeed: 7,
 	}
 	idx, err := NewIVFPQ(cfg)
@@ -1179,7 +1178,7 @@ func TestFSQLargeCodeRoundTrip(t *testing.T) {
 		t.Fatalf("test precondition: code size %d must be >256", codeSz)
 	}
 	cfg := &Config{Dimension: dim, NClusters: 2, NProbes: 2, Metric: util.L2Distance,
-		Quantization: &quant.QuantizationConfig{Type: quant.FiniteScalarQuantization, Bits: bits, TrainRatio: 0.5},
+		Quantization:  &quant.QuantizationConfig{Type: quant.FiniteScalarQuantization, Bits: bits, TrainRatio: 0.5},
 		MaxIterations: 10, Tolerance: 1e-4, RandomSeed: 7,
 	}
 	idx, err := NewIVFPQ(cfg)
@@ -1262,8 +1261,8 @@ func TestPersistenceRejectsCodeLenAboveFormatMax(t *testing.T) {
 	}
 	w.u32(2)
 	w.u32(0)
-	w.u32(1)             // 1 entry
-	w.u32(1)             // ordinal
+	w.u32(1)                // 1 entry
+	w.u32(1)                // ordinal
 	w.u32(uint32(aboveMax)) // code length above ceiling
 	cs := crc32.Checksum(w.buf, crc32.MakeTable(crc32.Castagnoli))
 	w.u32(cs)
@@ -1298,7 +1297,7 @@ func TestFSQCustomLevelRoundTrip(t *testing.T) {
 	t.Logf("codeSize=%d totalBits=%d", expectedCS, totalBits)
 
 	cfg := &Config{Dimension: dim, NClusters: 2, NProbes: 2, Metric: util.L2Distance,
-		Quantization: &quant.QuantizationConfig{Type: quant.FiniteScalarQuantization, Bits: 8, TrainRatio: 0.5, Levels: levels},
+		Quantization:  &quant.QuantizationConfig{Type: quant.FiniteScalarQuantization, Bits: 8, TrainRatio: 0.5, Levels: levels},
 		MaxIterations: 10, Tolerance: 1e-4, RandomSeed: 7,
 	}
 	idx, err := NewIVFPQ(cfg)
@@ -1401,18 +1400,4 @@ func TestFSQExceedsUint32MaxRejected(t *testing.T) {
 		t.Fatal("expected FSQ rejection of level exceeding uint32 max")
 	}
 	t.Logf("FSQ Configure rejected: %v", err)
-}
-
-// Required for test to compile.
-func bitsForLevel(level int) int {
-	bits := 0
-	value := level - 1
-	for value > 0 {
-		bits++
-		value >>= 1
-	}
-	if bits == 0 {
-		return 1
-	}
-	return bits
 }

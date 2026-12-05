@@ -231,23 +231,6 @@ func acquirePooledOrdinalBitmap(col *Collection, membership ordinalMembership, b
 	return bitmap
 }
 
-// decodeBTreeValue unpacks the B-tree encoded value into ordinal, version, and
-// graph node ID. Mirrors btree.DecodeValue.
-func decodeBTreeValue(val []byte) (ordinal uint32, version uint32, graphNodeID uint64) {
-	if len(val) < 4 {
-		return 0, 0, 0
-	}
-	ordinal = uint32(val[0]) | uint32(val[1])<<8 | uint32(val[2])<<16 | uint32(val[3])<<24
-	if len(val) >= 8 {
-		version = uint32(val[4]) | uint32(val[5])<<8 | uint32(val[6])<<16 | uint32(val[7])<<24
-	}
-	if len(val) >= 16 {
-		graphNodeID = uint64(val[8]) | uint64(val[9])<<8 | uint64(val[10])<<16 | uint64(val[11])<<24 |
-			uint64(val[12])<<32 | uint64(val[13])<<40 | uint64(val[14])<<48 | uint64(val[15])<<56
-	}
-	return
-}
-
 // countRecords returns the approximate record count for selectivity estimation.
 // Used when the exact count from ListAll is unavailable (bitset path).
 func (c *Collection) countRecords() int {

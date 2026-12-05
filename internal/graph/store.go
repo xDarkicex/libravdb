@@ -101,169 +101,6 @@ func (t *Txn) Commit(ctx context.Context) error {
 	return err
 }
 
-// commitCow performs batch-clone commit for epoch transactions.
-// Staged edges are grouped by affected node, each node's page chain is
-// cloned once, all edges are applied to the clone, and the index is
-// atomically swapped.
-func (t *Txn) commitCow() error {
-	g := t.store
-	if len(t.nodeDrops) > 0 {
-		// Handle node drops through the existing path for now.
-		return g.applyCommittedOps(t.adds, t.removes, t.nodeDrops)
-	}
-
-	// Phase A: Group staged adds/removes by affected node.
-	// forwardAdds: edges to add to forward index (keyed by src node)
-	// reverseAdds: edges to add to reverse index (keyed by tgt node)
-	type edgeWithKind struct {
-		tgt    uint64
-		kind   uint8
-		weight float32
-	}
-	type edgeWithProperties struct {
-		Edge
-		Properties []byte
-	}
-	forwardAdds := make(map[uint64][]edgeWithProperties)
-	reverseAdds := make(map[uint64][]edgeWithProperties)
-	forwardRemoves := make(map[uint64][]edgeWithKind)
-
-	for _, op := range t.adds {
-		fEdge := Edge{Target: op.Tgt, Weight: op.Weight}
-		fEdge.SetKind(op.Kind)
-		fEdge.PropertyRef = 0
-		forwardAdds[op.Src] = append(forwardAdds[op.Src], edgeWithProperties{Edge: fEdge, Properties: op.Properties})
-
-		rEdge := Edge{Target: op.Src, Weight: op.Weight}
-		rEdge.SetKind(op.Kind)
-		reverseAdds[op.Tgt] = append(reverseAdds[op.Tgt], edgeWithProperties{Edge: rEdge, Properties: op.Properties})
-	}
-	for _, op := range t.removes {
-		forwardRemoves[op.Src] = append(forwardRemoves[op.Src], edgeWithKind{op.Tgt, op.Kind, 0})
-	}
-
-	// Phase B: Clone page chains and apply edges.
-	cowPages := make(map[uint64]*EdgeTablePage)
-	cowReverse := make(map[uint64]*EdgeTablePage)
-
-	for nodeID, edges := range forwardAdds {
-		shard := int(nodeID % uint64(g.cfg.PageShards))
-		oldPage := g.index.Lookup(nodeID)
-		var page *EdgeTablePage
-		if oldPage != nil {
-			var err error
-			page, err = g.clonePageChain(oldPage, g.pagePools[0], shard)
-			if err != nil {
-				return fmt.Errorf("clone forward page for node %d: %w", nodeID, err)
-			}
-		} else {
-			// First edge for this node: allocate a fresh page.
-			page = g.newPage(g.pagePools[0], shard)
-		}
-		for _, e := range edges {
-			if err := g.writeEdgeToClonedPage(page, e.Edge, e.Properties, g.pagePools[0], shard); err != nil {
-				return fmt.Errorf("write forward edge properties for node %d: %w", nodeID, err)
-			}
-		}
-		cowPages[nodeID] = page
-	}
-
-	for nodeID, edges := range reverseAdds {
-		shard := int(nodeID % uint64(g.cfg.PageShards))
-		oldPage := g.reverse.locator.Lookup(nodeID)
-		var page *EdgeTablePage
-		if oldPage != nil {
-			var err error
-			page, err = g.clonePageChain(oldPage, g.reverse.pool, shard)
-			if err != nil {
-				return fmt.Errorf("clone reverse page for node %d: %w", nodeID, err)
-			}
-		} else {
-			page = g.newPage(g.reverse.pool, shard)
-		}
-		for _, e := range edges {
-			if err := g.writeEdgeToClonedPage(page, e.Edge, e.Properties, g.reverse.pool, shard); err != nil {
-				return fmt.Errorf("write reverse edge properties for node %d: %w", nodeID, err)
-			}
-		}
-		cowReverse[nodeID] = page
-	}
-
-	// Phase C: Atomic index swap.
-	for nodeID, newPage := range cowPages {
-		oldPage := g.index.Lookup(nodeID)
-		if oldPage != nil {
-			// Retire the old chain before publishing the replacement. Looking up
-			// the node after publishing would otherwise retire the new page.
-			g.index.Delete(nodeID)
-			g.index.Insert(nodeID, oldPage)
-			if err := g.retirePageChain(nodeID, g.index, g.pagePools[0]); err != nil {
-				return err
-			}
-		}
-		g.index.Insert(nodeID, newPage)
-	}
-	for nodeID, newPage := range cowReverse {
-		g.reverse.locator.Insert(nodeID, newPage)
-	}
-
-	// Phase D: Record temporal edge intervals for LSN-based queries.
-	if g.walWriter != nil {
-		commitLSN := g.globalStamp.Load() // approximate; real LSN would come from WAL
-		g.recordEdgeCommitLSN(uint64(commitLSN), t.adds, t.removes, t.nodeDrops)
-	}
-
-	t.adds = nil
-	t.removes = nil
-	t.nodeDrops = nil
-	return nil
-}
-
-// writeEdgeToClonedPage appends an edge to a cloned page chain.
-// The clone is a full deep copy registered in g.pageReg, so overflow
-// chain traversal works via g.pageReg.Get(cloned.Header.Overflow).
-// No spinlock — the clone is private to this goroutine.
-func (g *graphStore) writeEdgeToClonedPage(page *EdgeTablePage, edge Edge, properties []byte, pool *memory.ShardedFreeList, shard int) error {
-	if len(properties) > 0 {
-		ref, err := g.appendPropertyBytes(page, properties, pool, shard)
-		if err != nil {
-			return err
-		}
-		edge.PropertyRef = ref
-	}
-	totalCount := page.Header.Count
-	if totalCount < EdgePageInlineCapacity {
-		page.Inline[totalCount] = edge
-		page.Header.Count++
-		return nil
-	}
-
-	currPage := page
-	edgesToSkip := totalCount
-	for edgesToSkip >= EdgePageCapacity {
-		if currPage.Header.Overflow == 0 {
-			return fmt.Errorf("edge page chain is missing overflow page")
-		}
-		currPage = g.pageReg.Get(currPage.Header.Overflow)
-		if currPage == nil {
-			return fmt.Errorf("edge page chain references missing overflow page")
-		}
-		edgesToSkip -= EdgePageCapacity
-	}
-
-	if edgesToSkip < EdgePageInlineCapacity {
-		currPage.Inline[edgesToSkip] = edge
-	} else {
-		idx := edgesToSkip - EdgePageInlineCapacity
-		if idx < EdgePageOverflowCapacity {
-			extra := unsafe.Slice((*Edge)(unsafe.Pointer(&currPage.Padding[0])), EdgePageOverflowCapacity)
-			extra[idx] = edge
-		}
-	}
-	page.Header.Count++
-	return nil
-}
-
 // Rollback discards all staged graph mutations. Since graph operations are
 // published only by Commit, rollback never appends WAL frames and never
 // changes the live topology.
@@ -845,8 +682,7 @@ func NewGraph(cfg GraphConfig) (Graph, error) {
 		Prealloc:  false,
 	}, 64, cfg.PageShards)
 	if err != nil {
-		edgePool.Free()
-		return nil, err
+		return nil, freeGraphPools(err, edgePool)
 	}
 
 	bitsetPool, err := memory.NewShardedFreeList(memory.FreeListConfig{
@@ -857,9 +693,7 @@ func NewGraph(cfg GraphConfig) (Graph, error) {
 		Prealloc:  false,
 	}, 64, 64)
 	if err != nil {
-		edgePool.Free()
-		pagePool0.Free()
-		return nil, err
+		return nil, freeGraphPools(err, edgePool, pagePool0)
 	}
 
 	frontierPool, err := memory.NewShardedFreeList(memory.FreeListConfig{
@@ -870,19 +704,12 @@ func NewGraph(cfg GraphConfig) (Graph, error) {
 		Prealloc:  false,
 	}, 64, 64)
 	if err != nil {
-		edgePool.Free()
-		pagePool0.Free()
-		bitsetPool.Free()
-		return nil, err
+		return nil, freeGraphPools(err, edgePool, pagePool0, bitsetPool)
 	}
 
 	revIdx, err := newReverseIndex(cfg)
 	if err != nil {
-		edgePool.Free()
-		pagePool0.Free()
-		bitsetPool.Free()
-		frontierPool.Free()
-		return nil, err
+		return nil, freeGraphPools(err, edgePool, pagePool0, bitsetPool, frontierPool)
 	}
 
 	return &graphStore{
@@ -901,6 +728,19 @@ func NewGraph(cfg GraphConfig) (Graph, error) {
 		manifest:       NewDBManifest(),
 		labelToNodes:   make(map[string][]uint64),
 	}, nil
+}
+
+func freeGraphPools(cause error, pools ...*memory.ShardedFreeList) error {
+	errs := []error{cause}
+	for _, pool := range pools {
+		if pool == nil {
+			continue
+		}
+		if err := pool.Free(); err != nil {
+			errs = append(errs, fmt.Errorf("free graph pool: %w", err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func tryLockPage(m *uint64) bool {
@@ -1635,84 +1475,6 @@ func (g *graphStore) NeighborsAtLSNWithProperties(nodeID uint64, snapshotLSN uin
 	return result, nil
 }
 
-// clonePageChain deep-copies a page and its entire overflow chain.
-// The clone is allocated from the given pool and registered in the page
-// registry. The spinlock is reset (private page, no concurrent writers).
-// The edge/property page chains are both deep-copied. Property references use
-// a logical offset plus a page-chain root, so cloned edges are rewritten to
-// the cloned property root before publication.
-func (g *graphStore) clonePageChain(head *EdgeTablePage, pool *memory.ShardedFreeList, shard int) (*EdgeTablePage, error) {
-	if head == nil {
-		return nil, nil
-	}
-
-	actualPool, slotBytes, err := g.allocatePageSlot(pool, shard)
-	if err != nil {
-		return nil, err
-	}
-	g.metrics.pagesAllocated.Add(1)
-
-	cloned := (*EdgeTablePage)(unsafe.Pointer(&slotBytes[64]))
-	*cloned = *head // shallow copy entire 4096 bytes
-	cloned.Header.Mutex = 0
-	g.rememberPageOwner(cloned, actualPool)
-	cloned.Header.PageSlot = g.pageReg.Register(cloned)
-	oldPropertyRoot := head.Header.PropertyRoot
-	if oldPropertyRoot != 0 {
-		newPropertyRoot, err := g.clonePropertyChain(oldPropertyRoot, pool, shard)
-		if err != nil {
-			g.pageReg.Unregister(cloned.Header.PageSlot)
-			g.forgetPageOwner(cloned)
-			if deallocErr := actualPool.Deallocate(slotBytes); deallocErr != nil {
-				return nil, errors.Join(err, deallocErr)
-			}
-			g.metrics.pagesAllocated.Add(^uint64(0))
-			return nil, err
-		}
-		cloned.Header.PropertyRoot = newPropertyRoot
-		g.rewritePropertyRefs(cloned, oldPropertyRoot, newPropertyRoot)
-	}
-
-	// Clone overflow chain recursively.
-	if head.Header.Overflow != 0 {
-		overflow := g.pageReg.Get(head.Header.Overflow)
-		clonedOverflow, err := g.clonePageChain(overflow, pool, shard)
-		if err != nil {
-			g.pageReg.Unregister(cloned.Header.PageSlot)
-			g.forgetPageOwner(cloned)
-			if deallocErr := actualPool.Deallocate(slotBytes); deallocErr != nil {
-				return nil, errors.Join(err, deallocErr)
-			}
-			g.metrics.pagesAllocated.Add(^uint64(0)) // decrement
-			return nil, err
-		}
-		cloned.Header.Overflow = clonedOverflow.Header.PageSlot
-	}
-
-	return cloned, nil
-}
-
-// newPage allocates and initializes a fresh edge table page.
-func (g *graphStore) newPage(pool *memory.ShardedFreeList, shard int) *EdgeTablePage {
-	actualPool, slotBytes, err := g.allocatePageSlot(pool, shard)
-	if err != nil {
-		return nil
-	}
-	g.metrics.pagesAllocated.Add(1)
-	page := (*EdgeTablePage)(unsafe.Pointer(&slotBytes[64]))
-	page.Header.Count = 0
-	page.Header.InlineCap = EdgePageInlineCapacity
-	page.Header.Overflow = 0
-	page.Header.PropertyRoot = 0
-	page.Header.Generation = 0
-	page.Header.Mutex = 0
-	page.Header.HyalineSlot = uint16(shard)
-	page.Header.LayoutTag = LayoutV3
-	g.rememberPageOwner(page, actualPool)
-	page.Header.PageSlot = g.pageReg.Register(page)
-	return page
-}
-
 func (g *graphStore) retirePageChain(nodeID uint64, index *EdgeTableIndex, pool *memory.ShardedFreeList) error {
 	shard := int(nodeID % uint64(g.cfg.PageShards))
 	return g.withHyalineWrite(pool, shard, func() error {
@@ -2270,34 +2032,6 @@ func (g *graphStore) graphAvailableUnlocked() bool {
 	return g.index != nil && g.reverse != nil && g.reverse.locator != nil && len(g.pagePools) > 0 && g.pagePools[0] != nil
 }
 
-func (g *graphStore) degreeFromTable(nodeID uint64, index *EdgeTableIndex, pool *memory.ShardedFreeList, shards int) (int, error) {
-	shard := nodeID % uint64(shards)
-
-retry:
-	guard, err := g.enterHyaline(pool, int(shard))
-	if err != nil {
-		return 0, err
-	}
-
-	page := index.Lookup(nodeID)
-	if page == nil {
-		return 0, guard.leave()
-	}
-
-	// page already set
-	gen := atomic.LoadUint32(&page.Header.Generation)
-	count := int(page.Header.Count)
-
-	if atomic.LoadUint32(&page.Header.Generation) != gen {
-		if err := guard.leave(); err != nil {
-			return 0, err
-		}
-		goto retry
-	}
-
-	return count, guard.leave()
-}
-
 func (g *graphStore) NeighborsAny(nodeID uint64, kindSet KindSet) ([]Edge, error) {
 	edges, err := g.Neighbors(nodeID)
 	if err != nil {
@@ -2430,48 +2164,45 @@ func (g *graphStore) Close() error {
 	g.pagePoolsMu.Lock()
 	defer g.pagePoolsMu.Unlock()
 
-	var indexErr, err1, err2, err3, err4 error
+	var closeErrs []error
 	if g.index != nil {
-		indexErr = g.index.Close()
+		if err := g.index.Close(); err != nil {
+			closeErrs = append(closeErrs, fmt.Errorf("close graph index: %w", err))
+		}
 		g.index = nil
 	}
 	if g.edgePool != nil {
-		err1 = g.edgePool.Free()
+		if err := g.edgePool.Free(); err != nil {
+			closeErrs = append(closeErrs, fmt.Errorf("free edge pool: %w", err))
+		}
 		g.edgePool = nil
 	}
 	pagePools := g.pagePools
 	g.pagePools = nil
 	for _, p := range pagePools {
-		p.Free()
+		if err := p.Free(); err != nil {
+			closeErrs = append(closeErrs, fmt.Errorf("free page pool: %w", err))
+		}
 	}
 	if g.bitsetPool != nil {
-		err3 = g.bitsetPool.Free()
+		if err := g.bitsetPool.Free(); err != nil {
+			closeErrs = append(closeErrs, fmt.Errorf("free bitset pool: %w", err))
+		}
 		g.bitsetPool = nil
 	}
 	if g.frontierPool != nil {
-		err4 = g.frontierPool.Free()
+		if err := g.frontierPool.Free(); err != nil {
+			closeErrs = append(closeErrs, fmt.Errorf("free frontier pool: %w", err))
+		}
 		g.frontierPool = nil
 	}
 	if g.reverse != nil {
-		if err := g.reverse.Close(); err != nil && err4 == nil {
-			err4 = err
-		} else {
-			g.reverse = nil
+		if err := g.reverse.Close(); err != nil {
+			closeErrs = append(closeErrs, fmt.Errorf("close reverse index: %w", err))
 		}
+		g.reverse = nil
 	}
-	if indexErr != nil {
-		return indexErr
-	}
-	if err1 != nil {
-		return err1
-	}
-	if err2 != nil {
-		return err2
-	}
-	if err3 != nil {
-		return err3
-	}
-	return err4
+	return errors.Join(closeErrs...)
 }
 
 func (g *graphStore) rebuildReverseIndex() {

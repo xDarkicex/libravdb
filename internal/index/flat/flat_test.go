@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/xDarkicex/libravdb/internal/testutil"
 	"github.com/xDarkicex/libravdb/internal/util"
 )
 
@@ -543,7 +544,7 @@ func BenchmarkFlatInsert(b *testing.B) {
 			ID:     fmt.Sprintf("v%d", i),
 			Vector: vector,
 		}
-		idx.Insert(ctx, entry)
+		testutil.CheckError(b, idx.Insert(ctx, entry))
 	}
 }
 
@@ -570,7 +571,7 @@ func BenchmarkFlatSearch(b *testing.B) {
 			ID:     fmt.Sprintf("v%d", i),
 			Vector: vector,
 		}
-		idx.Insert(ctx, entry)
+		testutil.CheckError(b, idx.Insert(ctx, entry))
 	}
 
 	query := make([]float32, 128)
@@ -580,7 +581,8 @@ func BenchmarkFlatSearch(b *testing.B) {
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		idx.Search(ctx, query, 10, nil)
+		_, err := idx.Search(ctx, query, 10, nil)
+		testutil.CheckError(b, err)
 	}
 }
 
@@ -592,7 +594,7 @@ func TestFlatInsert_ClonesMetadata(t *testing.T) {
 		Metadata: map[string]interface{}{"k": "v"},
 	}
 	ctx := context.Background()
-	idx.Insert(ctx, entry)
+	testutil.CheckError(t, idx.Insert(ctx, entry))
 	entry.Metadata["k"] = "mutated"
 	results, _ := idx.Search(ctx, []float32{1}, 1, nil)
 	if results[0].Metadata["k"] != "v" {

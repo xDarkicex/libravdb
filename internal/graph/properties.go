@@ -112,28 +112,6 @@ func EncodeEdgeProperties(properties map[string]interface{}) ([]byte, error) {
 	return NormalizeEdgeProperties(raw)
 }
 
-func decodeEdgePropertyObject(raw []byte) (map[string]interface{}, error) {
-	if len(raw) == 0 {
-		return nil, nil
-	}
-	if raw[0] != EdgePropertyEncodingVersion {
-		return nil, fmt.Errorf("unsupported edge property encoding version %d", raw[0])
-	}
-	dec, err := getGraphDecoder()
-	if err != nil {
-		return nil, err
-	}
-	defer putGraphDecoder(dec)
-	if err := dec.Parse(raw[1:]); err != nil {
-		return nil, err
-	}
-	object, ok := edgePropertyNative(dec.Root())
-	if !ok {
-		return nil, fmt.Errorf("edge properties must be a JSON object")
-	}
-	return object.(map[string]interface{}), nil
-}
-
 // EdgePropertyJSON returns the canonical JSON object without the internal
 // envelope. It returns a copy suitable for application/API use.
 func EdgePropertyJSON(raw []byte) ([]byte, error) {
@@ -144,38 +122,6 @@ func EdgePropertyJSON(raw []byte) ([]byte, error) {
 		return nil, fmt.Errorf("unsupported edge property encoding version %d", raw[0])
 	}
 	return append([]byte(nil), raw[1:]...), nil
-}
-
-func edgePropertyValue(value interface{}) (EdgePropertyValue, bool) {
-	if number, ok := value.(interface {
-		String() string
-		Float64() (float64, error)
-		Int64() (int64, error)
-	}); ok {
-		f, err := number.Float64()
-		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
-			return EdgePropertyValue{}, false
-		}
-		return EdgePropertyValue{Kind: EdgePropertyNumber, Number: f}, true
-	}
-	switch v := value.(type) {
-	case nil:
-		return EdgePropertyValue{Kind: EdgePropertyNull}, true
-	case float64:
-		if math.IsNaN(v) || math.IsInf(v, 0) {
-			return EdgePropertyValue{}, false
-		}
-		return EdgePropertyValue{Kind: EdgePropertyNumber, Number: v}, true
-	case string:
-		return EdgePropertyValue{Kind: EdgePropertyString, String: v}, true
-	case bool:
-		return EdgePropertyValue{Kind: EdgePropertyBool, Bool: v}, true
-	default:
-		// Objects and arrays are valid stored JSON values, but scalar
-		// comparisons against them are deliberately not part of this first
-		// predicate implementation.
-		return EdgePropertyValue{}, false
-	}
 }
 
 func findEdgeProperty(raw []byte, name string) (EdgePropertyValue, bool) {

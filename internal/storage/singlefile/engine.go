@@ -468,10 +468,6 @@ type Engine struct {
 
 	// Graph edge batch queue — coalesces multiple Txn.Commit() calls into
 	// one WAL transaction, amortizing lock acquisition and fsync cost.
-	graphEdgeMu      sync.Mutex
-	pendingAdds      []storage.GraphEdgeOp
-	pendingRemoves   []storage.GraphEdgeOp
-	pendingNodeDrops []storage.GraphNodeDropOp
 
 	pendingCommunityChunk    []byte
 	pendingCommunityChecksum uint32
@@ -687,16 +683,6 @@ func (b *batchEntry) entryAt(i int) *index.VectorEntry {
 		return b.entry
 	}
 	return b.entries[i]
-}
-
-func (b *batchEntry) encodedAt(i int) encodedPayload {
-	if b.entry != nil {
-		return b.encodedOne
-	}
-	if i < len(b.encoded) {
-		return b.encoded[i]
-	}
-	return encodedPayload{}
 }
 
 // startBatchFlusher is a hook for testing. It starts the background flusher goroutine.
@@ -918,7 +904,9 @@ func (e *Engine) releaseFailedOpen() {
 		}
 	}
 	if e.reverseDir != nil {
-		e.reverseDir.close()
+		if err := e.reverseDir.close(); err != nil {
+			log.Printf("singlefile: release failed-open reverse directory: %v", err)
+		}
 		e.reverseDir = nil
 	}
 }
@@ -1035,7 +1023,11 @@ func (e *Engine) openExistingWithHeader(header *fileHeader) error {
 	e.nextGraphNodeID.Store(e.state.NextGraphNodeID)
 	// Reset reverse directory for this open (close the pre-allocated one, create fresh).
 	if e.reverseDir != nil {
-		e.reverseDir.close()
+		if err := e.reverseDir.close(); err != nil {
+			e.fail(fmt.Errorf("close prior reverse directory: %w", err))
+			return err
+		}
+		e.reverseDir = nil
 	}
 	var revDirErr error
 	e.reverseDir, revDirErr = newReverseDirectory(e.reverseDirectoryLimit)
@@ -2459,10 +2451,6 @@ func (e *Engine) applyRecordPut(payload recordPutPayload, lsn uint64) error {
 	return e.applyRecordPutFields(payload.Collection, payload.ID, payload.Ordinal, payload.GraphNodeID, payload.Vector, payload.Metadata, lsn, false)
 }
 
-func (e *Engine) applyRecordPutOwned(payload recordPutPayload, lsn uint64, adopt bool) error {
-	return e.applyRecordPutFields(payload.Collection, payload.ID, payload.Ordinal, payload.GraphNodeID, payload.Vector, payload.Metadata, lsn, adopt)
-}
-
 // sflMetadataOverhead is the minimum reserved bytes at the start of each
 // ShardedFreeList slot. The memory package's SFL metadata occupies offsets
 // 0–43 (Hyaline chain at 0/8/16/24/32, structIdx+shardIdx at 40); rounded
@@ -3530,78 +3518,6 @@ func (e *Engine) AppendGraphEdges(ctx context.Context, adds, removes []storage.G
 	return durable.CommitLSN, nil
 }
 
-// flushPendingGraphEdgesLocked drains the graph edge batch queue and writes
-// one WAL transaction for all queued ops. Returns the commit LSN. Caller must
-// hold e.mu.
-func (e *Engine) flushPendingGraphEdgesLocked() (uint64, error) {
-	// The commit lock covers the LSN allocation and the append that go with
-	// it, and brings this instance up to date with the file first.
-	if err := e.beginCommit(); err != nil {
-		return 0, err
-	}
-	defer e.endCommit()
-	e.graphEdgeMu.Lock()
-	adds := e.pendingAdds
-	removes := e.pendingRemoves
-	nodeDrops := e.pendingNodeDrops
-	e.pendingAdds = nil
-	e.pendingRemoves = nil
-	e.pendingNodeDrops = nil
-	e.graphEdgeMu.Unlock()
-
-	if len(adds) == 0 && len(removes) == 0 && len(nodeDrops) == 0 {
-		return 0, nil
-	}
-
-	txID := e.nextTxID()
-	beginLSN := e.nextLSN()
-	frameCount := 2 + len(adds) + len(removes) + len(nodeDrops)
-	frames := make([]walRecord, frameCount)
-	frames[0] = newFrame(recordTypeTxBegin, beginLSN, txID, 0, emptyPayload())
-	prevLSN := beginLSN
-	fi := 1
-
-	for _, op := range adds {
-		l := e.nextLSN()
-		payload := encodeGraphEdgeAddPayload(graphEdgeAddPayload{
-			Collection: op.Collection, Src: op.Src, Tgt: op.Tgt, Weight: op.Weight, Kind: op.Kind, Properties: op.Properties,
-		})
-		frames[fi] = newFrame(recordTypeGraphEdgeAdd, l, txID, prevLSN, payload)
-		prevLSN = l
-		fi++
-	}
-	for _, op := range removes {
-		l := e.nextLSN()
-		payload := encodeGraphEdgeRemovePayload(graphEdgeRemovePayload{
-			Collection: op.Collection, Src: op.Src, Tgt: op.Tgt, Kind: op.Kind,
-		})
-		frames[fi] = newFrame(recordTypeGraphEdgeRemove, l, txID, prevLSN, payload)
-		prevLSN = l
-		fi++
-	}
-	for _, drop := range nodeDrops {
-		l := e.nextLSN()
-		payload := encodeGraphNodeDropPayload(graphNodeDropPayload{Collection: drop.Collection, NodeID: drop.NodeID})
-		frames[fi] = newFrame(recordTypeGraphNodeDrop, l, txID, prevLSN, payload)
-		prevLSN = l
-		fi++
-	}
-
-	commitLSN := e.nextLSN()
-	frames[fi] = e.makeTxCommitFrame(commitLSN, txID, prevLSN)
-
-	written, err := e.appendTransactionLocked(frames)
-	if err != nil {
-		if isAmbiguousWriteError(err) {
-			e.disableWrites()
-		}
-		return 0, err
-	}
-	e.walBytes += written
-	e.walTransactions++
-	return commitLSN, nil
-}
-
 // ensureFileExtendsPastReservedLocked ensures the file is large enough that
 // chunk appends (which use SeekEnd) don't land inside pages 0-3 (header,
 // metapages, catalog). Without this, a snapshot chunk could be overwritten
@@ -4601,7 +4517,7 @@ func (e *Engine) appendChunkHeaderPayloadLocked(kind uint16, headerPart, payload
 	return uint64(offset), nil
 }
 
-func (e *Engine) appendTransactionLocked(records []walRecord) (uint64, error) {
+func (e *Engine) appendTransactionLocked(records []walRecord) (lsn uint64, retErr error) {
 	defer releaseWALFramePayloads(records)
 	offset, err := e.file.Seek(0, io.SeekEnd)
 	if err != nil {
@@ -4618,7 +4534,11 @@ func (e *Engine) appendTransactionLocked(records []walRecord) (uint64, error) {
 		return 0, err
 	}
 	if temporaryArena != nil {
-		defer temporaryArena.Free()
+		defer func() {
+			if err := temporaryArena.Free(); err != nil {
+				retErr = errors.Join(retErr, fmt.Errorf("free temporary WAL arena: %w", err))
+			}
+		}()
 	}
 	var written uint64
 	for _, record := range records {
@@ -6369,11 +6289,12 @@ func (e *Engine) Close() error {
 		}
 	}
 	e.closed.Store(true)
+	var closeErr error
 	if e.reverseDir != nil {
-		e.reverseDir.close()
+		closeErr = e.reverseDir.close()
 		e.reverseDir = nil
 	}
-	return e.file.Close()
+	return errors.Join(closeErr, e.file.Close())
 }
 
 func (e *Engine) markDirtyLocked(walBytes uint64, ops int) {
@@ -6468,19 +6389,6 @@ func cloneEntry(record *recordValue) *index.VectorEntry {
 		Version:     record.Version,
 		GraphNodeID: record.GraphNodeID,
 	}
-}
-
-func (c *Collection) persisted() (*persistedCollection, error) {
-	c.engine.mu.RLock()
-	defer c.engine.mu.RUnlock()
-	if c.closed.Load() || c.engine.closed.Load() {
-		return nil, fmt.Errorf("collection %s is closed", c.name)
-	}
-	persisted := c.engine.state.Collections[c.name]
-	if persisted == nil || persisted.Deleted {
-		return nil, fmt.Errorf("collection %s not found", c.name)
-	}
-	return persisted, nil
 }
 
 // AssignOrdinals durably reserves ordinals before indexes or hooks use them.

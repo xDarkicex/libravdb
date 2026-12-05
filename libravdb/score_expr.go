@@ -45,10 +45,6 @@ func (e *graphMetricExpr) Eval(ctx *ScoreEvalContext) (float64, error) {
 	return ctx.GraphCentrality, nil
 }
 
-type columnExpr struct{ column string }
-
-func (e *columnExpr) Eval(ctx *ScoreEvalContext) (float64, error) { return 0, nil }
-
 type binaryArithExpr struct {
 	left  ScoreExpr
 	right ScoreExpr

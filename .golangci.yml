@@ -1,8 +1,5 @@
 version: "2"
 linters:
-  disable:
-    - errcheck
-    - unused
   exclusions:
     generated: lax
     presets:

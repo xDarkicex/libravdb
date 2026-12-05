@@ -431,7 +431,7 @@ func (mq *mockQuantizerForErrors) DistanceToQuery(compressed []byte, query []flo
 	return 0.3, nil
 }
 
-func (mq *mockQuantizerForErrors) SerializeState() ([]byte, error) { return []byte{}, nil }
+func (mq *mockQuantizerForErrors) SerializeState() ([]byte, error)    { return []byte{}, nil }
 func (mq *mockQuantizerForErrors) DeserializeState(data []byte) error { return nil }
 
 func (mq *mockQuantizerForErrors) CompressionRatio() float32 {

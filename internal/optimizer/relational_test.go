@@ -6,6 +6,7 @@ import (
 
 	"github.com/xDarkicex/lexer/parser"
 	btree "github.com/xDarkicex/libravdb/internal/index/btree"
+	"github.com/xDarkicex/libravdb/internal/testutil"
 )
 
 func TestRelational_E2E(t *testing.T) {
@@ -17,7 +18,7 @@ func TestRelational_E2E(t *testing.T) {
 	for i := 0; i < 10; i++ {
 		key := []byte{byte('a' + i)}
 		val := btree.EncodeValue(uint32(i), 1, 0)
-		tree.Insert(ctx, key, val)
+		testutil.CheckError(t, tree.Insert(ctx, key, val))
 	}
 
 	// 2. Parse SQL with WHERE id = 'c'
@@ -52,7 +53,7 @@ func TestRelational_E2E(t *testing.T) {
 	// 5. Test range scan: WHERE id > 'e'
 	sql2 := "SELECT id FROM users WHERE id > 'e'"
 	doc2 := &parser.QueryDoc{}
-	parser.Parse([]byte(sql2), doc2)
+	testutil.CheckError(t, parser.Parse([]byte(sql2), doc2))
 	stmt2 := &doc2.SelectStmts[0]
 	be2 := &doc2.BinaryExprs[stmt2.WhereExpr.ID]
 	sl2 := &doc2.Strings[be2.Right.ID]

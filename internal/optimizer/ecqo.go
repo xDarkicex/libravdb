@@ -65,7 +65,7 @@ func resolveVectorOperand(doc *parser.QueryDoc, src []byte, ref parser.NodeRef, 
 		}
 		return resolveVectorOperand(doc, src, doc.CastExprs[ref.ID].Expr, params)
 	case parser.NodeKindString:
-		return parseVectorLiteral(doc, src, ref.ID), nil
+		return parseVectorLiteral(doc, src, ref.ID)
 	case parser.NodeKindIdentifier:
 		id := &doc.Identifiers[ref.ID]
 		if vec, ok := resolveVectorParam(src, id, params); ok {
@@ -871,7 +871,9 @@ func (o *Optimizer) optimize(doc *parser.QueryDoc, src []byte, legacyParams map[
 		// Check for vector-anchored graph query:
 		// WHERE clause on a graph query that also has a VectorFunc
 		if plan.Kind == QueryKindGraph {
-			o.extractVectorAnchor(doc, src, stmt, plan, whereNode)
+			if err := o.extractVectorAnchor(doc, src, stmt, plan, whereNode); err != nil {
+				return nil, err
+			}
 		}
 
 		// Check for pgvector distance operators: vec <-> literal
@@ -884,7 +886,11 @@ func (o *Optimizer) optimize(doc *parser.QueryDoc, src []byte, legacyParams map[
 						plan.HasVectorSearch = true
 						plan.VectorIndexOID = id.TableOID
 						if be.Right.Kind == parser.NodeKindString {
-							plan.QueryVector = parseVectorLiteral(doc, src, be.Right.ID)
+							vector, err := parseVectorLiteral(doc, src, be.Right.ID)
+							if err != nil {
+								return nil, err
+							}
+							plan.QueryVector = vector
 						}
 					}
 				}
@@ -899,7 +905,11 @@ func (o *Optimizer) optimize(doc *parser.QueryDoc, src []byte, legacyParams map[
 					num := &doc.Numbers[be.Right.ID]
 					threshStr := string(src[num.Start:num.End])
 					var threshold float32
-					fmt.Sscanf(threshStr, "%f", &threshold)
+					parsed, err := strconv.ParseFloat(threshStr, 32)
+					if err != nil {
+						return nil, fmt.Errorf("parse similarity threshold: %w", err)
+					}
+					threshold = float32(parsed)
 					plan.Similarity = threshold
 				}
 			}
@@ -1218,7 +1228,9 @@ func (o *Optimizer) optimize(doc *parser.QueryDoc, src []byte, legacyParams map[
 	}
 
 	// Lower scoring expression from projection tree.
-	o.lowerScoreExprs(doc, stmt, plan)
+	if err := o.lowerScoreExprs(doc, stmt, plan); err != nil {
+		return nil, err
+	}
 
 	// Vector-func projections without a WHERE vector predicate are a full
 	// vector projection scan, not a relational scan. This must be decided
@@ -1343,7 +1355,11 @@ func (o *Optimizer) optimize(doc *parser.QueryDoc, src []byte, legacyParams map[
 		// Parse string to int
 		limitStr := string(src[num.Start:num.End])
 		var l int
-		fmt.Sscanf(limitStr, "%d", &l)
+		parsed, err := strconv.Atoi(limitStr)
+		if err != nil {
+			return nil, fmt.Errorf("parse LIMIT: %w", err)
+		}
+		l = parsed
 		plan.Limit = l
 	}
 	if stmt.OffsetExpr.Kind != parser.NodeKindUnknown {
@@ -1359,7 +1375,11 @@ func (o *Optimizer) optimize(doc *parser.QueryDoc, src []byte, legacyParams map[
 	} else if stmt.Offset >= 0 {
 		num := &doc.Numbers[stmt.Offset]
 		var offset int
-		fmt.Sscanf(string(src[num.Start:num.End]), "%d", &offset)
+		parsed, err := strconv.Atoi(string(src[num.Start:num.End]))
+		if err != nil {
+			return nil, fmt.Errorf("parse OFFSET: %w", err)
+		}
+		offset = parsed
 		if offset < 0 {
 			return nil, fmt.Errorf("OFFSET must not be negative")
 		}
@@ -1450,38 +1470,18 @@ func (o *Optimizer) resolveSnapshotLSN(doc *parser.QueryDoc, src []byte, start, 
 
 // extractVectorAnchor detects a vector predicate in the WHERE clause of a graph query
 // and populates HasVectorAnchor / GraphAnchorVector on the plan.
-func (o *Optimizer) extractVectorAnchor(doc *parser.QueryDoc, src []byte, stmt *parser.SelectStmt, plan *PhysicalPlan, whereNode parser.NodeRef) {
+func (o *Optimizer) extractVectorAnchor(doc *parser.QueryDoc, src []byte, stmt *parser.SelectStmt, plan *PhysicalPlan, whereNode parser.NodeRef) error {
 	// Walk the expression tree looking for a VectorFunc
-	o.findVectorFunc(doc, src, whereNode, plan)
+	return o.findVectorFunc(doc, src, whereNode, plan)
 }
 
-func (o *Optimizer) findVectorFunc(doc *parser.QueryDoc, src []byte, node parser.NodeRef, plan *PhysicalPlan) {
+func (o *Optimizer) findVectorFunc(doc *parser.QueryDoc, src []byte, node parser.NodeRef, plan *PhysicalPlan) error {
 	if node.Kind == parser.NodeKindVectorFunc {
 		vf := &doc.VectorFuncs[node.ID]
 		if vf.VectorB.Kind == parser.NodeKindString {
-			sl := &doc.Strings[vf.VectorB.ID]
-			val := string(decodeSQLStringLiteral(src, *sl))
-			if len(val) >= 2 && val[0] == '[' && val[len(val)-1] == ']' {
-				val = val[1 : len(val)-1]
-			}
-			var floats []float32
-			start := 0
-			for i := 0; i <= len(val); i++ {
-				if i == len(val) || val[i] == ',' {
-					part := val[start:i]
-					for len(part) > 0 && part[0] == ' ' {
-						part = part[1:]
-					}
-					for len(part) > 0 && part[len(part)-1] == ' ' {
-						part = part[:len(part)-1]
-					}
-					if len(part) > 0 {
-						var f float32
-						fmt.Sscanf(part, "%f", &f)
-						floats = append(floats, f)
-					}
-					start = i + 1
-				}
+			floats, err := parseVectorLiteral(doc, src, vf.VectorB.ID)
+			if err != nil {
+				return err
 			}
 			if len(floats) > 0 {
 				plan.HasVectorAnchor = true
@@ -1494,13 +1494,18 @@ func (o *Optimizer) findVectorFunc(doc *parser.QueryDoc, src []byte, node parser
 				plan.QueryVector = floats
 			}
 		}
-		return
+		return nil
 	}
 	if node.Kind == parser.NodeKindBinaryExpr {
 		be := &doc.BinaryExprs[node.ID]
-		o.findVectorFunc(doc, src, be.Left, plan)
-		o.findVectorFunc(doc, src, be.Right, plan)
+		if err := o.findVectorFunc(doc, src, be.Left, plan); err != nil {
+			return err
+		}
+		if err := o.findVectorFunc(doc, src, be.Right, plan); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 func lowerGraphProjection(doc *parser.QueryDoc, src []byte, id *parser.Identifier, proj *parser.Projection, plan *PhysicalPlan) (GraphProjection, bool) {
@@ -2064,38 +2069,6 @@ func (o *Optimizer) edgeKindValue(doc *parser.QueryDoc, src []byte, ref parser.N
 	return "", fmt.Errorf("edge type predicate requires a string or identifier value")
 }
 
-// lowerEdgeWeightFilter validates and binds the compact edge-property form
-// supported by the graph engine: alias.weight <op> numeric value. The value is
-// resolved during planning so graph traversal never parses SQL or consults a
-// parameter map in its hot loop.
-func (o *Optimizer) lowerEdgeWeightFilter(doc *parser.QueryDoc, src []byte, edge *parser.Edge) (graph.WeightFilter, error) {
-	if edge == nil || edge.Predicate.Kind != parser.NodeKindBinaryExpr || edge.Predicate.ID < 0 || int(edge.Predicate.ID) >= len(doc.BinaryExprs) {
-		return graph.WeightFilter{}, fmt.Errorf("edge predicate must be a comparison on weight")
-	}
-	be := &doc.BinaryExprs[edge.Predicate.ID]
-	if be.Left.Kind != parser.NodeKindIdentifier || be.Left.ID < 0 || int(be.Left.ID) >= len(doc.Identifiers) {
-		return graph.WeightFilter{}, fmt.Errorf("edge predicate must reference edge weight")
-	}
-	left := &doc.Identifiers[be.Left.ID]
-	if left.Start >= uint32(len(src)) || left.End > uint32(len(src)) || !asciiEqualFold(src[left.Start:left.End], []byte("weight")) {
-		return graph.WeightFilter{}, fmt.Errorf("unsupported edge property; only weight is supported")
-	}
-	if left.QualEnd > left.QualStart {
-		if edge.AliasEnd <= edge.Alias || !asciiEqualFold(src[left.QualStart:left.QualEnd], src[edge.Alias:edge.AliasEnd]) {
-			return graph.WeightFilter{}, fmt.Errorf("edge predicate qualifier does not match edge alias")
-		}
-	}
-	value, err := o.edgeWeightValue(doc, src, be.Right)
-	if err != nil {
-		return graph.WeightFilter{}, err
-	}
-	op, ok := edgeWeightOperator(lexer.Kind(be.Operator))
-	if !ok {
-		return graph.WeightFilter{}, fmt.Errorf("unsupported edge weight comparison")
-	}
-	return graph.WeightFilter{Enabled: true, Op: op, Value: float32(value)}, nil
-}
-
 func (o *Optimizer) edgeWeightValue(doc *parser.QueryDoc, src []byte, ref parser.NodeRef) (float64, error) {
 	if ref.Kind == parser.NodeKindNumber && ref.ID >= 0 && int(ref.ID) < len(doc.Numbers) {
 		n := doc.Numbers[ref.ID]
@@ -2143,13 +2116,18 @@ func edgeWeightOperator(kind lexer.Kind) (graph.WeightOp, bool) {
 // lowerScoreExprs walks projection expressions to detect compound score
 // expressions like (1.0 - VECTOR_DISTANCE) * GRAPH_CENTRALITY and sets
 // plan fields for the executor.
-func (o *Optimizer) lowerScoreExprs(doc *parser.QueryDoc, stmt *parser.SelectStmt, plan *PhysicalPlan) {
+func (o *Optimizer) lowerScoreExprs(doc *parser.QueryDoc, stmt *parser.SelectStmt, plan *PhysicalPlan) error {
 	for i := int32(0); i < stmt.ProjectionsCount; i++ {
 		proj := &doc.Projections[stmt.ProjectionsStart+i]
-		if o.lowerScoreExpr(doc, proj.Expr, plan) {
+		hasScoreExpr, err := o.lowerScoreExpr(doc, proj.Expr, plan)
+		if err != nil {
+			return err
+		}
+		if hasScoreExpr {
 			break
 		}
 	}
+	return nil
 }
 
 // lowerRRF validates and lowers RRF(signal, ...) into compact component
@@ -2467,32 +2445,42 @@ func (o *Optimizer) lowerFTSPredicate(doc *parser.QueryDoc, src []byte, left, ri
 	return FTSPredicate{Config: vector.config, Column: vector.column, SourceAlias: vector.sourceAlias, Text: vector.text, Query: query.text, QueryMode: query.queryMode}, nil
 }
 
-func (o *Optimizer) lowerScoreExpr(doc *parser.QueryDoc, node parser.NodeRef, plan *PhysicalPlan) bool {
+func (o *Optimizer) lowerScoreExpr(doc *parser.QueryDoc, node parser.NodeRef, plan *PhysicalPlan) (bool, error) {
 	if node.Kind == parser.NodeKindBinaryExpr {
 		be := &doc.BinaryExprs[node.ID]
 		if be.Operator == 11 { // KindAsterisk = multiply
 			plan.ScoreArithOp = 11
 			plan.HasScoreExpr = true
 			// Check left for subtraction, right for centrality.
-			o.lowerScoreExpr(doc, be.Left, plan)
-			o.lowerScoreExpr(doc, be.Right, plan)
-			return true
+			if _, err := o.lowerScoreExpr(doc, be.Left, plan); err != nil {
+				return false, err
+			}
+			if _, err := o.lowerScoreExpr(doc, be.Right, plan); err != nil {
+				return false, err
+			}
+			return true, nil
 		}
 		if be.Operator == 18 { // KindDash = subtraction
 			plan.ScoreArithOp = 18
 			// Left operand is the literal (e.g. 1.0).
 			if be.Left.Kind == parser.NodeKindNumber {
 				num := &doc.Numbers[be.Left.ID]
-				plan.ScoreLiteralValue = o.parseNumberLiteral(num)
+				value, err := o.parseNumberLiteral(num)
+				if err != nil {
+					return false, err
+				}
+				plan.ScoreLiteralValue = value
 			}
-			o.lowerScoreExpr(doc, be.Right, plan)
-			return false
+			if _, err := o.lowerScoreExpr(doc, be.Right, plan); err != nil {
+				return false, err
+			}
+			return false, nil
 		}
 	}
 	if node.Kind == parser.NodeKindGraphMetric {
 		plan.HasGraphCentrality = true
 		plan.HasScoreExpr = true
-		return true
+		return true, nil
 	}
 	if node.Kind == parser.NodeKindVectorFunc {
 		plan.HasScoreExpr = true
@@ -2501,18 +2489,20 @@ func (o *Optimizer) lowerScoreExpr(doc *parser.QueryDoc, node parser.NodeRef, pl
 			plan.QueryVector = vec
 			plan.HasVectorSearch = true
 		}
-		return true
+		return true, nil
 	}
-	return false
+	return false, nil
 }
 
-func (o *Optimizer) parseNumberLiteral(num *parser.Number) float64 {
+func (o *Optimizer) parseNumberLiteral(num *parser.Number) (float64, error) {
 	if num == nil || o.src == nil {
-		return 1.0
+		return 1.0, nil
 	}
-	var f float64
-	fmt.Sscanf(string(o.src[num.Start:num.End]), "%f", &f)
-	return f
+	f, err := strconv.ParseFloat(string(o.src[num.Start:num.End]), 64)
+	if err != nil {
+		return 0, fmt.Errorf("parse numeric literal: %w", err)
+	}
+	return f, nil
 }
 
 // extractWhereMatch walks the WHERE expression tree for a MatchPath node and
@@ -2900,7 +2890,7 @@ func (o *Optimizer) lowerVectorOperator(doc *parser.QueryDoc, src []byte, ref pa
 }
 
 // parseVectorLiteral extracts a []float32 from a string literal in the AST.
-func parseVectorLiteral(doc *parser.QueryDoc, src []byte, stringID int32) []float32 {
+func parseVectorLiteral(doc *parser.QueryDoc, src []byte, stringID int32) ([]float32, error) {
 	sl := &doc.Strings[stringID]
 	val := string(decodeSQLStringLiteral(src, *sl))
 	if len(val) >= 2 && val[0] == '[' && val[len(val)-1] == ']' {
@@ -2918,14 +2908,16 @@ func parseVectorLiteral(doc *parser.QueryDoc, src []byte, stringID int32) []floa
 				part = part[:len(part)-1]
 			}
 			if len(part) > 0 {
-				var f float32
-				fmt.Sscanf(part, "%f", &f)
-				floats = append(floats, f)
+				f, err := strconv.ParseFloat(part, 32)
+				if err != nil {
+					return nil, fmt.Errorf("parse vector component %q: %w", part, err)
+				}
+				floats = append(floats, float32(f))
 			}
 			start = i + 1
 		}
 	}
-	return floats
+	return floats, nil
 }
 
 func (o *Optimizer) optimizeInsert(doc *parser.QueryDoc, src []byte) (*PhysicalPlan, error) {

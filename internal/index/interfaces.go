@@ -501,13 +501,6 @@ func flatDeltaCapacity(entries []*VectorEntry, deletes []string) record.DeltaCap
 	return record.EstimateDeltaCapacity(uint64(len(entries)+len(deletes)), mutations)
 }
 
-// flatDeltaBytes remains as a small compatibility helper for callers and
-// tests that only provide puts. New mutation paths should use the full report
-// so delete and copied-key costs are included as well.
-func flatDeltaBytes(entries []*VectorEntry) uint64 {
-	return flatDeltaCapacity(entries, nil).ArenaBytes
-}
-
 // Insert publishes one immutable off-heap generation. Metadata remains owned
 // by the authoritative storage layer and is hydrated at the public boundary;
 // Flat therefore never retains a Go metadata map.
@@ -659,8 +652,9 @@ func (w *flatWrapper) Delete(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	defer prepared.Abort()
-	return prepared.Commit()
+	commitErr := prepared.Commit()
+	abortErr := prepared.Abort()
+	return errors.Join(commitErr, abortErr)
 }
 
 // Size delegates to the wrapped index

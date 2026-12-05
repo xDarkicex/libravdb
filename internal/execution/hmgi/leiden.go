@@ -21,7 +21,7 @@ func NewMigrationWorker(totalEdges int) MigrationWorker {
 	} else {
 		tau = 0.0001
 	}
-	
+
 	return MigrationWorker{tau: tau}
 }
 
@@ -31,21 +31,21 @@ func (w *MigrationWorker) CalculateDeltaQ(k_i_in float64, Sigma_in float64, Sigm
 	if m == 0 {
 		return 0
 	}
-	
+
 	two_m := 2 * m
 	term1 := (Sigma_in + 2*k_i_in) / two_m
-	
+
 	term2 := (Sigma_tot + k_i) / two_m
 	term2 = term2 * term2
-	
+
 	term3 := Sigma_in / two_m
-	
+
 	term4 := Sigma_tot / two_m
 	term4 = term4 * term4
-	
+
 	term5 := k_i / two_m
 	term5 = term5 * term5
-	
+
 	return (term1 - term2) - (term3 - term4 - term5)
 }
 
@@ -75,16 +75,16 @@ func (w *MigrationWorker) Migrate(node *slab.Node, srcHeader, dstHeader *PageHea
 		// Same community, no migration needed
 		return true
 	}
-	
+
 	defer srcHeader.Unlock()
 	defer dstHeader.Unlock()
-	
+
 	// 2. Perform the physical memory move (AVX-512 aligned copy in full engine)
-	
+
 	// 3. Atomically update the graph's routing pointer.
 	curr := node.Read()
 	next := slab.Pack(newPhysicalOffset, curr.Degree())
-	
+
 	// The CAS ensures that if another thread mutated the node during migration,
 	// we fail gracefully. CAS failure is expected contention, not a fault.
 	return node.Update(curr, next)
@@ -101,15 +101,15 @@ type MigrationMetrics struct {
 // and migrating nodes to co-locate them in memory.
 // It uses a persistent cursor to ensure uniform coverage across ticks.
 func (w *MigrationWorker) IncrementalMigrate(
-	cursor *uint32, 
-	budget int, 
+	cursor *uint32,
+	budget int,
 	maxNode uint32,
 	getNode func(id uint32) (*slab.Node, uint64, uint64), // returns node, nodeVersion, currentLSN
 	getHeader func(id uint32) *PageHeader,
 	getMetrics func(nodeID, commID uint32) (k_i_in, Sigma_in, Sigma_tot, k_i, m float64),
 ) MigrationMetrics {
 	metrics := MigrationMetrics{}
-	
+
 	// Fast path for empty graph
 	if maxNode <= 1 {
 		return metrics
@@ -120,23 +120,23 @@ func (w *MigrationWorker) IncrementalMigrate(
 		if *cursor >= maxNode {
 			*cursor = 1
 		}
-		
+
 		node, version, lsn := getNode(*cursor)
 		if node == nil {
 			continue
 		}
 		metrics.Visited++
-		
+
 		// 1. Evaluate DeltaQ for neighbors (to be implemented when hmgi graph is wired)
 		// 2. If ShouldMigrate(deltaQ), call Migrate()
 		// metrics.Evaluated++
 		// if w.Migrate(...) { metrics.Migrated++ }
-		
+
 		_ = version
 		_ = lsn
 		_ = getHeader
 		_ = getMetrics
 	}
-	
+
 	return metrics
 }

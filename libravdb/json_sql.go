@@ -125,15 +125,6 @@ func isJSONTextExtractionOperator(operator uint8) bool {
 	return kind == lexer.KindJSONExtractText || kind == lexer.KindJSONPathText
 }
 
-func isJSONContainmentOperator(operator uint8) bool {
-	switch lexer.Kind(operator) {
-	case lexer.KindJSONContains, lexer.KindJSONContainedBy:
-		return true
-	default:
-		return false
-	}
-}
-
 func isJSONKeyExistenceOperator(operator uint8) bool {
 	return lexer.Kind(operator) == lexer.KindJSONExists
 }

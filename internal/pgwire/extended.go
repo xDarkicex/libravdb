@@ -393,10 +393,6 @@ func isParamIdentStart(c byte) bool {
 	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
 }
 
-func isParamIdentPart(c byte) bool {
-	return isParamIdentStart(c) || (c >= '0' && c <= '9')
-}
-
 // countParams returns the number of positional parameters required by a query.
 func countParams(query string) int {
 	pi := analyzeParams(query)
@@ -1213,10 +1209,6 @@ func parseVectorParamBytes(raw []byte) []float32 {
 		return nil
 	}
 	return vec
-}
-
-func parseBoolStrict(s string) (bool, error) {
-	return parseBoolBytes([]byte(s))
 }
 
 func parseBoolBytes(raw []byte) (bool, error) {

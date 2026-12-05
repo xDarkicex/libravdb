@@ -40,7 +40,7 @@ func TestPostgreSQLJSON_SimpleQuery(t *testing.T) {
 	defer conn.Close()
 	doTestStartup(t, conn)
 
-	sendSimpleQuery(conn, `SELECT payload->>'name' AS name, payload->'profile' AS profile
+	sendSimpleQuery(t, conn, `SELECT payload->>'name' AS name, payload->'profile' AS profile
 		FROM json_docs WHERE id = 'd1'`)
 	msgType, payload, err := ReadMessage(conn)
 	if err != nil {

@@ -6,6 +6,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/xDarkicex/libravdb/internal/testutil"
 )
 
 // MockMemoryMappable implements the MemoryMappable interface for testing
@@ -127,7 +129,7 @@ func TestMemoryManager_MemoryPressureMapping(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to start manager: %v", err)
 	}
-	defer manager.Stop()
+	defer func() { testutil.CheckError(t, manager.Stop()) }()
 
 	// Create mock mappable that can be mapped under pressure
 	mockMappable := &MockMemoryMappable{
@@ -289,7 +291,7 @@ func TestMemoryManager_MappingPriorityOrder(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to start manager: %v", err)
 	}
-	defer manager.Stop()
+	defer func() { testutil.CheckError(t, manager.Stop()) }()
 
 	// Set very low memory limit to trigger pressure
 	err = manager.SetLimit(50) // Very low limit

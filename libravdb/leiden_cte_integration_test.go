@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/xDarkicex/libravdb/internal/graph"
+	"github.com/xDarkicex/libravdb/internal/testutil"
 )
 
 // =============================================================================
@@ -16,7 +17,7 @@ func TestLeidenCTE_Execute_BasicJoin(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	gr, err := NewGraph(GraphConfig{})
 	if err != nil {
@@ -32,10 +33,10 @@ func TestLeidenCTE_Execute_BasicJoin(t *testing.T) {
 	graph.RegisterEdgeKind("LINK", 10)
 
 	// Insert seed records and graph edges.
-	col.Insert(context.Background(), "seed1", []float32{1, 0, 0}, nil)
-	col.Insert(context.Background(), "seed2", []float32{1, 1, 0}, nil)
-	col.Insert(context.Background(), "docA", []float32{0, 1, 0}, nil)
-	col.Insert(context.Background(), "docB", []float32{0, 0, 1}, nil)
+	testutil.CheckError(t, col.Insert(context.Background(), "seed1", []float32{1, 0, 0}, nil))
+	testutil.CheckError(t, col.Insert(context.Background(), "seed2", []float32{1, 1, 0}, nil))
+	testutil.CheckError(t, col.Insert(context.Background(), "docA", []float32{0, 1, 0}, nil))
+	testutil.CheckError(t, col.Insert(context.Background(), "docB", []float32{0, 0, 1}, nil))
 
 	s1, _ := db.GetNodeID(context.Background(), "documents", "seed1")
 	s2, _ := db.GetNodeID(context.Background(), "documents", "seed2")
@@ -46,9 +47,9 @@ func TestLeidenCTE_Execute_BasicJoin(t *testing.T) {
 	gr.RegisterVertexLabel(s2, "seeds")
 
 	txn := gr.BeginTxn()
-	txn.AddEdge(s1, dA, 1.0, 10)
-	txn.AddEdge(s2, dB, 1.0, 10)
-	txn.Commit(context.Background())
+	testutil.CheckError(t, txn.AddEdge(s1, dA, 1.0, 10))
+	testutil.CheckError(t, txn.AddEdge(s2, dB, 1.0, 10))
+	testutil.CheckError(t, txn.Commit(context.Background()))
 
 	s, err := db.NewSQLSession(context.Background())
 	if err != nil {
@@ -95,37 +96,37 @@ JOIN local_clusters c ON d.node_id = c.node_id`
 		}
 	}
 
-	s.Exec("ROLLBACK")
+	testutil.CheckError(t, s.Exec("ROLLBACK"))
 	t.Log("✅ CTE basic JOIN execution")
 }
 
 func TestLeidenCTE_Execute_SnapshotIsolation(t *testing.T) {
 	db, _ := Open(WithStoragePath(t.TempDir() + "/cte_snap.libravdb"))
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 	gr, _ := NewGraph(GraphConfig{})
 	defer gr.Close()
 	col, _ := db.CreateCollection(context.Background(), "documents", WithDimension(3), WithGraph(gr))
 	graph.RegisterEdgeKind("LINK", 10)
 
-	col.Insert(context.Background(), "s1", []float32{1, 0, 0}, nil)
-	col.Insert(context.Background(), "pre", []float32{0, 1, 0}, nil)
+	testutil.CheckError(t, col.Insert(context.Background(), "s1", []float32{1, 0, 0}, nil))
+	testutil.CheckError(t, col.Insert(context.Background(), "pre", []float32{0, 1, 0}, nil))
 	s1, _ := db.GetNodeID(context.Background(), "documents", "s1")
 	pre, _ := db.GetNodeID(context.Background(), "documents", "pre")
 	gr.RegisterVertexLabel(s1, "seeds")
 
 	txn := gr.BeginTxn()
-	txn.AddEdge(s1, pre, 1.0, 10)
-	txn.Commit(context.Background())
+	testutil.CheckError(t, txn.AddEdge(s1, pre, 1.0, 10))
+	testutil.CheckError(t, txn.Commit(context.Background()))
 
 	s, _ := db.NewSQLSession(context.Background())
 	defer s.Close()
-	s.Exec("BEGIN EPOCH TRANSACTION")
+	testutil.CheckError(t, s.Exec("BEGIN EPOCH TRANSACTION"))
 
 	// Stage a post-epoch record.
 	epoch := s.epoch
-	epoch.Insert(context.Background(), "documents", "post", []float32{1, 1, 1}, nil)
+	testutil.CheckError(t, epoch.Insert(context.Background(), "documents", "post", []float32{1, 1, 1}, nil))
 	postID, _ := epoch.LookupNodeID(context.Background(), "documents", "post")
-	epoch.AddGraphEdge("documents", s1, postID, 1.0, 10)
+	testutil.CheckError(t, epoch.AddGraphEdge("documents", s1, postID, 1.0, 10))
 
 	sql := `WITH local_clusters AS (
     COMPUTE LEIDEN FROM MATCH (s:seeds)-[:LINK*1..1]->(target)
@@ -156,16 +157,19 @@ JOIN local_clusters c ON d.node_id = c.node_id`
 		t.Error("staged record missing from CTE JOIN")
 	}
 
-	s.Exec("ROLLBACK")
+	testutil.CheckError(t, s.Exec("ROLLBACK"))
 	t.Log("✅ CTE snapshot/staged overlay")
 }
 
 func TestLeidenCTE_Execute_NoEpochError(t *testing.T) {
 	db, _ := Open(WithStoragePath(t.TempDir() + "/cte_noepoch.libravdb"))
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 	gr, _ := NewGraph(GraphConfig{})
 	defer gr.Close()
-	db.CreateCollection(context.Background(), "documents", WithDimension(3), WithGraph(gr))
+	testutil.CheckError(t, func() error {
+		_, err := db.CreateCollection(context.Background(), "documents", WithDimension(3), WithGraph(gr))
+		return err
+	}())
 	graph.RegisterEdgeKind("LINK", 10)
 
 	s, _ := db.NewSQLSession(context.Background())

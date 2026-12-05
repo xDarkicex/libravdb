@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/xDarkicex/libravdb/internal/graph"
+	"github.com/xDarkicex/libravdb/internal/testutil"
 	"github.com/xDarkicex/libravdb/libravdb"
 )
 
@@ -32,8 +33,8 @@ func TestServerStartupAndQuery(t *testing.T) {
 
 	// Insert some rows
 	col, _ := db.GetCollection("items")
-	col.Insert(ctx, "a", nil, nil)
-	col.Insert(ctx, "b", nil, nil)
+	testutil.CheckError(t, col.Insert(ctx, "a", nil, nil))
+	testutil.CheckError(t, col.Insert(ctx, "b", nil, nil))
 
 	// 2. Start pgwire server on a random port
 	srv := NewServer(db, ServerConfig{Addr: "127.0.0.1:0"})
@@ -105,7 +106,7 @@ func TestServerStartupAndQuery(t *testing.T) {
 done:
 	cancel()
 	srv.Close()
-	<-errCh
+	testutil.CheckError(t, <-errCh)
 }
 
 func TestServerSSLNegotiation(t *testing.T) {
@@ -177,7 +178,7 @@ func TestServerSSLNegotiation(t *testing.T) {
 
 	cancel()
 	srv.Close()
-	<-errCh
+	testutil.CheckError(t, <-errCh)
 }
 
 func TestExtendedQueryProtocol(t *testing.T) {
@@ -296,7 +297,7 @@ func TestExtendedQueryProtocol(t *testing.T) {
 
 	cancel()
 	srv.Close()
-	<-errCh
+	testutil.CheckError(t, <-errCh)
 }
 
 // sendStartupPacket sends a PostgreSQL v3 startup packet.
@@ -354,12 +355,12 @@ func TestComputeLeiden_SimpleQuery_RowDescription(t *testing.T) {
 	doTestStartup(t, conn)
 
 	// BEGIN EPOCH via simple query.
-	sendSimpleQuery(conn, "BEGIN EPOCH TRANSACTION")
+	sendSimpleQuery(t, conn, "BEGIN EPOCH TRANSACTION")
 	// Consume response: CommandComplete, ReadyForQuery.
 	consumeUntilReady(t, conn)
 
 	// COMPUTE LEIDEN simple query.
-	sendSimpleQuery(conn, "COMPUTE LEIDEN FROM MATCH (s:seeds)-[:LINK*1..2]->(target)")
+	sendSimpleQuery(t, conn, "COMPUTE LEIDEN FROM MATCH (s:seeds)-[:LINK*1..2]->(target)")
 	_ = gr
 	_ = col
 
@@ -439,7 +440,7 @@ func TestComputeLeiden_SimpleQuery_RowDescription(t *testing.T) {
 	consumeReadyForQuery(t, conn)
 
 	// Rollback.
-	sendSimpleQuery(conn, "ROLLBACK")
+	sendSimpleQuery(t, conn, "ROLLBACK")
 	consumeUntilReady(t, conn)
 
 	t.Log("✅ pgwire simple query RowDescription + DataRows")
@@ -458,11 +459,11 @@ func TestComputeLeiden_SimpleQuery_EmptyResult(t *testing.T) {
 	defer conn.Close()
 	doTestStartup(t, conn)
 
-	sendSimpleQuery(conn, "BEGIN EPOCH TRANSACTION")
+	sendSimpleQuery(t, conn, "BEGIN EPOCH TRANSACTION")
 	consumeUntilReady(t, conn)
 
 	// Use MinHops=2 with no edges at depth 2 → empty result.
-	sendSimpleQuery(conn, "COMPUTE LEIDEN FROM MATCH (s:seeds)-[:LINK*2..2]->(target)")
+	sendSimpleQuery(t, conn, "COMPUTE LEIDEN FROM MATCH (s:seeds)-[:LINK*2..2]->(target)")
 	_ = gr
 
 	// Read RowDescription — must still have all 7 columns.
@@ -489,7 +490,7 @@ func TestComputeLeiden_SimpleQuery_EmptyResult(t *testing.T) {
 	}
 
 	consumeReadyForQuery(t, conn)
-	sendSimpleQuery(conn, "ROLLBACK")
+	sendSimpleQuery(t, conn, "ROLLBACK")
 	consumeUntilReady(t, conn)
 
 	t.Log("✅ pgwire empty result retains 7-column RowDescription")
@@ -509,7 +510,7 @@ func TestComputeLeiden_ExtendedQuery(t *testing.T) {
 	doTestStartup(t, conn)
 
 	// BEGIN EPOCH.
-	sendSimpleQuery(conn, "BEGIN EPOCH TRANSACTION")
+	sendSimpleQuery(t, conn, "BEGIN EPOCH TRANSACTION")
 	consumeUntilReady(t, conn)
 
 	// Parse.
@@ -569,7 +570,7 @@ func TestComputeLeiden_ExtendedQuery(t *testing.T) {
 	assertMessageType(t, conn, 'Z', "ReadyForQuery")
 
 	// Rollback.
-	sendSimpleQuery(conn, "ROLLBACK")
+	sendSimpleQuery(t, conn, "ROLLBACK")
 	consumeUntilReady(t, conn)
 
 	t.Log("✅ pgwire extended query protocol")
@@ -580,10 +581,11 @@ func TestComputeLeiden_OrdinarySQL_Regression(t *testing.T) {
 	defer db.Close()
 
 	ctx := context.Background()
-	db.CreateCollection(ctx, "items", libravdb.WithMetadataOnly())
+	_, err := db.CreateCollection(ctx, "items", libravdb.WithMetadataOnly())
+	testutil.CheckError(t, err)
 	col, _ := db.GetCollection("items")
-	col.Insert(ctx, "a", nil, nil)
-	col.Insert(ctx, "b", nil, nil)
+	testutil.CheckError(t, col.Insert(ctx, "a", nil, nil))
+	testutil.CheckError(t, col.Insert(ctx, "b", nil, nil))
 
 	srv := startTestServer(t, db)
 	defer srv.Close()
@@ -593,7 +595,7 @@ func TestComputeLeiden_OrdinarySQL_Regression(t *testing.T) {
 	doTestStartup(t, conn)
 
 	// Ordinary SELECT — default columns are id + score.
-	sendSimpleQuery(conn, "SELECT id FROM items")
+	sendSimpleQuery(t, conn, "SELECT id FROM items")
 	msgType, payload, err := ReadMessage(conn)
 	if err != nil {
 		t.Fatalf("SELECT: %v", err)
@@ -645,10 +647,10 @@ func createLeidenTestGraph(t *testing.T, db *libravdb.Database) (libravdb.Graph,
 	}
 
 	// Insert records and label seeds.
-	col.Insert(context.Background(), "s1", []float32{1, 0, 0}, nil)
-	col.Insert(context.Background(), "s2", []float32{1, 1, 0}, nil)
-	col.Insert(context.Background(), "t1", []float32{0, 1, 0}, nil)
-	col.Insert(context.Background(), "t2", []float32{0, 0, 1}, nil)
+	testutil.CheckError(t, col.Insert(context.Background(), "s1", []float32{1, 0, 0}, nil))
+	testutil.CheckError(t, col.Insert(context.Background(), "s2", []float32{1, 1, 0}, nil))
+	testutil.CheckError(t, col.Insert(context.Background(), "t1", []float32{0, 1, 0}, nil))
+	testutil.CheckError(t, col.Insert(context.Background(), "t2", []float32{0, 0, 1}, nil))
 
 	s1, _ := db.GetNodeID(context.Background(), "nodes", "s1")
 	s2, _ := db.GetNodeID(context.Background(), "nodes", "s2")
@@ -659,9 +661,9 @@ func createLeidenTestGraph(t *testing.T, db *libravdb.Database) (libravdb.Graph,
 	gr.RegisterVertexLabel(s2, "seeds")
 
 	txn := gr.BeginTxn()
-	txn.AddEdge(s1, t1, 1.0, 10)
-	txn.AddEdge(s2, t2, 1.0, 10)
-	txn.Commit(context.Background())
+	testutil.CheckError(t, txn.AddEdge(s1, t1, 1.0, 10))
+	testutil.CheckError(t, txn.AddEdge(s2, t2, 1.0, 10))
+	testutil.CheckError(t, txn.Commit(context.Background()))
 
 	return gr, col
 }
@@ -723,8 +725,8 @@ func doTestStartup(t *testing.T, conn net.Conn) {
 	}
 }
 
-func sendSimpleQuery(conn net.Conn, sql string) {
-	WriteMessage(conn, 'Q', []byte(sql))
+func sendSimpleQuery(t testing.TB, conn net.Conn, sql string) {
+	testutil.CheckError(t, WriteMessage(conn, 'Q', []byte(sql)))
 }
 
 func consumeUntilReady(t *testing.T, conn net.Conn) {
@@ -882,7 +884,7 @@ func sendParse(t *testing.T, conn net.Conn, stmtName, query string, paramOIDs []
 	} else {
 		panic("param OIDs not yet supported")
 	}
-	WriteMessage(conn, 'P', buf)
+	testutil.CheckError(t, WriteMessage(conn, 'P', buf))
 }
 
 func sendBind(t *testing.T, conn net.Conn, portal, stmtName string, paramFormats, resultFormats []uint16, numParams uint16) {
@@ -904,7 +906,7 @@ func sendBind(t *testing.T, conn net.Conn, portal, stmtName string, paramFormats
 	buf = append(buf, 0, 0)
 	// Number of result format codes (0 = all text).
 	buf = append(buf, 0, 0)
-	WriteMessage(conn, 'B', buf)
+	testutil.CheckError(t, WriteMessage(conn, 'B', buf))
 	_ = paramFormats
 	_ = resultFormats
 }
@@ -915,7 +917,7 @@ func sendDescribe(t *testing.T, conn net.Conn, kind byte, name string) {
 	buf = append(buf, kind)
 	buf = append(buf, name...)
 	buf = append(buf, 0)
-	WriteMessage(conn, 'D', buf)
+	testutil.CheckError(t, WriteMessage(conn, 'D', buf))
 }
 
 func sendExecute(t *testing.T, conn net.Conn, portal string, maxRows uint32) {
@@ -926,10 +928,10 @@ func sendExecute(t *testing.T, conn net.Conn, portal string, maxRows uint32) {
 	off := len(buf)
 	buf = append(buf, 0, 0, 0, 0)
 	binary.BigEndian.PutUint32(buf[off:], maxRows)
-	WriteMessage(conn, 'E', buf)
+	testutil.CheckError(t, WriteMessage(conn, 'E', buf))
 }
 
 func sendSync(t *testing.T, conn net.Conn) {
 	t.Helper()
-	WriteMessage(conn, 'S', nil)
+	testutil.CheckError(t, WriteMessage(conn, 'S', nil))
 }

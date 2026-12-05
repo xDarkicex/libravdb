@@ -190,6 +190,7 @@ type CentroidProvider interface {
 	// produced by this codebook. Used for exact cardinality pruning of clusters.
 	MaxResidualBound() float32
 }
+
 // QuantizerFactory creates quantizer instances
 type QuantizerFactory interface {
 	// Create creates a new quantizer instance

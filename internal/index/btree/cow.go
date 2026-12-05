@@ -101,60 +101,6 @@ func (txn *writeTxn) abort() {
 	// Loose pages are still valid originals — keep them registered
 }
 
-// insertRecursive performs a COW insert into a subtree.
-func (txn *writeTxn) insertRecursive(page *BTreePage, key, value []byte) (uint32, []byte, error) {
-	if page.IsLeaf() {
-		return txn.insertLeaf(page, key, value)
-	}
-	return txn.insertBranch(page, key, value)
-}
-
-// insertLeaf handles COW insertion into a leaf page.
-func (txn *writeTxn) insertLeaf(page *BTreePage, key, value []byte) (uint32, []byte, error) {
-	idx, found := page.findKey(key)
-	if found {
-		return 0, nil, nil
-	}
-
-	need := page.SpaceNeeded(len(key), len(value))
-	if need <= page.FreeSpace() {
-		// Copy the page, insert into the copy
-		copy := txn.copyPage(page)
-		insertCell(copy, idx, key, value, 0)
-		return 0, nil, nil
-	}
-
-	// Split — all pages involved are copied
-	return txn.splitLeaf(page, idx, key, value)
-}
-
-// insertBranch handles COW insertion into a branch page.
-func (txn *writeTxn) insertBranch(page *BTreePage, key, value []byte) (uint32, []byte, error) {
-	idx, childID := page.findChild(key)
-
-	child := txn.tree.pageReg.get(childID)
-	if child == nil {
-		return 0, nil, errTreeCorrupt
-	}
-
-	newChildID, splitKey, err := txn.insertRecursive(child, key, value)
-	if err != nil {
-		return 0, nil, err
-	}
-	if newChildID == 0 {
-		return 0, nil, nil
-	}
-
-	need := page.SpaceNeeded(len(splitKey), 0)
-	if need <= page.FreeSpace() {
-		copy := txn.copyPage(page)
-		insertCell(copy, idx, splitKey, nil, newChildID)
-		return 0, nil, nil
-	}
-
-	return txn.splitBranch(page, idx, splitKey, newChildID)
-}
-
 // splitLeaf splits a full leaf page with COW.
 // The original page is copied, the copy is modified, and the original is retired.
 func (txn *writeTxn) splitLeaf(page *BTreePage, insertIdx int, key, value []byte) (uint32, []byte, error) {

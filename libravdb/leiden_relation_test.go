@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/xDarkicex/libravdb/internal/graph"
+	"github.com/xDarkicex/libravdb/internal/testutil"
 )
 
 // =============================================================================
@@ -25,7 +26,7 @@ func newRelTestHarness(t *testing.T) *relTestHarness {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	t.Cleanup(func() { db.Drop(context.Background()) })
+	t.Cleanup(func() { testutil.CheckError(t, db.Drop(context.Background())) })
 
 	gr, err := NewGraph(GraphConfig{})
 	if err != nil {
@@ -64,23 +65,6 @@ func (h *relTestHarness) addEdge(src, tgt uint64, kind uint8) {
 	}
 }
 
-// assertRelationRows checks rows match expected values exactly.
-func assertRelationRows(t *testing.T, got, want []LeidenRelationRow) {
-	t.Helper()
-	if len(got) != len(want) {
-		t.Fatalf("row count: got %d, want %d\ngot:  %v\nwant: %v", len(got), len(want), got, want)
-	}
-	for i := range got {
-		if got[i] != want[i] {
-			t.Fatalf("row[%d]: got {%d %d %q %q}, want {%d %d %q %q}",
-				i,
-				got[i].NodeID, got[i].CommunityID, got[i].Collection, got[i].RecordID,
-				want[i].NodeID, want[i].CommunityID, want[i].Collection, want[i].RecordID,
-			)
-		}
-	}
-}
-
 // =============================================================================
 // Test 1: Basic materialization
 // =============================================================================
@@ -94,7 +78,7 @@ func TestLeiden_Relation_BasicMaterialization(t *testing.T) {
 	h.addEdge(B, C, 10)
 
 	epoch, _ := h.db.BeginEpochTx(context.Background())
-	defer epoch.Rollback(context.Background())
+	defer func() { testutil.CheckError(t, epoch.Rollback(context.Background())) }()
 
 	mr, err := epoch.ComputeLeidenFromMatch(context.Background(), LeidenMatchSpec{
 		Collection:  "nodes",
@@ -163,7 +147,7 @@ func TestLeiden_Relation_MatchFiltering(t *testing.T) {
 	h.addEdge(I2, T2, 10)
 
 	epoch, _ := h.db.BeginEpochTx(context.Background())
-	defer epoch.Rollback(context.Background())
+	defer func() { testutil.CheckError(t, epoch.Rollback(context.Background())) }()
 
 	// MinHops=2: only terminals should be matched, not intermediates.
 	mr, err := epoch.ComputeLeidenFromMatch(context.Background(), LeidenMatchSpec{
@@ -223,7 +207,7 @@ func TestLeiden_Relation_SparseIDs(t *testing.T) {
 	h.addEdge(nodes["r3"], nodes["r4"], 10)
 
 	epoch, _ := h.db.BeginEpochTx(context.Background())
-	defer epoch.Rollback(context.Background())
+	defer func() { testutil.CheckError(t, epoch.Rollback(context.Background())) }()
 
 	mr, err := epoch.ComputeLeidenFromMatch(context.Background(), LeidenMatchSpec{
 		Collection:  "nodes",
@@ -294,7 +278,7 @@ func TestLeiden_Relation_StagedRecord(t *testing.T) {
 	Src := h.insert("Src")
 
 	epoch, _ := h.db.BeginEpochTx(context.Background())
-	defer epoch.Rollback(context.Background())
+	defer func() { testutil.CheckError(t, epoch.Rollback(context.Background())) }()
 
 	// Stage a terminal record and edge.
 	if err := epoch.Insert(context.Background(), "nodes", "StagedTgt", []float32{0, 1, 0}, nil); err != nil {
@@ -358,7 +342,7 @@ func TestLeiden_Relation_SnapshotIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BeginEpochTxAt: %v", err)
 	}
-	defer epoch.Rollback(context.Background())
+	defer func() { testutil.CheckError(t, epoch.Rollback(context.Background())) }()
 
 	mr, err := epoch.ComputeLeidenFromMatch(context.Background(), LeidenMatchSpec{
 		Collection:  "nodes",
@@ -406,7 +390,7 @@ func TestLeiden_Relation_StagedDeleteAndRollback(t *testing.T) {
 	h.addEdge(B, C, 10)
 
 	epoch, _ := h.db.BeginEpochTx(context.Background())
-	defer epoch.Rollback(context.Background())
+	defer func() { testutil.CheckError(t, epoch.Rollback(context.Background())) }()
 
 	// Stage a deletion of C (reachable terminal).
 	if err := epoch.Delete(context.Background(), "nodes", "C"); err != nil {
@@ -496,7 +480,7 @@ func TestLeiden_Relation_ProvisionalCleanup(t *testing.T) {
 	Src := h.insert("Src")
 
 	epoch, _ := h.db.BeginEpochTx(context.Background())
-	defer epoch.Rollback(context.Background())
+	defer func() { testutil.CheckError(t, epoch.Rollback(context.Background())) }()
 
 	if err := epoch.Savepoint("base"); err != nil {
 		t.Fatalf("Savepoint base: %v", err)
@@ -585,7 +569,7 @@ func TestLeiden_Relation_AssignmentValidation(t *testing.T) {
 	h.insert("X")
 
 	epoch, _ := h.db.BeginEpochTx(context.Background())
-	defer epoch.Rollback(context.Background())
+	defer func() { testutil.CheckError(t, epoch.Rollback(context.Background())) }()
 
 	t.Run("nil match result", func(t *testing.T) {
 		_, err := epoch.MaterializeLeidenRelation(context.Background(), nil)
@@ -648,7 +632,7 @@ func TestLeiden_Relation_DefensiveCopy(t *testing.T) {
 	h.addEdge(A, B, 10)
 
 	epoch, _ := h.db.BeginEpochTx(context.Background())
-	defer epoch.Rollback(context.Background())
+	defer func() { testutil.CheckError(t, epoch.Rollback(context.Background())) }()
 
 	mr, err := epoch.ComputeLeidenFromMatch(context.Background(), LeidenMatchSpec{
 		Collection:  "nodes",
@@ -702,7 +686,7 @@ func TestLeiden_Relation_Determinism(t *testing.T) {
 	h.addEdge(B, C, 10)
 
 	epoch, _ := h.db.BeginEpochTx(context.Background())
-	defer epoch.Rollback(context.Background())
+	defer func() { testutil.CheckError(t, epoch.Rollback(context.Background())) }()
 
 	spec := LeidenMatchSpec{
 		Collection:  "nodes",
@@ -753,7 +737,7 @@ func TestLeiden_Relation_ClosedEpoch(t *testing.T) {
 	h.insert("X")
 
 	epoch, _ := h.db.BeginEpochTx(context.Background())
-	epoch.Rollback(context.Background()) // close it
+	testutil.CheckError(t, epoch.Rollback(context.Background())) // close it
 
 	_, err := epoch.MaterializeLeidenRelation(context.Background(), &LeidenMatchResult{
 		Collection:   "nodes",
@@ -781,7 +765,7 @@ func TestLeiden_Relation_SortOrder(t *testing.T) {
 	h.addEdge(A, D, 10)
 
 	epoch, _ := h.db.BeginEpochTx(context.Background())
-	defer epoch.Rollback(context.Background())
+	defer func() { testutil.CheckError(t, epoch.Rollback(context.Background())) }()
 
 	mr, err := epoch.ComputeLeidenFromMatch(context.Background(), LeidenMatchSpec{
 		Collection:  "nodes",
@@ -834,7 +818,7 @@ func TestLeiden_Relation_CrossCollectionGuard(t *testing.T) {
 	h.insert("A")
 
 	epoch, _ := h.db.BeginEpochTx(context.Background())
-	defer epoch.Rollback(context.Background())
+	defer func() { testutil.CheckError(t, epoch.Rollback(context.Background())) }()
 
 	// Manually construct a match result with a wrong-collection node ID
 	// that resolves to a different collection.

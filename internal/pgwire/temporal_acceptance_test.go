@@ -90,7 +90,7 @@ func TestTemporalAcceptance_PgwireSimpleProtocol(t *testing.T) {
 	defer conn.Close()
 	doTestStartup(t, conn)
 
-	sendSimpleQuery(conn, temporalWireQuery(fixture.oldTime))
+	sendSimpleQuery(t, conn, temporalWireQuery(fixture.oldTime))
 	msgType, payload, err := ReadMessage(conn)
 	if err != nil {
 		t.Fatalf("simple temporal RowDescription: %v", err)
@@ -235,7 +235,7 @@ func TestTemporalAcceptance_PgwireVersionsRange(t *testing.T) {
 	defer conn.Close()
 	doTestStartup(t, conn)
 	query := fmt.Sprintf("SELECT id, version, title FROM VERSIONS OF docs BETWEEN TIMESTAMP '%s' AND TIMESTAMP '%s' ORDER BY version", start.Format(time.RFC3339Nano), end.Format(time.RFC3339Nano))
-	sendSimpleQuery(conn, query)
+	sendSimpleQuery(t, conn, query)
 	msgType, payload, err := ReadMessage(conn)
 	if err != nil {
 		t.Fatalf("versions RowDescription: %v", err)

@@ -173,17 +173,17 @@ func (enc *BinaryEncoder) Bytes() []byte {
 	return enc.Buf
 }
 
-func (enc *BinaryEncoder) WriteByte(value byte) error {
+// AppendByte appends one byte to the encoder without allocation when capacity permits.
+func (enc *BinaryEncoder) AppendByte(value byte) {
 	enc.Buf = append(enc.Buf, value)
-	return nil
 }
 
 func (enc *BinaryEncoder) WriteBool(value bool) {
 	if value {
-		enc.WriteByte(1)
+		enc.AppendByte(1)
 		return
 	}
-	enc.WriteByte(0)
+	enc.AppendByte(0)
 }
 
 func (enc *BinaryEncoder) WriteUint32(value uint32) {
@@ -288,62 +288,62 @@ func (enc *BinaryEncoder) WriteMetadata(metadata map[string]interface{}) error {
 func (enc *BinaryEncoder) WriteValue(value interface{}) error {
 	switch typed := value.(type) {
 	case nil:
-		enc.WriteByte(valueTypeNil)
+		enc.AppendByte(valueTypeNil)
 	case JSONNull:
-		enc.WriteByte(valueTypeJSONNull)
+		enc.AppendByte(valueTypeJSONNull)
 	case bool:
-		enc.WriteByte(valueTypeBool)
+		enc.AppendByte(valueTypeBool)
 		enc.WriteBool(typed)
 	case string:
-		enc.WriteByte(valueTypeString)
+		enc.AppendByte(valueTypeString)
 		enc.WriteString(typed)
 	case int:
-		enc.WriteByte(valueTypeInt)
+		enc.AppendByte(valueTypeInt)
 		enc.WriteUint64(uint64(typed))
 	case int8:
-		enc.WriteByte(valueTypeInt64)
+		enc.AppendByte(valueTypeInt64)
 		enc.WriteUint64(uint64(int64(typed)))
 	case int16:
-		enc.WriteByte(valueTypeInt64)
+		enc.AppendByte(valueTypeInt64)
 		enc.WriteUint64(uint64(int64(typed)))
 	case int32:
-		enc.WriteByte(valueTypeInt64)
+		enc.AppendByte(valueTypeInt64)
 		enc.WriteUint64(uint64(int64(typed)))
 	case time.Time:
-		enc.WriteByte(valueTypeString)
+		enc.AppendByte(valueTypeString)
 		enc.WriteString(typed.Format(time.RFC3339Nano))
 	case int64:
-		enc.WriteByte(valueTypeInt64)
+		enc.AppendByte(valueTypeInt64)
 		enc.WriteUint64(uint64(typed))
 	case uint:
-		enc.WriteByte(valueTypeUint64)
+		enc.AppendByte(valueTypeUint64)
 		enc.WriteUint64(uint64(typed))
 	case uint8:
-		enc.WriteByte(valueTypeUint64)
+		enc.AppendByte(valueTypeUint64)
 		enc.WriteUint64(uint64(typed))
 	case uint16:
-		enc.WriteByte(valueTypeUint64)
+		enc.AppendByte(valueTypeUint64)
 		enc.WriteUint64(uint64(typed))
 	case uint32:
-		enc.WriteByte(valueTypeUint64)
+		enc.AppendByte(valueTypeUint64)
 		enc.WriteUint64(uint64(typed))
 	case uint64:
-		enc.WriteByte(valueTypeUint64)
+		enc.AppendByte(valueTypeUint64)
 		enc.WriteUint64(typed)
 	case float32:
-		enc.WriteByte(valueTypeFloat32)
+		enc.AppendByte(valueTypeFloat32)
 		enc.WriteFloat32(typed)
 	case float64:
-		enc.WriteByte(valueTypeFloat64)
+		enc.AppendByte(valueTypeFloat64)
 		enc.WriteFloat64(typed)
 	case []string:
-		enc.WriteByte(valueTypeStringSlice)
+		enc.AppendByte(valueTypeStringSlice)
 		enc.WriteUint32(uint32(len(typed)))
 		for _, item := range typed {
 			enc.WriteString(item)
 		}
 	case []interface{}:
-		enc.WriteByte(valueTypeInterfaceSlice)
+		enc.AppendByte(valueTypeInterfaceSlice)
 		enc.WriteUint32(uint32(len(typed)))
 		for _, item := range typed {
 			if err := enc.WriteValue(item); err != nil {
@@ -351,12 +351,12 @@ func (enc *BinaryEncoder) WriteValue(value interface{}) error {
 			}
 		}
 	case map[string]interface{}:
-		enc.WriteByte(valueTypeMap)
+		enc.AppendByte(valueTypeMap)
 		if err := enc.WriteMetadata(typed); err != nil {
 			return err
 		}
 	case []byte:
-		enc.WriteByte(valueTypeBytes)
+		enc.AppendByte(valueTypeBytes)
 		enc.WriteBytes(typed)
 	default:
 		return fmt.Errorf("unsupported metadata type %T", value)

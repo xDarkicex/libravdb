@@ -13,6 +13,7 @@ import (
 
 	"github.com/xDarkicex/libravdb/internal/index"
 	"github.com/xDarkicex/libravdb/internal/storage"
+	"github.com/xDarkicex/libravdb/internal/testutil"
 	"github.com/xDarkicex/libravdb/internal/util"
 )
 
@@ -81,11 +82,11 @@ func TestAdversarialGraphNodeID_UpdatePreservesIdentity(t *testing.T) {
 	col, _ := e.CreateCollection("col", &storage.CollectionConfig{Dimension: 4})
 	ctx := context.Background()
 	ent := &index.VectorEntry{ID: "r1", Vector: []float32{1, 0, 0, 0}}
-	col.Insert(ctx, ent)
+	testutil.CheckError(t, col.Insert(ctx, ent))
 	firstID := ent.GraphNodeID
 
 	entUpdate := &index.VectorEntry{ID: "r1", Vector: []float32{0, 1, 0, 0}}
-	col.Insert(ctx, entUpdate) // acts as update because ID is same
+	testutil.CheckError(t, col.Insert(ctx, entUpdate)) // acts as update because ID is same
 	if entUpdate.GraphNodeID != firstID {
 		t.Errorf("Update changed GraphNodeID: got %d, want %d", entUpdate.GraphNodeID, firstID)
 	}
@@ -100,7 +101,7 @@ func TestAdversarialGraphNodeID_DeleteReinsertFreshIdentity(t *testing.T) {
 	col, _ := e.CreateCollection("col", &storage.CollectionConfig{Dimension: 4})
 	ctx := context.Background()
 	ent := &index.VectorEntry{ID: "r1", Vector: []float32{1, 0, 0, 0}}
-	col.Insert(ctx, ent)
+	testutil.CheckError(t, col.Insert(ctx, ent))
 	firstID := ent.GraphNodeID
 
 	if err := col.Delete(ctx, "r1"); err != nil {
@@ -108,7 +109,7 @@ func TestAdversarialGraphNodeID_DeleteReinsertFreshIdentity(t *testing.T) {
 	}
 
 	entReinsert := &index.VectorEntry{ID: "r1", Vector: []float32{0, 1, 0, 0}}
-	col.Insert(ctx, entReinsert)
+	testutil.CheckError(t, col.Insert(ctx, entReinsert))
 	if entReinsert.GraphNodeID == firstID {
 		t.Errorf("Delete/Reinsert reused tombstoned ID %d", firstID)
 	}
@@ -138,7 +139,7 @@ func TestAdversarialGraphNodeID_AbortedCommitsNoGap(t *testing.T) {
 
 	// Now insert a normal record.
 	ent := &index.VectorEntry{ID: "r1", Vector: []float32{1, 0, 0, 0}}
-	col.Insert(ctx, ent)
+	testutil.CheckError(t, col.Insert(ctx, ent))
 
 	// Since first ID was aborted, it should not have consumed a permanent ID if it wasn't committed.
 	// We assume that the ID for r1 will be 1 (if the engine hasn't wasted one).
@@ -153,7 +154,8 @@ func TestAdversarialGraphNodeID_DuplicateKeyInTx(t *testing.T) {
 	e, cleanup := openEngine(t, path)
 	defer cleanup()
 
-	e.CreateCollection("col", &storage.CollectionConfig{Dimension: 4})
+	_, err := e.CreateCollection("col", &storage.CollectionConfig{Dimension: 4})
+	testutil.CheckError(t, err)
 	ctx := context.Background()
 
 	ops := []storage.TxOperation{
@@ -161,7 +163,7 @@ func TestAdversarialGraphNodeID_DuplicateKeyInTx(t *testing.T) {
 		{Collection: "col", ID: "dup", Vector: []float32{0, 1, 0, 0}, Type: storage.TxOperationPut},
 	}
 	ops, _ = e.PrepareTx(ctx, ops)
-	err := e.CommitTx(ctx, ops)
+	err = e.CommitTx(ctx, ops)
 	if err != nil {
 		t.Fatalf("commit: %v", err)
 	}
@@ -203,7 +205,7 @@ func TestAdversarialGraphNodeID_ReverseAPI(t *testing.T) {
 	col, _ := e.CreateCollection("col", &storage.CollectionConfig{Dimension: 4})
 	ctx := context.Background()
 	ent := &index.VectorEntry{ID: "r1", Vector: []float32{1, 0, 0, 0}}
-	col.Insert(ctx, ent)
+	testutil.CheckError(t, col.Insert(ctx, ent))
 	id := ent.GraphNodeID
 
 	if id == 0 {
@@ -226,7 +228,7 @@ func TestAdversarialGraphNodeID_ReverseAPI(t *testing.T) {
 	}
 
 	// Tombstone resolution
-	col.Delete(ctx, "r1")
+	testutil.CheckError(t, col.Delete(ctx, "r1"))
 	_, _, err = e.ResolveNodeID(ctx, id)
 	if err != storage.ErrTombstonedGraphNodeID {
 		t.Errorf("Expected ErrTombstonedGraphNodeID for deleted ID, got %v", err)
@@ -246,8 +248,8 @@ func TestAdversarialGraphNodeID_CollidingOrdinals(t *testing.T) {
 	entA := &index.VectorEntry{ID: "rA", Vector: []float32{1, 0, 0, 0}}
 	entB := &index.VectorEntry{ID: "rB", Vector: []float32{0, 1, 0, 0}}
 
-	colA.Insert(ctx, entA)
-	colB.Insert(ctx, entB)
+	testutil.CheckError(t, colA.Insert(ctx, entA))
+	testutil.CheckError(t, colB.Insert(ctx, entB))
 
 	if entA.Ordinal != entB.Ordinal {
 		t.Fatalf("Expected ordinals to collide (0 == 0). Got %d and %d", entA.Ordinal, entB.Ordinal)
@@ -281,7 +283,7 @@ func TestAdversarialGraphNodeID_ConcurrentRace(t *testing.T) {
 
 	// Check identity stability
 	ent := &index.VectorEntry{ID: "r", Vector: []float32{1, 0, 0, 0}}
-	col.Insert(ctx, ent) // Update
+	testutil.CheckError(t, col.Insert(ctx, ent)) // Update
 
 	if ent.GraphNodeID == 0 {
 		t.Errorf("ID is 0 after concurrent inserts")
@@ -302,13 +304,13 @@ func TestAdversarialGraphNodeID_V2CheckpointFailure(t *testing.T) {
 	e1 := eng1.(*Engine)
 
 	enc := util.AcquireBinaryEncoder(1024)
-	enc.WriteByte(2)   // version = 2
+	enc.AppendByte(2)  // version = 2
 	enc.WriteUint64(2) // NextCollectionID
 	enc.WriteUint32(1) // count
 	enc.WriteString("testcol")
 	enc.WriteUint64(1) // ID
 	config := storage.CollectionConfig{Dimension: 4}
-	writeCollectionConfig(enc, config)
+	testutil.CheckError(t, writeCollectionConfig(enc, config))
 	enc.WriteUint64(0)
 	enc.WriteUint64(0)
 	enc.WriteBool(false)
@@ -322,7 +324,7 @@ func TestAdversarialGraphNodeID_V2CheckpointFailure(t *testing.T) {
 	enc.WriteBool(false)
 	enc.WriteUint32(0) // Ordinal
 	enc.WriteVector([]float32{1.0, 1.0, 1.0, 1.0})
-	enc.WriteMetadata(map[string]interface{}{})
+	testutil.CheckError(t, enc.WriteMetadata(map[string]interface{}{}))
 	payloadBytes := enc.DetachBytes()
 
 	e1.mu.Lock()
@@ -399,7 +401,7 @@ func TestAdversarialGraphNodeID_LegacyV2Migration(t *testing.T) {
 	// Create a valid V2 snapshot payload using the engine's util encoder
 	enc := util.AcquireBinaryEncoder(1024)
 
-	enc.WriteByte(2)   // version = 2
+	enc.AppendByte(2)  // version = 2
 	enc.WriteUint64(2) // NextCollectionID
 	enc.WriteUint32(1) // count
 
@@ -411,7 +413,7 @@ func TestAdversarialGraphNodeID_LegacyV2Migration(t *testing.T) {
 		Dimension: 4,
 	}
 	// writeCollectionConfig is internal to package singlefile
-	writeCollectionConfig(enc, config)
+	testutil.CheckError(t, writeCollectionConfig(enc, config))
 
 	enc.WriteUint64(0)   // CreatedLSN
 	enc.WriteUint64(0)   // UpdatedLSN
@@ -429,7 +431,7 @@ func TestAdversarialGraphNodeID_LegacyV2Migration(t *testing.T) {
 	enc.WriteUint32(0)   // Ordinal
 	// NO GraphNodeID! (since version = 2)
 	enc.WriteVector([]float32{1.0, 1.0, 1.0, 1.0})
-	enc.WriteMetadata(map[string]interface{}{})
+	testutil.CheckError(t, enc.WriteMetadata(map[string]interface{}{}))
 
 	payloadBytes := enc.DetachBytes()
 
@@ -689,13 +691,15 @@ func TestAdversarialGraphNodeID_NULAliasing(t *testing.T) {
 	defer cleanup()
 
 	ctx := context.Background()
-	e.CreateCollection("a\x00", &storage.CollectionConfig{Dimension: 4})
-	e.CreateCollection("a", &storage.CollectionConfig{Dimension: 4})
+	_, err := e.CreateCollection("a\x00", &storage.CollectionConfig{Dimension: 4})
+	testutil.CheckError(t, err)
+	_, err = e.CreateCollection("a", &storage.CollectionConfig{Dimension: 4})
+	testutil.CheckError(t, err)
 
 	// Create alias:
 	// "a\x00" + "b" == "a\x00b"
 	// "a" + "\x00b" == "a\x00b"
-	err := e.CommitTx(ctx, []storage.TxOperation{
+	err = e.CommitTx(ctx, []storage.TxOperation{
 		{Type: storage.TxOperationPut, Collection: "a\x00", ID: "b", Vector: []float32{1, 0, 0, 0}},
 		{Type: storage.TxOperationPut, Collection: "a", ID: "\x00b", Vector: []float32{0, 1, 0, 0}},
 	})
@@ -719,10 +723,10 @@ func TestAdversarialGraphNodeID_TombstoneSurvivesRestart(t *testing.T) {
 	col, _ := e.CreateCollection("col", &storage.CollectionConfig{Dimension: 4})
 	ctx := context.Background()
 	ent := &index.VectorEntry{ID: "r1", Vector: []float32{1, 0, 0, 0}}
-	col.Insert(ctx, ent)
+	testutil.CheckError(t, col.Insert(ctx, ent))
 	id := ent.GraphNodeID
 
-	col.Delete(ctx, "r1")
+	testutil.CheckError(t, col.Delete(ctx, "r1"))
 	// After delete, resolve should return tombstoned
 	_, _, err := e.ResolveNodeID(ctx, id)
 	if err != storage.ErrTombstonedGraphNodeID {
@@ -818,12 +822,12 @@ func TestAdversarialGraphNodeID_SyncFailureReopen(t *testing.T) {
 
 	// Insert one record successfully
 	ent1 := &index.VectorEntry{ID: "r1", Vector: []float32{1, 0, 0, 0}}
-	col.Insert(ctx, ent1)
+	testutil.CheckError(t, col.Insert(ctx, ent1))
 	firstID := ent1.GraphNodeID
 
 	// Insert a second record successfully so firstID is definitely below current max
 	entA := &index.VectorEntry{ID: "rA", Vector: []float32{2, 0, 0, 0}}
-	col.Insert(ctx, entA)
+	testutil.CheckError(t, col.Insert(ctx, entA))
 	if entA.GraphNodeID <= firstID {
 		t.Fatalf("second insert should have higher ID")
 	}
@@ -865,7 +869,7 @@ func TestAdversarialGraphNodeID_SyncFailureReopen(t *testing.T) {
 	// Insert new records — must NOT produce conflicting GraphNodeIDs
 	col2, _ := e2.CreateCollection("col2", &storage.CollectionConfig{Dimension: 4})
 	ent3 := &index.VectorEntry{ID: "r3", Vector: []float32{1, 0, 0, 0}}
-	col2.Insert(ctx, ent3)
+	testutil.CheckError(t, col2.Insert(ctx, ent3))
 	if ent3.GraphNodeID == 0 {
 		t.Fatalf("new insert got zero ID")
 	}
@@ -891,8 +895,8 @@ func TestAdversarialGraphNodeID_CollectionDeleteTombstone(t *testing.T) {
 
 	ent1 := &index.VectorEntry{ID: "r1", Vector: []float32{1, 0, 0, 0}}
 	ent2 := &index.VectorEntry{ID: "r2", Vector: []float32{0, 1, 0, 0}}
-	col.Insert(ctx, ent1)
-	col.Insert(ctx, ent2)
+	testutil.CheckError(t, col.Insert(ctx, ent1))
+	testutil.CheckError(t, col.Insert(ctx, ent2))
 	id1 := ent1.GraphNodeID
 	id2 := ent2.GraphNodeID
 
@@ -1015,7 +1019,7 @@ func TestAdversarialGraphNodeID_ConcurrentResolveClose(t *testing.T) {
 	col, _ := e.CreateCollection("col", &storage.CollectionConfig{Dimension: 4})
 	ctx := context.Background()
 	ent := &index.VectorEntry{ID: "r1", Vector: []float32{1, 0, 0, 0}}
-	col.Insert(ctx, ent)
+	testutil.CheckError(t, col.Insert(ctx, ent))
 	id := ent.GraphNodeID
 
 	var wg sync.WaitGroup
@@ -1048,15 +1052,15 @@ func TestAdversarialGraphNodeID_DeleteReinsertReopen(t *testing.T) {
 
 	// Insert r1
 	ent := &index.VectorEntry{ID: "r1", Vector: []float32{1, 0, 0, 0}}
-	col.Insert(ctx, ent)
+	testutil.CheckError(t, col.Insert(ctx, ent))
 	firstID := ent.GraphNodeID
 
 	// Delete r1
-	col.Delete(ctx, "r1")
+	testutil.CheckError(t, col.Delete(ctx, "r1"))
 
 	// Reinsert r1 — should get a new ID
 	ent2 := &index.VectorEntry{ID: "r1", Vector: []float32{0, 1, 0, 0}}
-	col.Insert(ctx, ent2)
+	testutil.CheckError(t, col.Insert(ctx, ent2))
 	secondID := ent2.GraphNodeID
 	if secondID == firstID {
 		t.Errorf("reinsert reused tombstoned ID %d", firstID)
@@ -1108,7 +1112,7 @@ func TestAdversarialGraphNodeID_AmbiguousSync(t *testing.T) {
 
 	// Insert r1 — this is the baseline we know is committed
 	ent1 := &index.VectorEntry{ID: "r1", Vector: []float32{1, 0, 0, 0}}
-	col.Insert(ctx, ent1)
+	testutil.CheckError(t, col.Insert(ctx, ent1))
 	baselineID := ent1.GraphNodeID
 
 	// Inject sync failure. The next write goes to disk, but fsync fails.
@@ -1148,7 +1152,7 @@ func TestAdversarialGraphNodeID_AmbiguousSync(t *testing.T) {
 	// candidate ID (which may or may not have been durably written).
 	col2, _ := e2.CreateCollection("col2", &storage.CollectionConfig{Dimension: 4})
 	ent3 := &index.VectorEntry{ID: "r3", Vector: []float32{1, 0, 0, 0}}
-	col2.Insert(ctx, ent3)
+	testutil.CheckError(t, col2.Insert(ctx, ent3))
 	if ent3.GraphNodeID == 0 {
 		t.Fatalf("new insert got zero ID")
 	}

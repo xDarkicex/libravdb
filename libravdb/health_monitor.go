@@ -307,8 +307,7 @@ func (haeh *HealthAwareErrorHandler) HandleError(ctx context.Context, err error)
 		// If system is unhealthy, use conservative recovery
 		if status.Overall == HealthUnhealthy {
 			if vectorErr, ok := err.(*VectorDBError); ok {
-				vectorErr.WithSeverity(SeverityCritical)
-				vectorErr.WithRecoveryAction(RecoveryGracefulDegradation)
+				err = vectorErr.WithSeverity(SeverityCritical).WithRecoveryAction(RecoveryGracefulDegradation)
 			}
 		}
 	}

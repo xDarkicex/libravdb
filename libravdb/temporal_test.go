@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"testing"
 	"time"
+
+	"github.com/xDarkicex/libravdb/internal/testutil"
 )
 
 // TestTemporal_CommitSurvivesReopen verifies that commit timestamps survive
@@ -26,7 +28,7 @@ func TestTemporal_CommitSurvivesReopen(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Re-open: %v", err)
 	}
-	defer db2.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db2.Drop(context.Background())) }()
 
 	// Use SnapshotAt (timestamp-based) to verify the catalog was rebuilt.
 	snap, err := db2.SnapshotAt(context.Background(), time.Now().UTC().Add(time.Hour))
@@ -47,7 +49,7 @@ func TestTemporal_SnapshotAt_BeforeBetweenAfter(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	before := time.Now().UTC()
 	if _, err := db.CreateCollection(context.Background(), "c", WithDimension(3)); err != nil {
@@ -93,7 +95,7 @@ func TestTemporal_SameTimestampResolvesLargestLSN(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	for i := 0; i < 5; i++ {
 		if _, err := db.CreateCollection(context.Background(),
@@ -119,7 +121,7 @@ func TestTemporal_EmptyDatabase(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	_, err = db.SnapshotAt(context.Background(), time.Now().UTC())
 	if err == nil {
@@ -133,7 +135,7 @@ func TestTemporal_UnknownLSN(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	if _, err := db.CreateCollection(context.Background(), "c", WithDimension(3)); err != nil {
 		t.Fatalf("CreateCollection: %v", err)
@@ -152,7 +154,7 @@ func TestTemporal_BatchCommitCoalescing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	col, err := db.CreateCollection(context.Background(), "c", WithDimension(3))
 	if err != nil {

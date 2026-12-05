@@ -7,6 +7,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/xDarkicex/libravdb/internal/testutil"
 )
 
 // Integration tests for complete error handling and recovery workflows
@@ -175,8 +177,8 @@ func TestCompleteErrorRecoveryWorkflow(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 
-		healthMonitor.Start(ctx)
-		defer healthMonitor.Stop()
+		testutil.CheckError(t, healthMonitor.Start(ctx))
+		defer func() { testutil.CheckError(t, healthMonitor.Stop()) }()
 
 		// Simulate memory pressure error
 		memoryError := NewVectorDBErrorWithContext(
@@ -344,7 +346,7 @@ func TestHealthMonitoringIntegration(t *testing.T) {
 		// Register health checks
 		for component := range componentStates {
 			comp := component // Capture for closure
-			monitor.RegisterHealthCheck(comp, func(ctx context.Context) (HealthLevel, error) {
+			testutil.CheckError(t, monitor.RegisterHealthCheck(comp, func(ctx context.Context) (HealthLevel, error) {
 				mu.RLock()
 				defer mu.RUnlock()
 				level := componentStates[comp]
@@ -352,7 +354,7 @@ func TestHealthMonitoringIntegration(t *testing.T) {
 					return level, fmt.Errorf("%s component is %s", comp, level.String())
 				}
 				return level, nil
-			})
+			}))
 		}
 
 		// Create error recovery manager
@@ -365,8 +367,8 @@ func TestHealthMonitoringIntegration(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 
-		monitor.Start(ctx)
-		defer monitor.Stop()
+		testutil.CheckError(t, monitor.Start(ctx))
+		defer func() { testutil.CheckError(t, monitor.Stop()) }()
 
 		// Wait for initial health check
 		time.Sleep(100 * time.Millisecond)
@@ -477,7 +479,7 @@ func TestAutoRecoveryWorkflow(t *testing.T) {
 		defer cancel()
 
 		// Start auto-recovery
-		gdm.StartAutoRecovery(ctx)
+		testutil.CheckError(t, gdm.StartAutoRecovery(ctx))
 
 		// Apply degradation due to memory pressure
 		err := gdm.HandleMemoryPressure(ctx, 3)
@@ -582,23 +584,23 @@ func TestErrorHandlingPerformance(t *testing.T) {
 		// Register multiple health checks
 		for i := 0; i < 10; i++ {
 			component := fmt.Sprintf("component_%d", i)
-			monitor.RegisterHealthCheck(component, func(ctx context.Context) (HealthLevel, error) {
+			testutil.CheckError(t, monitor.RegisterHealthCheck(component, func(ctx context.Context) (HealthLevel, error) {
 				// Simulate some work
 				time.Sleep(time.Microsecond * 100)
 				return HealthHealthy, nil
-			})
+			}))
 		}
 
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
 
 		start := time.Now()
-		monitor.Start(ctx)
+		testutil.CheckError(t, monitor.Start(ctx))
 
 		// Let it run for a while
 		time.Sleep(500 * time.Millisecond)
 
-		monitor.Stop()
+		testutil.CheckError(t, monitor.Stop())
 		duration := time.Since(start)
 
 		// Verify health checks were performed
@@ -668,24 +670,24 @@ func TestErrorHandlingEdgeCases(t *testing.T) {
 		monitor := NewSystemHealthMonitor(100 * time.Millisecond)
 
 		// Register a health check that times out
-		monitor.RegisterHealthCheck("slow_component", func(ctx context.Context) (HealthLevel, error) {
+		testutil.CheckError(t, monitor.RegisterHealthCheck("slow_component", func(ctx context.Context) (HealthLevel, error) {
 			select {
 			case <-ctx.Done():
 				return HealthUnknown, ctx.Err()
 			case <-time.After(time.Minute): // Longer than the 30s timeout
 				return HealthHealthy, nil
 			}
-		})
+		}))
 
 		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 		defer cancel()
 
-		monitor.Start(ctx)
+		testutil.CheckError(t, monitor.Start(ctx))
 
 		// Wait for health check cycle
 		time.Sleep(200 * time.Millisecond)
 
-		monitor.Stop()
+		testutil.CheckError(t, monitor.Stop())
 
 		// Health check should have timed out, but system should still function
 		status := monitor.GetHealthStatus()

@@ -261,27 +261,31 @@ func Open(opts ...Option) (*Database, error) {
 	// Start the background health monitor. Registers a storage engine
 	// liveness check and begins periodic monitoring with callbacks.
 	db.healthMonitor = NewSystemHealthMonitor(30 * time.Second)
-	db.healthMonitor.RegisterHealthCheck("storage", func(ctx context.Context) (HealthLevel, error) {
+	if err := db.healthMonitor.RegisterHealthCheck("storage", func(ctx context.Context) (HealthLevel, error) {
 		_, err := storageEngine.ListCollections()
 		if err != nil {
 			return HealthCritical, fmt.Errorf("storage list: %w", err)
 		}
 		return HealthHealthy, nil
-	})
-	if err := db.healthMonitor.Start(context.Background()); err != nil {
-		_ = storageEngine.Close()
+	}); err != nil {
+		closeErr := storageEngine.Close()
 		bridge.closeCachedIndexes()
-		return nil, fmt.Errorf("failed to start health monitor: %w", err)
+		return nil, errors.Join(fmt.Errorf("register storage health check: %w", err), closeErr)
+	}
+	if err := db.healthMonitor.Start(context.Background()); err != nil {
+		closeErr := storageEngine.Close()
+		bridge.closeCachedIndexes()
+		return nil, errors.Join(fmt.Errorf("failed to start health monitor: %w", err), closeErr)
 	}
 
 	// Load existing collections from storage, preferring cached indexes
 	// that were deserialized or rebuilt during recovery.
 	if err := db.loadExistingCollections(context.Background(), bridge); err != nil {
-		db.healthMonitor.Stop()
+		stopErr := db.healthMonitor.Stop()
 		db.closeDefaultGraph()
-		_ = storageEngine.Close()
+		closeErr := storageEngine.Close()
 		bridge.closeCachedIndexes()
-		return nil, fmt.Errorf("failed to load existing collections: %w", err)
+		return nil, errors.Join(fmt.Errorf("failed to load existing collections: %w", err), stopErr, closeErr)
 	}
 	for _, col := range db.collections {
 		if g := col.GetGraph(); g != nil {
@@ -1582,25 +1586,34 @@ func (db *Database) Drop(ctx context.Context) error {
 		db.temporalCache.close()
 	}
 
+	var closeErrs []error
 	// Close all collections safely
 	for _, collection := range db.collections {
-		collection.Close()
+		if err := collection.Close(); err != nil {
+			closeErrs = append(closeErrs, err)
+		}
 	}
 	db.collections = make(map[string]*Collection)
 	db.closeDefaultGraph()
 
 	// Stop health monitor
 	if db.healthMonitor != nil {
-		db.healthMonitor.Stop()
+		if err := db.healthMonitor.Stop(); err != nil {
+			closeErrs = append(closeErrs, fmt.Errorf("health monitor stop: %w", err))
+		}
 	}
 
 	db.closed = true
 
 	if v, ok := db.storage.(interface{ Drop(context.Context) error }); ok {
-		return v.Drop(ctx)
+		if err := v.Drop(ctx); err != nil {
+			closeErrs = append(closeErrs, err)
+		}
+		return errors.Join(closeErrs...)
 	}
 
-	return fmt.Errorf("underlying storage engine does not support Drop")
+	closeErrs = append(closeErrs, fmt.Errorf("underlying storage engine does not support Drop"))
+	return errors.Join(closeErrs...)
 }
 
 // ResolveNodeID looks up a system-scoped GraphNodeID and returns its corresponding

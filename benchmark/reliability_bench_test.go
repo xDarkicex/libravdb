@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/xDarkicex/libravdb/internal/index/hnsw"
+	"github.com/xDarkicex/libravdb/internal/testutil"
 	"github.com/xDarkicex/libravdb/internal/util"
 )
 
@@ -288,8 +289,10 @@ func BenchmarkRecoveryFromCorruption(b *testing.B) {
 			b.Fatalf("Failed to open for corruption: %v", err)
 		}
 
-		file.Seek(1024, 0)                         // Seek to middle of file
-		file.Write([]byte{0xFF, 0xFF, 0xFF, 0xFF}) // Write corruption
+		_, err = file.Seek(1024, 0) // Seek to middle of file
+		testutil.CheckError(b, err)
+		_, err = file.Write([]byte{0xFF, 0xFF, 0xFF, 0xFF}) // Write corruption
+		testutil.CheckError(b, err)
 		file.Close()
 
 		// Try to load corrupted file

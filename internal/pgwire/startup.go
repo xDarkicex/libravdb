@@ -28,14 +28,6 @@ type StartupResult struct {
 	User     string
 }
 
-// handleStartup preserves the legacy in-process helper used by tests and
-// callers that intentionally run the wire protocol without TLS/auth. The
-// network Server uses handleStartupWithConfig below.
-func handleStartup(rw io.ReadWriter, db *libravdb.Database) (*StartupResult, error) {
-	_, result, err := handleStartupWithConfig(rw, db, nil, false, ServerConfig{})
-	return result, err
-}
-
 // handleStartupWithConfig performs PostgreSQL startup negotiation. TLS is
 // negotiated before the startup packet is parsed, and SCRAM is completed
 // before any ReadyForQuery message is emitted. The returned reader/writer is

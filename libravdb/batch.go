@@ -416,14 +416,13 @@ func (b *BatchInsert) executeConcurrent(ctx context.Context, result *BatchResult
 		chunk := b.entries[startIdx:endIdx]
 		chunkIdxCopy := chunkIdx
 		startIdxCopy := startIdx
-		pool.submit(func() error {
+		pool.submit(func() {
 			chunkResult, err := b.processChunk(ctx, chunk, startIdxCopy, chunkIdxCopy)
 			outcomes <- chunkOutcome{
 				chunkIdx: chunkIdxCopy,
 				result:   chunkResult,
 				err:      err,
 			}
-			return nil
 		})
 	}
 

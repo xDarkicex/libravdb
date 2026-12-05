@@ -1,8 +1,8 @@
 package quant
 
 import (
-	"encoding/binary"
 	"context"
+	"encoding/binary"
 	"fmt"
 	"math"
 	"sync"
@@ -567,15 +567,6 @@ func (fq *FSQQuantizer) normalizeLocked(value float32, d int) float32 {
 		value = maxValue
 	}
 	return 2*((value-minValue)/(maxValue-minValue)) - 1
-}
-
-func (fq *FSQQuantizer) denormalizeLocked(value float32, d int) float32 {
-	minValue := fq.minValues[d]
-	maxValue := fq.maxValues[d]
-	if maxValue <= minValue {
-		return minValue
-	}
-	return ((value + 1) * 0.5 * (maxValue - minValue)) + minValue
 }
 
 func fsqLevelParams(level int) (float32, float32, float32) {

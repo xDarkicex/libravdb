@@ -237,24 +237,6 @@ func bruteForceTruth(vectors, queries [][]float32, k int) [][]int {
 	return truth
 }
 
-func recallAtK(results []*SearchResult, truth []int, k int) float64 {
-	if len(results) == 0 || len(truth) == 0 || k == 0 {
-		return 0
-	}
-	truthSet := make(map[uint32]struct{}, len(truth))
-	for _, id := range truth {
-		truthSet[uint32(id)] = struct{}{}
-	}
-	hits := 0
-	limit := min(k, len(results))
-	for i := 0; i < limit; i++ {
-		if _, ok := truthSet[results[i].Ordinal]; ok {
-			hits++
-		}
-	}
-	return float64(hits) / float64(k)
-}
-
 func recallResultsAtK(results []*SearchResult, truthSet map[uint32]struct{}, k int) float64 {
 	if len(results) == 0 || len(truthSet) == 0 || k == 0 {
 		return 0

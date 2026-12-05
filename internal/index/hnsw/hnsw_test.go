@@ -9,6 +9,7 @@ import (
 	"testing"
 	"unsafe"
 
+	"github.com/xDarkicex/libravdb/internal/testutil"
 	"github.com/xDarkicex/libravdb/internal/util"
 	"github.com/xDarkicex/memory"
 )
@@ -224,7 +225,7 @@ func TestAppendUniqueLinkPreventsDuplicates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer arena.Free()
+	defer func() { testutil.CheckError(t, arena.Free()) }()
 
 	const baseM = 8
 	capacity := linkArrayCapacity(baseM, 0)

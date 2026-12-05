@@ -1,6 +1,7 @@
 package singlefile
 
 import (
+	"errors"
 	"fmt"
 	"sync"
 	"unsafe"
@@ -209,15 +210,19 @@ func (rd *reverseDirectory) commitEntry(id uint64, ptr unsafe.Pointer, entry rev
 }
 
 // close releases all off-heap memory.
-func (rd *reverseDirectory) close() {
+func (rd *reverseDirectory) close() error {
 	rd.mu.Lock()
 	defer rd.mu.Unlock()
+	var closeErrs []error
 	if rd.hash != nil {
-		rd.hash.Free()
+		if err := rd.hash.Free(); err != nil {
+			closeErrs = append(closeErrs, fmt.Errorf("free reverse hash: %w", err))
+		}
 		rd.hash = nil
 	}
 	if rd.pool != nil {
 		rd.pool.Free()
 		rd.pool = nil
 	}
+	return errors.Join(closeErrs...)
 }

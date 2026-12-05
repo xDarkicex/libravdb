@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"testing"
+
+	"github.com/xDarkicex/libravdb/internal/testutil"
 )
 
 func TestBTree_InsertAndSearch(t *testing.T) {
@@ -177,7 +179,7 @@ func TestMerge_AfterDelete(t *testing.T) {
 
 	// Insert 300 keys to create a multi-page tree
 	for i := 0; i < 300; i++ {
-		tree.Insert(ctx, []byte(fmt.Sprintf("k-%04d", i)), []byte(fmt.Sprintf("v-%04d", i)))
+		testutil.CheckError(t, tree.Insert(ctx, []byte(fmt.Sprintf("k-%04d", i)), []byte(fmt.Sprintf("v-%04d", i))))
 	}
 	initialPages := len(tree.pageReg.snapshotIDs())
 	t.Logf("After insert: %d keys, %d pages", tree.Len(), initialPages)
@@ -209,7 +211,7 @@ func TestMerge_CollapseRoot(t *testing.T) {
 
 	// Insert enough to split root
 	for i := 0; i < 300; i++ {
-		tree.Insert(ctx, []byte(fmt.Sprintf("k-%04d", i)), []byte(fmt.Sprintf("v-%04d", i)))
+		testutil.CheckError(t, tree.Insert(ctx, []byte(fmt.Sprintf("k-%04d", i)), []byte(fmt.Sprintf("v-%04d", i))))
 	}
 	rootID := tree.rootID.Load()
 	t.Logf("Root before delete: leaf=%v count=%d",
@@ -217,7 +219,7 @@ func TestMerge_CollapseRoot(t *testing.T) {
 
 	// Delete enough to collapse back to leaf
 	for i := 0; i < 290; i++ {
-		tree.Delete(ctx, []byte(fmt.Sprintf("k-%04d", i)))
+		testutil.CheckError(t, tree.Delete(ctx, []byte(fmt.Sprintf("k-%04d", i))))
 	}
 
 	rootID = tree.rootID.Load()

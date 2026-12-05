@@ -97,7 +97,7 @@ func TestEstimateValueSize_Bytes(t *testing.T) {
 		value []byte
 		want  int
 	}{
-		{nil, 1 + 4 + 0},     // type byte + length prefix + 0 bytes
+		{nil, 1 + 4 + 0},      // type byte + length prefix + 0 bytes
 		{[]byte{}, 1 + 4 + 0}, // same as nil
 		{[]byte("hello"), 1 + 4 + 5},
 		{make([]byte, 1024), 1 + 4 + 1024},

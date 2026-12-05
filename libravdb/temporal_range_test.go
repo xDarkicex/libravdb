@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/xDarkicex/lexer/parser"
+	"github.com/xDarkicex/libravdb/internal/testutil"
 )
 
 func TestTemporalRangeParserShape(t *testing.T) {
@@ -36,7 +37,7 @@ func TestTemporalRangeSQLMaterializesVersions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(ctx)
+	defer func() { testutil.CheckError(t, db.Drop(ctx)) }()
 	col, err := db.CreateCollection(ctx, "documents", WithDimension(3), WithMetadataSchema(MetadataSchema{"title": StringField}))
 	if err != nil {
 		t.Fatalf("CreateCollection: %v", err)
@@ -94,7 +95,7 @@ func TestEpochSQLStandardSavepointRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(ctx)
+	defer func() { testutil.CheckError(t, db.Drop(ctx)) }()
 	if _, err := db.CreateCollection(ctx, "docs", WithDimension(3)); err != nil {
 		t.Fatalf("CreateCollection: %v", err)
 	}

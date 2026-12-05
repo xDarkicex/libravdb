@@ -4,6 +4,8 @@ import (
 	"context"
 	"testing"
 	"time"
+
+	"github.com/xDarkicex/libravdb/internal/testutil"
 )
 
 // TestTemporalAtomicity_SharedLSNVisibility verifies that record and graph
@@ -14,7 +16,7 @@ func TestTemporalAtomicity_SharedLSNVisibility(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Close()) }()
 
 	gr, err := NewGraph(GraphConfig{})
 	if err != nil {
@@ -43,7 +45,7 @@ func TestTemporalAtomicity_SharedLSNVisibility(t *testing.T) {
 	r1Node, _ := db.GetNodeID(context.Background(), "c", "R1")
 	r2Node, _ := db.GetNodeID(context.Background(), "c", "R2")
 	txn := gr.BeginTxn()
-	txn.AddEdge(r1Node, r2Node, 1.0, 1)
+	testutil.CheckError(t, txn.AddEdge(r1Node, r2Node, 1.0, 1))
 	if err := txn.Commit(context.Background()); err != nil {
 		t.Fatalf("Commit edge: %v", err)
 	}
@@ -78,7 +80,7 @@ func TestTemporalAtomicity_SeparateTransactionsIndependent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	col, err := db.CreateCollection(context.Background(), "c", WithDimension(3))
 	if err != nil {
@@ -132,7 +134,7 @@ func TestTemporalAtomicity_GraphIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	grA, _ := NewGraph(GraphConfig{})
 	defer grA.Close()
@@ -142,15 +144,15 @@ func TestTemporalAtomicity_GraphIdentity(t *testing.T) {
 	colB, _ := db.CreateCollection(context.Background(), "b", WithDimension(3), WithGraph(grB))
 
 	// Insert nodes in both collections.
-	colA.Insert(context.Background(), "A1", []float32{1, 0, 0}, nil)
-	colB.Insert(context.Background(), "B1", []float32{0, 0, 1}, nil)
+	testutil.CheckError(t, colA.Insert(context.Background(), "A1", []float32{1, 0, 0}, nil))
+	testutil.CheckError(t, colB.Insert(context.Background(), "B1", []float32{0, 0, 1}, nil))
 	a1Node, _ := db.GetNodeID(context.Background(), "a", "A1")
 	b1Node, _ := db.GetNodeID(context.Background(), "b", "B1")
 
 	// Add edge only in graph A.
 	txnA := grA.BeginTxn()
-	txnA.AddEdge(a1Node, a1Node, 0.5, 1)
-	txnA.Commit(context.Background())
+	testutil.CheckError(t, txnA.AddEdge(a1Node, a1Node, 0.5, 1))
+	testutil.CheckError(t, txnA.Commit(context.Background()))
 
 	snap, _ := db.SnapshotAt(context.Background(), time.Now().UTC())
 
@@ -183,14 +185,14 @@ func TestTemporalEdgeVersionChain_FullLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Close()) }()
 
 	gr, _ := NewGraph(GraphConfig{})
 	defer gr.Close()
 	col, _ := db.CreateCollection(context.Background(), "c", WithDimension(3), WithGraph(gr))
 
-	col.Insert(context.Background(), "A", []float32{1, 0, 0}, nil)
-	col.Insert(context.Background(), "B", []float32{0, 0, 1}, nil)
+	testutil.CheckError(t, col.Insert(context.Background(), "A", []float32{1, 0, 0}, nil))
+	testutil.CheckError(t, col.Insert(context.Background(), "B", []float32{0, 0, 1}, nil))
 	nA, _ := db.GetNodeID(context.Background(), "c", "A")
 	nB, _ := db.GetNodeID(context.Background(), "c", "B")
 
@@ -220,22 +222,22 @@ func TestTemporalEdgeVersionChain_FullLifecycle(t *testing.T) {
 
 	// T2: Remove edge.
 	txn2 := gr.BeginTxn()
-	txn2.RemoveEdge(nA, nB, 1)
-	txn2.Commit(context.Background())
+	testutil.CheckError(t, txn2.RemoveEdge(nA, nB, 1))
+	testutil.CheckError(t, txn2.Commit(context.Background()))
 	time.Sleep(20 * time.Millisecond)
 	snap2, _ := db.SnapshotAt(context.Background(), time.Now().UTC().Add(time.Second))
 
 	// T3: Re-add edge.
 	txn3 := gr.BeginTxn()
-	txn3.AddEdge(nA, nB, 2.0, 1)
-	txn3.Commit(context.Background())
+	testutil.CheckError(t, txn3.AddEdge(nA, nB, 2.0, 1))
+	testutil.CheckError(t, txn3.Commit(context.Background()))
 	time.Sleep(20 * time.Millisecond)
 	snap3, _ := db.SnapshotAt(context.Background(), time.Now().UTC().Add(time.Second))
 
 	// T4: Remove again.
 	txn4 := gr.BeginTxn()
-	txn4.RemoveEdge(nA, nB, 1)
-	txn4.Commit(context.Background())
+	testutil.CheckError(t, txn4.RemoveEdge(nA, nB, 1))
+	testutil.CheckError(t, txn4.Commit(context.Background()))
 	time.Sleep(50 * time.Millisecond) // ensure batch flusher has time
 	snap4, _ := db.SnapshotAt(context.Background(), time.Now().UTC().Add(time.Second))
 
@@ -259,7 +261,7 @@ func TestTemporalEdgeVersionChain_FullLifecycle(t *testing.T) {
 	// Between snap1 and snap2: edge should still be visible (close/reopen).
 	db.Close()
 	db2, _ := Open(WithStoragePath(t.TempDir() + "/edge_chain.libravdb"))
-	defer db2.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db2.Drop(context.Background())) }()
 	gr2, _ := NewGraph(GraphConfig{})
 	defer gr2.Close()
 	col2, _ := db2.CreateCollection(context.Background(), "c", WithDimension(3), WithGraph(gr2))

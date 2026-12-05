@@ -2,12 +2,14 @@ package libravdb
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"sort"
 	"testing"
 	"time"
 
 	"github.com/xDarkicex/libravdb/internal/graph"
+	"github.com/xDarkicex/libravdb/internal/testutil"
 )
 
 // =============================================================================
@@ -22,7 +24,7 @@ func matchTestDB(t *testing.T) (*Database, Graph, *Collection) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	t.Cleanup(func() { db.Drop(context.Background()) })
+	t.Cleanup(func() { testutil.CheckError(t, db.Drop(context.Background())) })
 
 	gr, err := NewGraph(GraphConfig{})
 	if err != nil {
@@ -95,7 +97,11 @@ func TestLeiden_Match_OutboundHopInterval(t *testing.T) {
 	addEdge(t, gr, C, D, 10)
 
 	epoch, _ := db.BeginEpochTx(context.Background())
-	defer epoch.Rollback(context.Background())
+	defer func() {
+		if err := epoch.Rollback(context.Background()); err != nil && !errors.Is(err, ErrEpochClosed) {
+			t.Errorf("rollback epoch: %v", err)
+		}
+	}()
 
 	spec := LeidenMatchSpec{
 		Collection:  "nodes",
@@ -134,7 +140,11 @@ func TestLeiden_Match_MinHopExclusion(t *testing.T) {
 	addEdge(t, gr, C, D, 10)
 
 	epoch, _ := db.BeginEpochTx(context.Background())
-	defer epoch.Rollback(context.Background())
+	defer func() {
+		if err := epoch.Rollback(context.Background()); err != nil && !errors.Is(err, ErrEpochClosed) {
+			t.Errorf("rollback epoch: %v", err)
+		}
+	}()
 
 	spec := LeidenMatchSpec{
 		Collection:  "nodes",
@@ -170,7 +180,7 @@ func TestLeiden_Match_MaxHopExclusion(t *testing.T) {
 	addEdge(t, gr, C, D, 10)
 
 	epoch, _ := db.BeginEpochTx(context.Background())
-	defer epoch.Rollback(context.Background())
+	defer func() { testutil.CheckError(t, epoch.Rollback(context.Background())) }()
 
 	spec := LeidenMatchSpec{
 		Collection:  "nodes",
@@ -202,7 +212,7 @@ func TestLeiden_Match_SeedInclusion(t *testing.T) {
 	addEdge(t, gr, A, B, 10)
 
 	epoch, _ := db.BeginEpochTx(context.Background())
-	defer epoch.Rollback(context.Background())
+	defer func() { testutil.CheckError(t, epoch.Rollback(context.Background())) }()
 
 	spec := LeidenMatchSpec{
 		Collection:  "nodes",
@@ -236,7 +246,7 @@ func TestLeiden_Match_EdgeKindFiltering(t *testing.T) {
 	addEdge(t, gr, A, C, 20) // ALT
 
 	epoch, _ := db.BeginEpochTx(context.Background())
-	defer epoch.Rollback(context.Background())
+	defer func() { testutil.CheckError(t, epoch.Rollback(context.Background())) }()
 
 	spec := LeidenMatchSpec{
 		Collection:  "nodes",
@@ -270,7 +280,7 @@ func TestLeiden_Match_InboundTraversal(t *testing.T) {
 	addEdge(t, gr, C, B, 10) // C → B
 
 	epoch, _ := db.BeginEpochTx(context.Background())
-	defer epoch.Rollback(context.Background())
+	defer func() { testutil.CheckError(t, epoch.Rollback(context.Background())) }()
 
 	spec := LeidenMatchSpec{
 		Collection:  "nodes",
@@ -313,7 +323,11 @@ func TestLeiden_Match_SnapshotIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BeginEpochTxAt: %v", err)
 	}
-	defer epoch.Rollback(context.Background())
+	defer func() {
+		if err := epoch.Rollback(context.Background()); err != nil && !errors.Is(err, ErrEpochClosed) {
+			t.Errorf("rollback historical epoch: %v", err)
+		}
+	}()
 
 	spec := LeidenMatchSpec{
 		Collection:  "nodes",
@@ -388,7 +402,11 @@ func TestLeiden_Match_ProvisionalNodes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BeginEpochTx: %v", err)
 	}
-	defer epoch.Rollback(context.Background())
+	defer func() {
+		if err := epoch.Rollback(context.Background()); err != nil && !errors.Is(err, ErrEpochClosed) {
+			t.Errorf("rollback provisional epoch: %v", err)
+		}
+	}()
 
 	// Insert staged records.
 	if err := epoch.Insert(context.Background(), "nodes", "Src", []float32{1, 0, 0}, nil); err != nil {
@@ -444,7 +462,11 @@ func TestLeiden_Match_ProvisionalNodes(t *testing.T) {
 
 	// New epoch: staged nodes and edges should not exist.
 	epoch2, _ := db.BeginEpochTx(context.Background())
-	defer epoch2.Rollback(context.Background())
+	defer func() {
+		if err := epoch2.Rollback(context.Background()); err != nil && !errors.Is(err, ErrEpochClosed) {
+			t.Errorf("rollback second epoch: %v", err)
+		}
+	}()
 
 	result2, err := epoch2.ComputeLeidenFromMatch(context.Background(), spec, EpochLeidenOptions{})
 	if err != nil {
@@ -478,7 +500,7 @@ func TestLeiden_Match_Determinism(t *testing.T) {
 	addEdge(t, gr, A, C, 20) // second edge kind for more interesting Leiden
 
 	epoch, _ := db.BeginEpochTx(context.Background())
-	defer epoch.Rollback(context.Background())
+	defer func() { testutil.CheckError(t, epoch.Rollback(context.Background())) }()
 
 	spec := LeidenMatchSpec{
 		Collection:  "nodes",
@@ -549,7 +571,7 @@ func TestLeiden_Match_BudgetBehavior(t *testing.T) {
 	}
 
 	epoch, _ := db.BeginEpochTx(context.Background())
-	defer epoch.Rollback(context.Background())
+	defer func() { testutil.CheckError(t, epoch.Rollback(context.Background())) }()
 
 	spec := LeidenMatchSpec{
 		Collection:  "nodes",
@@ -608,7 +630,7 @@ func TestLeiden_Match_InvalidRequests(t *testing.T) {
 	db, _, _ := matchTestDB(t)
 
 	epoch, _ := db.BeginEpochTx(context.Background())
-	defer epoch.Rollback(context.Background())
+	defer func() { testutil.CheckError(t, epoch.Rollback(context.Background())) }()
 
 	tests := []struct {
 		name string
@@ -634,12 +656,12 @@ func TestLeiden_Match_InvalidRequests(t *testing.T) {
 
 	// Collection without graph.
 	dbNoGraph, _ := Open(WithStoragePath(t.TempDir() + "/no_graph.libravdb"))
-	defer dbNoGraph.Drop(context.Background())
+	defer func() { testutil.CheckError(t, dbNoGraph.Drop(context.Background())) }()
 	if _, err := dbNoGraph.CreateCollection(context.Background(), "no_graph", WithDimension(3)); err != nil {
 		t.Fatalf("CreateCollection: %v", err)
 	}
 	epoch2, _ := dbNoGraph.BeginEpochTx(context.Background())
-	defer epoch2.Rollback(context.Background())
+	defer func() { testutil.CheckError(t, epoch2.Rollback(context.Background())) }()
 	_, err := epoch2.ComputeLeidenFromMatch(context.Background(),
 		LeidenMatchSpec{Collection: "no_graph", SeedNodeIDs: []uint64{1}, MinHops: 0, MaxHops: 1},
 		EpochLeidenOptions{})

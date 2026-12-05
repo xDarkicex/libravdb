@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/xDarkicex/libravdb/internal/graph"
+	"github.com/xDarkicex/libravdb/internal/testutil"
 )
 
 func TestSQLEdgeWeightPredicatePushdown(t *testing.T) {
@@ -123,7 +124,7 @@ func TestSQLEdgeWeightPredicatePushdown(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer epoch.Rollback(ctx)
+	defer func() { testutil.CheckError(t, epoch.Rollback(ctx)) }()
 	rows, err = epoch.Query(ctx, "SELECT id FROM documents s WHERE MATCH (s)-[r:RELATES_WEIGHTED WHERE r.weight > 0.8]->(target)", nil)
 	if err != nil {
 		t.Fatalf("epoch edge predicate: %v", err)

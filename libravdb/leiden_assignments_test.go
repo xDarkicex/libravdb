@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/xDarkicex/libravdb/internal/graph"
+	"github.com/xDarkicex/libravdb/internal/testutil"
 )
 
 // assertNodeIDInvariant checks that no assignment contains a NodeID that looks
@@ -164,7 +165,7 @@ func TestLeiden_Assignments_RealComputeLeiden(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	gr, err := NewGraph(GraphConfig{})
 	if err != nil {

@@ -1658,12 +1658,6 @@ func (c *Collection) insertBatchSharded(ctx context.Context, entries []*index.Ve
 	return nil
 }
 
-func (c *Collection) rollbackBatchIndex(ctx context.Context, ids []string) {
-	for i := len(ids) - 1; i >= 0; i-- {
-		_ = c.index.Delete(ctx, ids[i])
-	}
-}
-
 // Update modifies an existing vector in the collection
 func (c *Collection) Update(ctx context.Context, id string, vector []float32, metadata map[string]interface{}) (err error) {
 	// Resolve the complete post-update metadata first. Constraint checks must
@@ -2685,99 +2679,6 @@ func evaluateCheckExpr(expr string, metadata map[string]interface{}) (bool, erro
 	return evaluateCheckBooleanExpr(expr, metadata)
 }
 
-// evaluateCheckExprLegacy is retained as a reference implementation for
-// debugging older persisted schemas; new writes use evaluateCheckBooleanExpr.
-func evaluateCheckExprLegacy(expr string, metadata map[string]interface{}) (bool, error) {
-	expr = strings.TrimSpace(expr)
-	if expr == "" {
-		return true, nil
-	}
-
-	// col IS NOT NULL
-	if strings.HasSuffix(expr, " IS NOT NULL") {
-		col := strings.TrimSpace(expr[:len(expr)-len(" IS NOT NULL")])
-		val, ok := metadata[col]
-		return ok && val != nil, nil
-	}
-	// col IS NULL
-	if strings.HasSuffix(expr, " IS NULL") {
-		col := strings.TrimSpace(expr[:len(expr)-len(" IS NULL")])
-		val, ok := metadata[col]
-		return !ok || val == nil, nil
-	}
-
-	// col BETWEEN low AND high
-	if idx := strings.Index(strings.ToUpper(expr), " BETWEEN "); idx >= 0 {
-		col := strings.TrimSpace(expr[:idx])
-		rest := strings.TrimSpace(expr[idx+len(" BETWEEN "):])
-		andIdx := strings.Index(strings.ToUpper(rest), " AND ")
-		if andIdx < 0 {
-			return false, fmt.Errorf("malformed BETWEEN: missing AND")
-		}
-		lowStr := strings.TrimSpace(rest[:andIdx])
-		highStr := strings.TrimSpace(rest[andIdx+len(" AND "):])
-		val, ok := metadata[col]
-		if !ok || val == nil {
-			// SQL CHECK constraints reject only FALSE. A NULL operand makes
-			// the predicate UNKNOWN, which satisfies the constraint unless a
-			// separate NOT NULL constraint rejects the row.
-			return true, nil
-		}
-		low := parseDefaultLiteral(stripQuotes(lowStr))
-		high := parseDefaultLiteral(stripQuotes(highStr))
-		return compareVals(val, low) >= 0 && compareVals(val, high) <= 0, nil
-	}
-
-	// col OP literal or col1 OP col2 — find the operator
-	ops := []string{"!=", "<=", ">=", "<>", "=", "<", ">"}
-	for _, op := range ops {
-		idx := strings.Index(expr, op)
-		if idx < 0 {
-			continue
-		}
-		col := strings.TrimSpace(expr[:idx])
-		right := strings.TrimSpace(expr[idx+len(op):])
-		val, ok := metadata[col]
-		if !ok || val == nil {
-			return true, nil // NULL operand → UNKNOWN; CHECK accepts UNKNOWN
-		}
-		// Try right side as a column reference first, then as a literal.
-		var rightVal interface{}
-		if rv, rok := metadata[right]; rok && rv != nil {
-			rightVal = rv
-		} else {
-			rightVal = parseDefaultLiteral(stripQuotes(right))
-		}
-		if rightVal == nil {
-			return true, nil // comparison with NULL is UNKNOWN
-		}
-		cmp := compareVals(val, rightVal)
-		switch op {
-		case "=":
-			return cmp == 0, nil
-		case "!=", "<>":
-			return cmp != 0, nil
-		case "<":
-			return cmp < 0, nil
-		case ">":
-			return cmp > 0, nil
-		case "<=":
-			return cmp <= 0, nil
-		case ">=":
-			return cmp >= 0, nil
-		}
-	}
-	return false, fmt.Errorf("unsupported CHECK expression: %q", expr)
-}
-
-// stripQuotes removes surrounding single quotes from a string literal.
-func stripQuotes(s string) string {
-	if len(s) >= 2 && s[0] == '\'' && s[len(s)-1] == '\'' {
-		return s[1 : len(s)-1]
-	}
-	return s
-}
-
 // compareVals compares two metadata values for CHECK constraint evaluation.
 // Returns -1, 0, 1 for less, equal, greater. Only numeric and string types are
 // comparable; mismatched types are not equal.
@@ -3392,43 +3293,6 @@ func (c *Collection) checkFKTargetSystemTable(ctx context.Context, fk *catalog.F
 	if err != nil {
 		return fmt.Errorf(
 			"foreign key violation: graph node or record %q does not exist", fkValue)
-	}
-	return nil
-}
-
-func (c *Collection) checkFKTargetByID(ctx context.Context, parent *Collection, fkValue, targetName string) error {
-	idx := parent.GetIndex()
-	if idx == nil {
-		return fmt.Errorf("foreign key: parent table %q has no index", targetName)
-	}
-	if getter, ok := idx.(interface {
-		Get(context.Context, string) (uint32, uint32, uint64, error)
-	}); ok {
-		if _, _, _, err := getter.Get(ctx, fkValue); err != nil {
-			return fmt.Errorf(
-				"foreign key violation: value %q does not exist in %s(id)",
-				fkValue, targetName)
-		}
-	}
-	return nil
-}
-
-func (c *Collection) checkFKTargetByMetadata(ctx context.Context, parent *Collection, fk *catalog.ForeignKeyDef, fkValue, targetName string) error {
-	targetCol := "?"
-	cfg := parent.Config()
-	if cfg.MetadataSchema != nil {
-		for name := range cfg.MetadataSchema {
-			if catalog.HashIdentifier(name) == fk.TargetColHash {
-				targetCol = name
-				break
-			}
-		}
-	}
-	records, err := parent.ListByMetadata(ctx, targetCol, fkValue)
-	if err != nil || len(records) == 0 {
-		return fmt.Errorf(
-			"foreign key violation: value %q does not exist in %s(%s)",
-			fkValue, targetName, targetCol)
 	}
 	return nil
 }
@@ -5074,32 +4938,6 @@ func (c *Collection) GetIndexMetadata() *index.PersistenceMetadata {
 		GetPersistenceMetadata() *index.PersistenceMetadata
 	}); ok {
 		return hnswIndex.GetPersistenceMetadata()
-	}
-
-	return nil
-}
-
-// checkAndSwitchIndexType checks if the index type should be changed based on collection size
-func (c *Collection) checkAndSwitchIndexType(ctx context.Context) error {
-	// Sharded collections do not support auto index switching
-	if c.shards != nil {
-		return fmt.Errorf("checkAndSwitchIndexType is not supported for sharded collections")
-	}
-
-	currentSize := c.index.Size()
-	hnswThreshold := c.config.AutoIndexThresholds.HNSWThreshold
-	if hnswThreshold == 0 {
-		hnswThreshold = DefaultHNSWThreshold
-	}
-	ivfpqThreshold := c.config.AutoIndexThresholds.IVFPQThreshold
-	if ivfpqThreshold == 0 {
-		ivfpqThreshold = DefaultIVFPQThreshold
-	}
-	optimalType := selectOptimalIndexType(currentSize, hnswThreshold, ivfpqThreshold)
-
-	// If the optimal type is different from current, switch
-	if optimalType != c.config.IndexType {
-		return c.switchIndexType(ctx, optimalType)
 	}
 
 	return nil

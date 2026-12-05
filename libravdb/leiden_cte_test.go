@@ -8,6 +8,7 @@ import (
 
 	"github.com/xDarkicex/lexer/parser"
 	"github.com/xDarkicex/libravdb/internal/graph"
+	"github.com/xDarkicex/libravdb/internal/testutil"
 )
 
 // =============================================================================
@@ -15,6 +16,7 @@ import (
 // =============================================================================
 
 type cteHarness struct {
+	t       testing.TB
 	db      *Database
 	gr      Graph
 	col     *Collection
@@ -27,7 +29,7 @@ func newCTEHarness(t *testing.T, colName string) *cteHarness {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	t.Cleanup(func() { db.Drop(context.Background()) })
+	t.Cleanup(func() { testutil.CheckError(t, db.Drop(context.Background())) })
 
 	gr, err := NewGraph(GraphConfig{})
 	if err != nil {
@@ -40,12 +42,13 @@ func newCTEHarness(t *testing.T, colName string) *cteHarness {
 		t.Fatalf("CreateCollection %q: %v", colName, err)
 	}
 
-	return &cteHarness{db: db, gr: gr, col: col, colName: colName}
+	return &cteHarness{t: t, db: db, gr: gr, col: col, colName: colName}
 }
 
 func (h *cteHarness) insertLabeled(id, label string) uint64 {
-	h.col.Insert(context.Background(), id, []float32{1, 0, 0}, nil)
-	nid, _ := h.db.GetNodeID(context.Background(), h.colName, id)
+	testutil.CheckError(h.t, h.col.Insert(context.Background(), id, []float32{1, 0, 0}, nil))
+	nid, err := h.db.GetNodeID(context.Background(), h.colName, id)
+	testutil.CheckError(h.t, err)
 	h.gr.RegisterVertexLabel(nid, label)
 	return nid
 }
@@ -61,7 +64,7 @@ func TestLeidenCTE_TargetBinding(t *testing.T) {
 	h.insertLabeled("s2", "seeds")
 
 	epoch, _ := h.db.BeginEpochTx(context.Background())
-	defer epoch.Rollback(context.Background())
+	defer func() { testutil.CheckError(t, epoch.Rollback(context.Background())) }()
 
 	sql := `WITH local_clusters AS (
     COMPUTE LEIDEN FROM MATCH
@@ -128,7 +131,7 @@ func TestLeidenCTE_OuterCollectionAuthoritative(t *testing.T) {
 	defer gr2.Close()
 	db2 := h.db
 	col2, _ := db2.CreateCollection(context.Background(), "other", WithDimension(3), WithGraph(gr2))
-	col2.Insert(context.Background(), "x", []float32{1, 0, 0}, nil)
+	testutil.CheckError(t, col2.Insert(context.Background(), "x", []float32{1, 0, 0}, nil))
 	xNID, _ := db2.GetNodeID(context.Background(), "other", "x")
 	gr2.RegisterVertexLabel(xNID, "seeds")
 
@@ -136,7 +139,7 @@ func TestLeidenCTE_OuterCollectionAuthoritative(t *testing.T) {
 	h.insertLabeled("s1", "seeds")
 
 	epoch, _ := h.db.BeginEpochTx(context.Background())
-	defer epoch.Rollback(context.Background())
+	defer func() { testutil.CheckError(t, epoch.Rollback(context.Background())) }()
 
 	sql := `WITH local_clusters AS (
     COMPUTE LEIDEN FROM MATCH (s:seeds)-[:LINK*1..2]->(target)
@@ -147,7 +150,7 @@ JOIN local_clusters c ON d.node_id = c.node_id`
 
 	src := []byte(sql)
 	var doc parser.QueryDoc
-	parser.Parse(src, &doc)
+	testutil.CheckError(t, parser.Parse(src, &doc))
 
 	bound, err := epoch.BindLeidenCTE(context.Background(), src, &doc, 0)
 	if err != nil {
@@ -171,10 +174,13 @@ func TestLeidenCTE_CollectionMismatch(t *testing.T) {
 	h.insertLabeled("s", "seeds")
 
 	epoch, _ := h.db.BeginEpochTx(context.Background())
-	defer epoch.Rollback(context.Background())
+	defer func() { testutil.CheckError(t, epoch.Rollback(context.Background())) }()
 
 	// Create a second collection so it's a valid name.
-	h.db.CreateCollection(context.Background(), "other", WithDimension(3), WithGraph(h.gr))
+	testutil.CheckError(t, func() error {
+		_, err := h.db.CreateCollection(context.Background(), "other", WithDimension(3), WithGraph(h.gr))
+		return err
+	}())
 
 	sql := `WITH local_clusters AS (
     COMPUTE LEIDEN FROM MATCH (s:seeds)-[:LINK]->(target)
@@ -185,7 +191,7 @@ JOIN local_clusters c ON d.node_id = c.node_id`
 
 	src := []byte(sql)
 	var doc parser.QueryDoc
-	parser.Parse(src, &doc)
+	testutil.CheckError(t, parser.Parse(src, &doc))
 
 	// Lower the logical plan manually and set a conflicting collection.
 	cte := doc.CTEs[doc.SelectStmts[0].CTEsStart]
@@ -193,7 +199,7 @@ JOIN local_clusters c ON d.node_id = c.node_id`
 	plan.Collection = "other"
 	// Re-parse fresh since LowerComputeLeidenPlan mutates doc state (IDs shift).
 	var doc2 parser.QueryDoc
-	parser.Parse(src, &doc2)
+	testutil.CheckError(t, parser.Parse(src, &doc2))
 	// Manually set the conflict on the plan that BindLeidenCTE will lower internally.
 	// We do this by binding manually with the conflicting plan.
 	_, err := epoch.BindLeidenMatchPlan(context.Background(), plan, "nodes")
@@ -215,7 +221,7 @@ func TestLeidenCTE_MissingOuterFrom(t *testing.T) {
 	h.insertLabeled("s", "seeds")
 
 	epoch, _ := h.db.BeginEpochTx(context.Background())
-	defer epoch.Rollback(context.Background())
+	defer func() { testutil.CheckError(t, epoch.Rollback(context.Background())) }()
 
 	// CTE SELECT with GRAPH_TABLE instead of table expression.
 	sql := `WITH local_clusters AS (
@@ -249,7 +255,7 @@ func TestLeidenCTE_MissingJoinReference(t *testing.T) {
 	h.insertLabeled("s", "seeds")
 
 	epoch, _ := h.db.BeginEpochTx(context.Background())
-	defer epoch.Rollback(context.Background())
+	defer func() { testutil.CheckError(t, epoch.Rollback(context.Background())) }()
 
 	// CTE defined but not joined.
 	sql := `WITH local_clusters AS (
@@ -260,7 +266,7 @@ FROM nodes c`
 
 	src := []byte(sql)
 	var doc parser.QueryDoc
-	parser.Parse(src, &doc)
+	testutil.CheckError(t, parser.Parse(src, &doc))
 
 	_, err := epoch.BindLeidenCTE(context.Background(), src, &doc, 0)
 	if err == nil {
@@ -281,7 +287,7 @@ func TestLeidenCTE_JoinAliasPreservation(t *testing.T) {
 	h.insertLabeled("s", "seeds")
 
 	epoch, _ := h.db.BeginEpochTx(context.Background())
-	defer epoch.Rollback(context.Background())
+	defer func() { testutil.CheckError(t, epoch.Rollback(context.Background())) }()
 
 	tests := []struct {
 		joinClause string
@@ -344,7 +350,7 @@ func TestLeidenCTE_SnapshotIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BeginEpochTxAt: %v", err)
 	}
-	defer epoch.Rollback(context.Background())
+	defer func() { testutil.CheckError(t, epoch.Rollback(context.Background())) }()
 
 	sql := `WITH local_clusters AS (
     COMPUTE LEIDEN FROM MATCH (s:seeds)-[:LINK*1..1]->(target)
@@ -355,7 +361,7 @@ JOIN local_clusters c ON d.node_id = c.node_id`
 
 	src := []byte(sql)
 	var doc parser.QueryDoc
-	parser.Parse(src, &doc)
+	testutil.CheckError(t, parser.Parse(src, &doc))
 
 	bound, err := epoch.BindLeidenCTE(context.Background(), src, &doc, 0)
 	if err != nil {
@@ -384,11 +390,11 @@ func TestLeidenCTE_ClosedAndCancelled(t *testing.T) {
 
 	src := []byte(`WITH c AS (COMPUTE LEIDEN FROM MATCH (s:seeds)-[:LINK]->(target)) SELECT 1 FROM nodes d JOIN c x ON d.node_id = x.node_id`)
 	var doc parser.QueryDoc
-	parser.Parse(src, &doc)
+	testutil.CheckError(t, parser.Parse(src, &doc))
 
 	// Closed epoch.
 	epoch, _ := h.db.BeginEpochTx(context.Background())
-	epoch.Rollback(context.Background())
+	testutil.CheckError(t, epoch.Rollback(context.Background()))
 	_, err := epoch.BindLeidenCTE(context.Background(), src, &doc, 0)
 	if err == nil {
 		t.Fatal("expected error for closed epoch")
@@ -397,7 +403,7 @@ func TestLeidenCTE_ClosedAndCancelled(t *testing.T) {
 
 	// Cancelled context.
 	epoch2, _ := h.db.BeginEpochTx(context.Background())
-	defer epoch2.Rollback(context.Background())
+	defer func() { testutil.CheckError(t, epoch2.Rollback(context.Background())) }()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	_, err = epoch2.BindLeidenCTE(ctx, src, &doc, 0)
@@ -419,14 +425,14 @@ func TestLeidenCTE_NoMutation(t *testing.T) {
 	h.insertLabeled("s", "seeds")
 
 	epoch, _ := h.db.BeginEpochTx(context.Background())
-	defer epoch.Rollback(context.Background())
+	defer func() { testutil.CheckError(t, epoch.Rollback(context.Background())) }()
 
 	genBefore := epoch.generation
 	recordsBefore, _ := epoch.ListRecords(context.Background(), "nodes")
 
 	src := []byte(`WITH c AS (COMPUTE LEIDEN FROM MATCH (s:seeds)-[:LINK]->(target)) SELECT 1 FROM nodes d JOIN c x ON d.node_id = x.node_id`)
 	var doc parser.QueryDoc
-	parser.Parse(src, &doc)
+	testutil.CheckError(t, parser.Parse(src, &doc))
 
 	for i := 0; i < 5; i++ {
 		_, err := epoch.BindLeidenCTE(context.Background(), src, &doc, 0) // always index 0
@@ -457,7 +463,7 @@ func TestLeidenCTE_Determinism(t *testing.T) {
 	h.insertLabeled("s2", "seeds")
 
 	epoch, _ := h.db.BeginEpochTx(context.Background())
-	defer epoch.Rollback(context.Background())
+	defer func() { testutil.CheckError(t, epoch.Rollback(context.Background())) }()
 
 	sql := `WITH local_clusters AS (
     COMPUTE LEIDEN FROM MATCH (s:seeds)-[:LINK*1..2]->(target)
@@ -470,7 +476,7 @@ JOIN local_clusters c ON d.node_id = c.node_id`
 	for i := 0; i < 10; i++ {
 		src := []byte(sql)
 		var doc parser.QueryDoc
-		parser.Parse(src, &doc)
+		testutil.CheckError(t, parser.Parse(src, &doc))
 		bound, err := epoch.BindLeidenCTE(context.Background(), src, &doc, 0)
 		if err != nil {
 			t.Fatalf("bind %d: %v", i, err)

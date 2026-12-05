@@ -47,7 +47,7 @@ func TestRRF_SimpleQuery(t *testing.T) {
 	defer conn.Close()
 	doTestStartup(t, conn)
 
-	sendSimpleQuery(conn, "SELECT id, RRF(VECTOR_DISTANCE(embedding, '[1,0,0]'), FTS_RANK(content, 'security incident')) AS unified_relevance FROM rrf_docs ORDER BY unified_relevance DESC LIMIT 3")
+	sendSimpleQuery(t, conn, "SELECT id, RRF(VECTOR_DISTANCE(embedding, '[1,0,0]'), FTS_RANK(content, 'security incident')) AS unified_relevance FROM rrf_docs ORDER BY unified_relevance DESC LIMIT 3")
 	msgType, payload, err := ReadMessage(conn)
 	if err != nil {
 		t.Fatalf("RowDescription: %v", err)

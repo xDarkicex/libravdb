@@ -41,7 +41,7 @@ func TestPostgreSQLVectorOperators(t *testing.T) {
 	conn := dialTestServer(t, srv)
 	defer conn.Close()
 	doTestStartup(t, conn)
-	sendSimpleQuery(conn, "SELECT id, embedding <-> '[1,0,0]' AS distance FROM operator_docs ORDER BY distance LIMIT 2")
+	sendSimpleQuery(t, conn, "SELECT id, embedding <-> '[1,0,0]' AS distance FROM operator_docs ORDER BY distance LIMIT 2")
 	msgType, payload, err := ReadMessage(conn)
 	if err != nil {
 		t.Fatalf("RowDescription: %v", err)
@@ -61,7 +61,7 @@ func TestPostgreSQLVectorOperators(t *testing.T) {
 
 	// Bare operator ORDER BY is the pgvector ORM shape; it must work without
 	// wrapping the operator in VECTOR_DISTANCE or selecting the score.
-	sendSimpleQuery(conn, "SELECT id FROM operator_docs ORDER BY embedding <-> '[1,0,0]' LIMIT 2")
+	sendSimpleQuery(t, conn, "SELECT id FROM operator_docs ORDER BY embedding <-> '[1,0,0]' LIMIT 2")
 	msgType, payload, err = ReadMessage(conn)
 	if err != nil || msgType != msgRowDescription {
 		t.Fatalf("bare operator RowDescription: type=%q err=%v", msgType, err)

@@ -7,6 +7,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/xDarkicex/libravdb/internal/testutil"
 )
 
 // Helper function to generate unique collection names for tests
@@ -649,7 +651,7 @@ func BenchmarkStreamingBatchInsert_Send(b *testing.B) {
 	b.ResetTimer()
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
-			stream.Send(entry)
+			testutil.CheckError(b, stream.Send(entry))
 		}
 	})
 }
@@ -693,6 +695,6 @@ func BenchmarkStreamingBatchInsert_SendBatch(b *testing.B) {
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		stream.SendBatch(entries)
+		testutil.CheckError(b, stream.SendBatch(entries))
 	}
 }

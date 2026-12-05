@@ -5,6 +5,8 @@ import (
 	"errors"
 	"testing"
 	"time"
+
+	"github.com/xDarkicex/libravdb/internal/testutil"
 )
 
 func TestMemoryError(t *testing.T) {
@@ -277,7 +279,7 @@ func TestMemoryHealthMonitor(t *testing.T) {
 			t.Error("expected second start to fail")
 		}
 
-		monitor.Stop()
+		testutil.CheckError(t, monitor.Stop())
 	})
 
 	t.Run("stop without start error", func(t *testing.T) {
@@ -306,12 +308,12 @@ func TestMemoryHealthMonitor(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond*100)
 		defer cancel()
 
-		monitor.Start(ctx)
+		testutil.CheckError(t, monitor.Start(ctx))
 
 		// Wait for monitoring to detect pressure
 		time.Sleep(time.Millisecond * 50)
 
-		monitor.Stop()
+		testutil.CheckError(t, monitor.Stop())
 
 		// For this test, we just verify that the monitor runs without error
 		// In a real implementation, we would check if recovery was triggered
@@ -333,12 +335,12 @@ func TestMemoryHealthMonitor(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond*50)
 		defer cancel()
 
-		monitor.Start(ctx)
+		testutil.CheckError(t, monitor.Start(ctx))
 
 		// Wait for monitoring
 		time.Sleep(time.Millisecond * 30)
 
-		monitor.Stop()
+		testutil.CheckError(t, monitor.Stop())
 
 		// For this test, we just verify that the monitor runs without error when no limit is set
 	})

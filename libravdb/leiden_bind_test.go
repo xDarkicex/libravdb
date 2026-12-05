@@ -8,6 +8,7 @@ import (
 
 	"github.com/xDarkicex/lexer/parser"
 	"github.com/xDarkicex/libravdb/internal/graph"
+	"github.com/xDarkicex/libravdb/internal/testutil"
 )
 
 // =============================================================================
@@ -26,7 +27,7 @@ func newBindHarness(t *testing.T) *bindHarness {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	t.Cleanup(func() { db.Drop(context.Background()) })
+	t.Cleanup(func() { testutil.CheckError(t, db.Drop(context.Background())) })
 
 	gr, err := NewGraph(GraphConfig{})
 	if err != nil {
@@ -91,7 +92,7 @@ func TestLeidenBind_BasicBinding(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BeginEpochTx: %v", err)
 	}
-	defer epoch.Rollback(context.Background())
+	defer func() { testutil.CheckError(t, epoch.Rollback(context.Background())) }()
 
 	plan := lowerPlan(t, `COMPUTE LEIDEN FROM MATCH (s:seeds)-[:CONNECTED_TO*1..3]->(target)`)
 	plan.Collection = "nodes"
@@ -156,7 +157,7 @@ func TestLeidenBind_SnapshotIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BeginEpochTxAt: %v", err)
 	}
-	defer epoch.Rollback(context.Background())
+	defer func() { testutil.CheckError(t, epoch.Rollback(context.Background())) }()
 
 	plan := lowerPlan(t, `COMPUTE LEIDEN FROM MATCH (s:seeds)-[:LINK]->(target)`)
 	plan.Collection = "nodes"
@@ -193,7 +194,7 @@ func TestLeidenBind_DeleteVisibility(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BeginEpochTx: %v", err)
 	}
-	defer epoch.Rollback(context.Background())
+	defer func() { testutil.CheckError(t, epoch.Rollback(context.Background())) }()
 
 	// Stage a delete.
 	if err := epoch.Delete(context.Background(), "nodes", "to_delete"); err != nil {
@@ -229,7 +230,7 @@ func TestLeidenBind_StagedGraphOverlay(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BeginEpochTx: %v", err)
 	}
-	defer epoch.Rollback(context.Background())
+	defer func() { testutil.CheckError(t, epoch.Rollback(context.Background())) }()
 
 	plan := lowerPlan(t, `COMPUTE LEIDEN FROM MATCH (s:seeds)-[:LINK]->(target)`)
 	plan.Collection = "nodes"
@@ -275,7 +276,7 @@ func TestLeidenBind_EdgeKindResolution(t *testing.T) {
 	h.insert("t")
 
 	epoch, _ := h.db.BeginEpochTx(context.Background())
-	defer epoch.Rollback(context.Background())
+	defer func() { testutil.CheckError(t, epoch.Rollback(context.Background())) }()
 
 	// Known edge kind.
 	plan := lowerPlan(t, `COMPUTE LEIDEN FROM MATCH (s:seeds)-[:KNOWN]->(target)`)
@@ -321,7 +322,7 @@ func TestLeidenBind_CollectionValidation(t *testing.T) {
 	h.insertLabeled("s", "seeds")
 
 	epoch, _ := h.db.BeginEpochTx(context.Background())
-	defer epoch.Rollback(context.Background())
+	defer func() { testutil.CheckError(t, epoch.Rollback(context.Background())) }()
 
 	plan := lowerPlan(t, `COMPUTE LEIDEN FROM MATCH (s:seeds)-[:LINK]->(target)`)
 
@@ -350,10 +351,13 @@ func TestLeidenBind_CollectionValidation(t *testing.T) {
 
 	// Collection without graph.
 	db2, _ := Open(WithStoragePath(t.TempDir() + "/no_graph.libravdb"))
-	defer db2.Drop(context.Background())
-	db2.CreateCollection(context.Background(), "no_graph", WithDimension(3))
+	defer func() { testutil.CheckError(t, db2.Drop(context.Background())) }()
+	testutil.CheckError(t, func() error {
+		_, err := db2.CreateCollection(context.Background(), "no_graph", WithDimension(3))
+		return err
+	}())
 	epoch2, _ := db2.BeginEpochTx(context.Background())
-	defer epoch2.Rollback(context.Background())
+	defer func() { testutil.CheckError(t, epoch2.Rollback(context.Background())) }()
 	plan3 := lowerPlan(t, `COMPUTE LEIDEN FROM MATCH (s:seeds)-[:LINK]->(target)`)
 	plan3.Collection = "no_graph"
 	_, err = epoch2.BindLeidenMatchPlan(context.Background(), plan3, "")
@@ -374,7 +378,7 @@ func TestLeidenBind_SeedValidation(t *testing.T) {
 	graph.RegisterEdgeKind("LINK", 10)
 
 	epoch, _ := h.db.BeginEpochTx(context.Background())
-	defer epoch.Rollback(context.Background())
+	defer func() { testutil.CheckError(t, epoch.Rollback(context.Background())) }()
 
 	// Nil plan.
 	_, err := epoch.BindLeidenMatchPlan(context.Background(), nil, "nodes")
@@ -404,7 +408,7 @@ func TestLeidenBind_SeedValidation(t *testing.T) {
 
 	// Closed epoch.
 	epoch2, _ := h.db.BeginEpochTx(context.Background())
-	epoch2.Rollback(context.Background())
+	testutil.CheckError(t, epoch2.Rollback(context.Background()))
 	plan3 := lowerPlan(t, `COMPUTE LEIDEN FROM MATCH (s:seeds)-[:LINK]->(target)`)
 	plan3.Collection = "nodes"
 	_, err = epoch2.BindLeidenMatchPlan(context.Background(), plan3, "")
@@ -415,7 +419,7 @@ func TestLeidenBind_SeedValidation(t *testing.T) {
 
 	// Cancelled context.
 	epoch3, _ := h.db.BeginEpochTx(context.Background())
-	defer epoch3.Rollback(context.Background())
+	defer func() { testutil.CheckError(t, epoch3.Rollback(context.Background())) }()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	_, err = epoch3.BindLeidenMatchPlan(ctx, plan3, "")
@@ -437,7 +441,7 @@ func TestLeidenBind_TerminalLabelPolicy(t *testing.T) {
 	h.insertLabeled("s", "seeds")
 
 	epoch, _ := h.db.BeginEpochTx(context.Background())
-	defer epoch.Rollback(context.Background())
+	defer func() { testutil.CheckError(t, epoch.Rollback(context.Background())) }()
 
 	// Plan with terminal label must error.
 	plan := lowerPlan(t, `COMPUTE LEIDEN FROM MATCH (s:seeds)-[:LINK]->(target:Terminals)`)
@@ -470,7 +474,7 @@ func TestLeidenBind_DefensiveOwnership(t *testing.T) {
 	h.insertLabeled("s2", "seeds")
 
 	epoch, _ := h.db.BeginEpochTx(context.Background())
-	defer epoch.Rollback(context.Background())
+	defer func() { testutil.CheckError(t, epoch.Rollback(context.Background())) }()
 
 	plan := lowerPlan(t, `COMPUTE LEIDEN FROM MATCH (s:seeds)-[:LINK]->(target)`)
 	plan.Collection = "nodes"
@@ -525,7 +529,7 @@ func TestLeidenBind_Determinism(t *testing.T) {
 	h.insertLabeled("c", "seeds")
 
 	epoch, _ := h.db.BeginEpochTx(context.Background())
-	defer epoch.Rollback(context.Background())
+	defer func() { testutil.CheckError(t, epoch.Rollback(context.Background())) }()
 
 	plan := lowerPlan(t, `COMPUTE LEIDEN FROM MATCH (s:seeds)-[:LINK*2..4]->(target)`)
 	plan.Collection = "nodes"
@@ -558,7 +562,7 @@ func TestLeidenBind_NoMutation(t *testing.T) {
 	h.insertLabeled("s", "seeds")
 
 	epoch, _ := h.db.BeginEpochTx(context.Background())
-	defer epoch.Rollback(context.Background())
+	defer func() { testutil.CheckError(t, epoch.Rollback(context.Background())) }()
 
 	genBefore := epoch.generation
 	recordsBefore, _ := epoch.ListRecords(context.Background(), "nodes")
@@ -597,7 +601,7 @@ func TestLeidenBind_ExplicitCollection(t *testing.T) {
 	h.insertLabeled("s", "seeds")
 
 	epoch, _ := h.db.BeginEpochTx(context.Background())
-	defer epoch.Rollback(context.Background())
+	defer func() { testutil.CheckError(t, epoch.Rollback(context.Background())) }()
 
 	// Plan has no collection set; pass explicitly.
 	plan := lowerPlan(t, `COMPUTE LEIDEN FROM MATCH (s:seeds)-[:LINK]->(target)`)

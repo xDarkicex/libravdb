@@ -7,6 +7,7 @@ import (
 	"time"
 
 	internalgraph "github.com/xDarkicex/libravdb/internal/graph"
+	"github.com/xDarkicex/libravdb/internal/testutil"
 )
 
 // TestTemporalSQL_GraphOnly verifies that a graph predicate in an ordinary
@@ -19,7 +20,7 @@ func TestTemporalSQL_GraphOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Drop(ctx)
+	defer func() { testutil.CheckError(t, db.Drop(ctx)) }()
 
 	g, err := NewGraph(GraphConfig{})
 	if err != nil {

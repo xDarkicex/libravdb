@@ -3,6 +3,7 @@ package record
 import (
 	"testing"
 
+	"github.com/xDarkicex/libravdb/internal/testutil"
 	"github.com/xDarkicex/memory"
 )
 
@@ -140,7 +141,7 @@ func TestEstimateDeltaCapacityUpdateAndDelete(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer baseArena.Free()
+	defer func() { testutil.CheckError(t, baseArena.Free()) }()
 	base, err := (RecordBuilder{ID: bytesView([]byte("deleted-record")), Vector: vectorView([]float32{1}), Ordinal: 22, Version: 1}).Seal(baseArena)
 	if err != nil {
 		t.Fatal(err)

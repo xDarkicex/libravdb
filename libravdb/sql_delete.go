@@ -372,10 +372,6 @@ func cypherInputRecordID(row virtualSQLRow, alias string) (string, bool) {
 	return "", false
 }
 
-func (db *Database) cypherVertexMatches(ctx context.Context, src []byte, doc *parser.QueryDoc, vertex *parser.Vertex, g Graph, record Record, nodeID uint64, params *optimizer.ParameterSet, legacy QueryParams) bool {
-	return db.cypherVertexMatchesInRow(ctx, src, doc, vertex, g, record, nodeID, virtualSQLRow{}, params, legacy)
-}
-
 func (db *Database) cypherVertexMatchesInRow(ctx context.Context, src []byte, doc *parser.QueryDoc, vertex *parser.Vertex, g Graph, record Record, nodeID uint64, row virtualSQLRow, params *optimizer.ParameterSet, legacy QueryParams) bool {
 	if vertex == nil {
 		return false

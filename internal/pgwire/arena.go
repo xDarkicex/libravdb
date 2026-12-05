@@ -46,8 +46,8 @@ func (a *connArena) reset() {
 }
 
 // close releases the arena entirely. Call on connection close.
-func (a *connArena) close() {
-	a.arena.Free()
+func (a *connArena) close() error {
+	return a.arena.Free()
 }
 
 // readMessage reads a pgwire message into arena-backed memory.

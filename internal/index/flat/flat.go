@@ -3,6 +3,7 @@ package flat
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"os"
@@ -284,7 +285,7 @@ type heapSlot struct {
 	slot []byte
 }
 
-func (hs *heapSlot) free() { hs.pool.Deallocate(hs.slot) }
+func (hs *heapSlot) free() error { return hs.pool.Deallocate(hs.slot) }
 
 type poolTier struct {
 	pool *memory.ShardedFreeList
@@ -332,7 +333,7 @@ func (idx *Index) acquireHeapSlot(k int) (*heapSlot, []heapElement) {
 // Search finds the k nearest neighbors using exhaustive search
 func (idx *Index) Search(ctx context.Context, query []float32, k int, filter interface {
 	Test(idx uint64) bool
-}) ([]*SearchResult, error) {
+}) (searchResults []*SearchResult, retErr error) {
 	if len(query) != idx.config.Dimension {
 		return nil, fmt.Errorf("query dimension mismatch: expected %d, got %d",
 			idx.config.Dimension, len(query))
@@ -363,14 +364,22 @@ func (idx *Index) Search(ctx context.Context, query []float32, k int, filter int
 	var heapBuf []heapElement
 	hs, buf := idx.acquireHeapSlot(k)
 	if hs != nil {
-		defer hs.free()
+		defer func() {
+			if err := hs.free(); err != nil {
+				retErr = errors.Join(retErr, fmt.Errorf("free search heap slot: %w", err))
+			}
+		}()
 		heapBuf = buf
 	} else {
 		arena, err := memory.NewArena(1024*1024, 64)
 		if err != nil {
 			return nil, fmt.Errorf("arena allocate heap buf: %w", err)
 		}
-		defer arena.Free()
+		defer func() {
+			if err := arena.Free(); err != nil {
+				retErr = errors.Join(retErr, fmt.Errorf("free search arena: %w", err))
+			}
+		}()
 		heapBuf, err = memory.ArenaSlice[heapElement](arena, k)
 		if err != nil {
 			return nil, fmt.Errorf("arena allocate heap buf: %w", err)
@@ -504,19 +513,24 @@ func (idx *Index) Close() error {
 	for _, entry := range entries {
 		idx.releaseVector(entry.Vector)
 	}
+	var closeErrs []error
 	if idx.vectorSFL != nil {
-		_ = idx.vectorSFL.Free()
+		if err := idx.vectorSFL.Free(); err != nil {
+			closeErrs = append(closeErrs, fmt.Errorf("free vector pool: %w", err))
+		}
 		idx.vectorSFL = nil
 	}
 
 	for i := range idx.queryTiers {
 		if idx.queryTiers[i].pool != nil {
-			idx.queryTiers[i].pool.Free()
+			if err := idx.queryTiers[i].pool.Free(); err != nil {
+				closeErrs = append(closeErrs, fmt.Errorf("free query pool tier %d: %w", i, err))
+			}
 			idx.queryTiers[i].pool = nil
 		}
 	}
 
-	return nil
+	return errors.Join(closeErrs...)
 }
 
 // SaveToDisk persists the index to disk

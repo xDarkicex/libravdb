@@ -38,7 +38,7 @@ func TestPostgreSQLFTS_SimpleQuery(t *testing.T) {
 	defer conn.Close()
 	doTestStartup(t, conn)
 
-	sendSimpleQuery(conn, "SELECT id, ts_rank(to_tsvector(content), plainto_tsquery('security incident')) AS rank FROM documents WHERE to_tsvector(content) @@ plainto_tsquery('security incident') ORDER BY rank DESC")
+	sendSimpleQuery(t, conn, "SELECT id, ts_rank(to_tsvector(content), plainto_tsquery('security incident')) AS rank FROM documents WHERE to_tsvector(content) @@ plainto_tsquery('security incident') ORDER BY rank DESC")
 	msgType, payload, err := ReadMessage(conn)
 	if err != nil {
 		t.Fatalf("RowDescription: %v", err)

@@ -1,11 +1,21 @@
 package btree
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
 	"testing"
+
+	"github.com/xDarkicex/libravdb/internal/testutil"
 )
+
+func TestWriteFieldsUnsupportedType(t *testing.T) {
+	var buf bytes.Buffer
+	if err := writeFields(&buf, make(chan int)); err == nil {
+		t.Fatal("writeFields returned nil for an unsupported field type")
+	}
+}
 
 func TestPersist_RoundTrip(t *testing.T) {
 	tree, _ := New(DefaultConfig())
@@ -14,7 +24,7 @@ func TestPersist_RoundTrip(t *testing.T) {
 
 	N := 500
 	for i := 0; i < N; i++ {
-		tree.Insert(ctx, []byte(fmt.Sprintf("key-%05d", i)), []byte(fmt.Sprintf("val-%05d", i)))
+		testutil.CheckError(t, tree.Insert(ctx, []byte(fmt.Sprintf("key-%05d", i)), []byte(fmt.Sprintf("val-%05d", i))))
 	}
 
 	data, err := tree.SerializeToBytes()
@@ -65,7 +75,7 @@ func TestPersist_Checksum(t *testing.T) {
 	defer tree.Close()
 	ctx := context.Background()
 
-	tree.Insert(ctx, []byte("hello"), []byte("world"))
+	testutil.CheckError(t, tree.Insert(ctx, []byte("hello"), []byte("world")))
 
 	data, _ := tree.SerializeToBytes()
 
@@ -90,7 +100,7 @@ func TestPersist_SaveLoadDisk(t *testing.T) {
 	ctx := context.Background()
 
 	for i := 0; i < 100; i++ {
-		tree.Insert(ctx, []byte(fmt.Sprintf("k-%02d", i)), []byte(fmt.Sprintf("v-%02d", i)))
+		testutil.CheckError(t, tree.Insert(ctx, []byte(fmt.Sprintf("k-%02d", i)), []byte(fmt.Sprintf("v-%02d", i))))
 	}
 
 	path := t.TempDir() + "/btree.snap"

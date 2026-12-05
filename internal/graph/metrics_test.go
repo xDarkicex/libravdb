@@ -8,6 +8,7 @@ import (
 	"github.com/leanovate/gopter"
 	"github.com/leanovate/gopter/gen"
 	"github.com/leanovate/gopter/prop"
+	"github.com/xDarkicex/libravdb/internal/testutil"
 )
 
 func TestMetrics_PageRankMaintenanceStatus(t *testing.T) {
@@ -114,7 +115,7 @@ func TestMetrics_Correctness(t *testing.T) {
 
 			txn := &Txn{ID: 1}
 			for i := uint16(0); i < edges; i++ {
-				store.AddEdge(txn, 1, uint64(i+2), 1.0, 0)
+				testutil.CheckError(t, store.AddEdge(txn, 1, uint64(i+2), 1.0, 0))
 			}
 
 			stats := store.Stats()

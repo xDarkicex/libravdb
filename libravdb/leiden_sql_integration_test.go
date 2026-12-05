@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/xDarkicex/libravdb/internal/graph"
+	"github.com/xDarkicex/libravdb/internal/testutil"
 )
 
 // =============================================================================
@@ -16,7 +17,7 @@ func TestComputeLeiden_SQL_BasicExecution(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	gr, err := NewGraph(GraphConfig{})
 	if err != nil {
@@ -51,9 +52,9 @@ func TestComputeLeiden_SQL_BasicExecution(t *testing.T) {
 
 	// alpha → beta, alpha → gamma
 	baseTxn := gr.BeginTxn()
-	baseTxn.AddEdge(alphaID, betaID, 1.0, 10)
-	baseTxn.AddEdge(alphaID, gammaID, 1.0, 10)
-	baseTxn.Commit(context.Background())
+	testutil.CheckError(t, baseTxn.AddEdge(alphaID, betaID, 1.0, 10))
+	testutil.CheckError(t, baseTxn.AddEdge(alphaID, gammaID, 1.0, 10))
+	testutil.CheckError(t, baseTxn.Commit(context.Background()))
 
 	s, err := db.NewSQLSession(context.Background())
 	if err != nil {
@@ -102,7 +103,7 @@ func TestComputeLeiden_SQL_BasicExecution(t *testing.T) {
 			i, r.Metadata["node_id"], r.Metadata["community_id"], r.Metadata["record_id"])
 	}
 
-	s.Exec("ROLLBACK")
+	testutil.CheckError(t, s.Exec("ROLLBACK"))
 	t.Log("✅ SQL COMPUTE LEIDEN basic execution")
 }
 
@@ -111,11 +112,14 @@ func TestComputeLeiden_SQL_NoEpochError(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	gr, _ := NewGraph(GraphConfig{})
 	defer gr.Close()
-	db.CreateCollection(context.Background(), "nodes", WithDimension(3), WithGraph(gr))
+	testutil.CheckError(t, func() error {
+		_, err := db.CreateCollection(context.Background(), "nodes", WithDimension(3), WithGraph(gr))
+		return err
+	}())
 	graph.RegisterEdgeKind("LINK", 10)
 
 	s, err := db.NewSQLSession(context.Background())
@@ -139,7 +143,7 @@ func TestComputeLeiden_SQL_WithOptions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	gr, err := NewGraph(GraphConfig{})
 	if err != nil {
@@ -154,9 +158,9 @@ func TestComputeLeiden_SQL_WithOptions(t *testing.T) {
 
 	graph.RegisterEdgeKind("CONNECT", 50)
 
-	col.Insert(context.Background(), "n1", []float32{1, 0, 0}, nil)
-	col.Insert(context.Background(), "n2", []float32{0, 1, 0}, nil)
-	col.Insert(context.Background(), "n3", []float32{0, 0, 1}, nil)
+	testutil.CheckError(t, col.Insert(context.Background(), "n1", []float32{1, 0, 0}, nil))
+	testutil.CheckError(t, col.Insert(context.Background(), "n2", []float32{0, 1, 0}, nil))
+	testutil.CheckError(t, col.Insert(context.Background(), "n3", []float32{0, 0, 1}, nil))
 
 	n1, _ := db.GetNodeID(context.Background(), "nodes", "n1")
 	n2, _ := db.GetNodeID(context.Background(), "nodes", "n2")
@@ -165,14 +169,14 @@ func TestComputeLeiden_SQL_WithOptions(t *testing.T) {
 	gr.RegisterVertexLabel(n1, "seeds")
 
 	baseTxn := gr.BeginTxn()
-	baseTxn.AddEdge(n1, n2, 1.0, 50)
-	baseTxn.AddEdge(n2, n3, 1.0, 50)
-	baseTxn.Commit(context.Background())
+	testutil.CheckError(t, baseTxn.AddEdge(n1, n2, 1.0, 50))
+	testutil.CheckError(t, baseTxn.AddEdge(n2, n3, 1.0, 50))
+	testutil.CheckError(t, baseTxn.Commit(context.Background()))
 
 	s, _ := db.NewSQLSession(context.Background())
 	defer s.Close()
 
-	s.Exec("BEGIN EPOCH TRANSACTION")
+	testutil.CheckError(t, s.Exec("BEGIN EPOCH TRANSACTION"))
 
 	// With OPTIONS.
 	sql := `COMPUTE LEIDEN FROM MATCH (s:seeds)-[:CONNECT*1..2]->(target) OPTIONS (resolution = 0.5, max_levels = 4)`
@@ -190,7 +194,7 @@ func TestComputeLeiden_SQL_WithOptions(t *testing.T) {
 		t.Logf("modularity: %v", mod)
 	}
 
-	s.Exec("ROLLBACK")
+	testutil.CheckError(t, s.Exec("ROLLBACK"))
 	t.Log("✅ SQL COMPUTE LEIDEN with OPTIONS")
 }
 
@@ -199,7 +203,7 @@ func TestComputeLeiden_SQL_SavepointBranch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	gr, err := NewGraph(GraphConfig{})
 	if err != nil {
@@ -214,8 +218,8 @@ func TestComputeLeiden_SQL_SavepointBranch(t *testing.T) {
 
 	graph.RegisterEdgeKind("LINK", 10)
 
-	col.Insert(context.Background(), "seed", []float32{1, 0, 0}, nil)
-	col.Insert(context.Background(), "base_target", []float32{0, 1, 0}, nil)
+	testutil.CheckError(t, col.Insert(context.Background(), "seed", []float32{1, 0, 0}, nil))
+	testutil.CheckError(t, col.Insert(context.Background(), "base_target", []float32{0, 1, 0}, nil))
 
 	seedID, _ := db.GetNodeID(context.Background(), "nodes", "seed")
 	baseID, _ := db.GetNodeID(context.Background(), "nodes", "base_target")
@@ -223,12 +227,12 @@ func TestComputeLeiden_SQL_SavepointBranch(t *testing.T) {
 	gr.RegisterVertexLabel(seedID, "seeds")
 
 	baseTxn := gr.BeginTxn()
-	baseTxn.AddEdge(seedID, baseID, 1.0, 10)
-	baseTxn.Commit(context.Background())
+	testutil.CheckError(t, baseTxn.AddEdge(seedID, baseID, 1.0, 10))
+	testutil.CheckError(t, baseTxn.Commit(context.Background()))
 
 	s, _ := db.NewSQLSession(context.Background())
 	defer s.Close()
-	s.Exec("BEGIN EPOCH TRANSACTION")
+	testutil.CheckError(t, s.Exec("BEGIN EPOCH TRANSACTION"))
 
 	// Baseline execution.
 	baseline, err := s.Query("COMPUTE LEIDEN FROM MATCH (s:seeds)-[:LINK*1..1]->(target)")
@@ -238,11 +242,11 @@ func TestComputeLeiden_SQL_SavepointBranch(t *testing.T) {
 	baselineRows := len(baseline.Results)
 
 	// Savepoint + branch.
-	s.Exec("SAVEPOINT branch")
-	s.ExecWithParams("INSERT INTO nodes (id, embedding) VALUES ('bridge', '[1,1,1]')", nil)
+	testutil.CheckError(t, s.Exec("SAVEPOINT branch"))
+	testutil.CheckError(t, s.ExecWithParams("INSERT INTO nodes (id, embedding) VALUES ('bridge', '[1,1,1]')", nil))
 
 	// Add an edge from seed to bridge.
-	s.Exec("INSERT INTO GRAPH_EDGES VALUES ('seed', 'LINK', 'bridge')")
+	testutil.CheckError(t, s.Exec("INSERT INTO GRAPH_EDGES VALUES ('seed', 'LINK', 'bridge')"))
 
 	// Branch execution — should see bridge.
 	branchResult, err := s.Query("COMPUTE LEIDEN FROM MATCH (s:seeds)-[:LINK*1..1]->(target)")
@@ -254,7 +258,7 @@ func TestComputeLeiden_SQL_SavepointBranch(t *testing.T) {
 	}
 
 	// Rollback.
-	s.Exec("ROLLBACK TO SAVEPOINT branch")
+	testutil.CheckError(t, s.Exec("ROLLBACK TO SAVEPOINT branch"))
 
 	// Restored execution must match baseline.
 	restored, err := s.Query("COMPUTE LEIDEN FROM MATCH (s:seeds)-[:LINK*1..1]->(target)")
@@ -265,7 +269,7 @@ func TestComputeLeiden_SQL_SavepointBranch(t *testing.T) {
 		t.Fatalf("restored rows (%d) must match baseline (%d)", len(restored.Results), baselineRows)
 	}
 
-	s.Exec("ROLLBACK")
+	testutil.CheckError(t, s.Exec("ROLLBACK"))
 	t.Log("✅ SQL COMPUTE LEIDEN savepoint branch workflow")
 }
 
@@ -274,16 +278,16 @@ func TestComputeLeiden_SQL_Determinism(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	gr, _ := NewGraph(GraphConfig{})
 	defer gr.Close()
 	col, _ := db.CreateCollection(context.Background(), "nodes", WithDimension(3), WithGraph(gr))
 	graph.RegisterEdgeKind("LINK", 10)
 
-	col.Insert(context.Background(), "s", []float32{1, 0, 0}, nil)
-	col.Insert(context.Background(), "t1", []float32{0, 1, 0}, nil)
-	col.Insert(context.Background(), "t2", []float32{0, 0, 1}, nil)
+	testutil.CheckError(t, col.Insert(context.Background(), "s", []float32{1, 0, 0}, nil))
+	testutil.CheckError(t, col.Insert(context.Background(), "t1", []float32{0, 1, 0}, nil))
+	testutil.CheckError(t, col.Insert(context.Background(), "t2", []float32{0, 0, 1}, nil))
 
 	sID, _ := db.GetNodeID(context.Background(), "nodes", "s")
 	t1ID, _ := db.GetNodeID(context.Background(), "nodes", "t1")
@@ -291,13 +295,13 @@ func TestComputeLeiden_SQL_Determinism(t *testing.T) {
 
 	gr.RegisterVertexLabel(sID, "seeds")
 	txn := gr.BeginTxn()
-	txn.AddEdge(sID, t1ID, 1.0, 10)
-	txn.AddEdge(sID, t2ID, 1.0, 10)
-	txn.Commit(context.Background())
+	testutil.CheckError(t, txn.AddEdge(sID, t1ID, 1.0, 10))
+	testutil.CheckError(t, txn.AddEdge(sID, t2ID, 1.0, 10))
+	testutil.CheckError(t, txn.Commit(context.Background()))
 
 	s, _ := db.NewSQLSession(context.Background())
 	defer s.Close()
-	s.Exec("BEGIN EPOCH TRANSACTION")
+	testutil.CheckError(t, s.Exec("BEGIN EPOCH TRANSACTION"))
 
 	first, err := s.Query("COMPUTE LEIDEN FROM MATCH (s:seeds)-[:LINK*1..1]->(target)")
 	if err != nil {
@@ -319,26 +323,29 @@ func TestComputeLeiden_SQL_Determinism(t *testing.T) {
 		}
 	}
 
-	s.Exec("ROLLBACK")
+	testutil.CheckError(t, s.Exec("ROLLBACK"))
 	t.Log("✅ SQL COMPUTE LEIDEN determinism across 5 calls")
 }
 
 func TestComputeLeiden_SQL_InvalidSyntax(t *testing.T) {
 	db, _ := Open(WithStoragePath(t.TempDir() + "/leiden_syntax.libravdb"))
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 	gr, _ := NewGraph(GraphConfig{})
 	defer gr.Close()
-	db.CreateCollection(context.Background(), "nodes", WithDimension(3), WithGraph(gr))
+	testutil.CheckError(t, func() error {
+		_, err := db.CreateCollection(context.Background(), "nodes", WithDimension(3), WithGraph(gr))
+		return err
+	}())
 	graph.RegisterEdgeKind("LINK", 10)
 
 	col, _ := db.GetCollection("nodes")
-	col.Insert(context.Background(), "s", []float32{1, 0, 0}, nil)
+	testutil.CheckError(t, col.Insert(context.Background(), "s", []float32{1, 0, 0}, nil))
 	sID, _ := db.GetNodeID(context.Background(), "nodes", "s")
 	gr.RegisterVertexLabel(sID, "seeds")
 
 	s, _ := db.NewSQLSession(context.Background())
 	defer s.Close()
-	s.Exec("BEGIN EPOCH TRANSACTION")
+	testutil.CheckError(t, s.Exec("BEGIN EPOCH TRANSACTION"))
 
 	rejections := []string{
 		"COMPUTE LEIDEN FROM MATCH (a)-[:LINK]->+(b)",              // unbounded +
@@ -356,6 +363,6 @@ func TestComputeLeiden_SQL_InvalidSyntax(t *testing.T) {
 		}
 	}
 
-	s.Exec("ROLLBACK")
+	testutil.CheckError(t, s.Exec("ROLLBACK"))
 	t.Log("✅ SQL COMPUTE LEIDEN invalid syntax rejected")
 }

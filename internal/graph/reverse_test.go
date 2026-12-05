@@ -7,6 +7,7 @@ import (
 	"github.com/leanovate/gopter"
 	"github.com/leanovate/gopter/gen"
 	"github.com/leanovate/gopter/prop"
+	"github.com/xDarkicex/libravdb/internal/testutil"
 )
 
 type edgeOp struct {
@@ -107,12 +108,12 @@ func TestDropNodeEdges_Completeness(t *testing.T) {
 			txn := &Txn{ID: 1}
 
 			for _, op := range ops {
-				store.AddEdge(txn, op.Src, op.Tgt, op.Weight, op.Kind)
+				testutil.CheckError(t, store.AddEdge(txn, op.Src, op.Tgt, op.Weight, op.Kind))
 			}
 
-			store.AddEdge(txn, dropNode, 101, 1.0, 1)
-			store.AddEdge(txn, 102, dropNode, 1.0, 1)
-			store.AddEdge(txn, dropNode, dropNode, 1.0, 1) // test self loop
+			testutil.CheckError(t, store.AddEdge(txn, dropNode, 101, 1.0, 1))
+			testutil.CheckError(t, store.AddEdge(txn, 102, dropNode, 1.0, 1))
+			testutil.CheckError(t, store.AddEdge(txn, dropNode, dropNode, 1.0, 1)) // test self loop
 
 			err = store.DropNodeEdges(txn, dropNode)
 			if err != nil {

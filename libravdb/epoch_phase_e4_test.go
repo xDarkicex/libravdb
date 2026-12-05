@@ -2,12 +2,14 @@ package libravdb
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
 
 	"github.com/xDarkicex/libravdb/internal/graph"
 	"github.com/xDarkicex/libravdb/internal/storage/singlefile"
+	"github.com/xDarkicex/libravdb/internal/testutil"
 )
 
 // =============================================================================
@@ -29,15 +31,15 @@ func TestE4_HistoricalIsolation(t *testing.T) {
 		gr, _ := NewGraph(GraphConfig{})
 		defer gr.Close()
 		col, _ := db.CreateCollection(context.Background(), "docs", WithDimension(3), WithGraph(gr))
-		col.Insert(context.Background(), "Record_A", []float32{1, 0, 0}, nil)
-		col.Insert(context.Background(), "Record_B", []float32{0, 1, 0}, nil)
+		testutil.CheckError(t, col.Insert(context.Background(), "Record_A", []float32{1, 0, 0}, nil))
+		testutil.CheckError(t, col.Insert(context.Background(), "Record_B", []float32{0, 1, 0}, nil))
 		aNode, _ := db.GetNodeID(context.Background(), "docs", "Record_A")
 		bNode, _ := db.GetNodeID(context.Background(), "docs", "Record_B")
 
 		graph.RegisterEdgeKind("LINKS", 1)
 		txn := gr.BeginTxn()
-		txn.AddEdge(aNode, bNode, 1.0, 1)
-		txn.Commit(context.Background())
+		testutil.CheckError(t, txn.AddEdge(aNode, bNode, 1.0, 1))
+		testutil.CheckError(t, txn.Commit(context.Background()))
 		time.Sleep(100 * time.Millisecond)
 		t0 = time.Now().UTC()
 		t.Logf("Phase 1: A and B committed at %v", t0)
@@ -54,7 +56,7 @@ func TestE4_HistoricalIsolation(t *testing.T) {
 		defer db.Close()
 
 		col, _ := db.GetCollection("docs")
-		col.Insert(context.Background(), "Record_C", []float32{0, 0, 1}, nil)
+		testutil.CheckError(t, col.Insert(context.Background(), "Record_C", []float32{0, 0, 1}, nil))
 		t.Logf("Phase 2: Record_C committed after t0")
 	}()
 
@@ -69,7 +71,7 @@ func TestE4_HistoricalIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BeginEpochTxAt: %v", err)
 	}
-	defer epoch.Rollback(context.Background())
+	defer func() { testutil.CheckError(t, epoch.Rollback(context.Background())) }()
 
 	recs, err := epoch.ListRecords(context.Background(), "docs")
 	if err != nil {
@@ -105,12 +107,12 @@ func TestE4_StagedGraphAndRecord(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	gr, _ := NewGraph(GraphConfig{})
 	defer gr.Close()
 	col, _ := db.CreateCollection(context.Background(), "docs", WithDimension(3), WithGraph(gr))
-	col.Insert(context.Background(), "Server_Crash", []float32{1, 0, 0}, nil)
+	testutil.CheckError(t, col.Insert(context.Background(), "Server_Crash", []float32{1, 0, 0}, nil))
 	graph.RegisterEdgeKind("CAUSES", 50)
 
 	epoch, err := db.BeginEpochTx(context.Background())
@@ -169,7 +171,7 @@ func TestE4_StagedGraphAndRecord(t *testing.T) {
 	}
 	t.Logf("Phase 1: epoch graph traversal sees staged edge HA→SC ✓")
 
-	epoch.Rollback(context.Background())
+	testutil.CheckError(t, epoch.Rollback(context.Background()))
 	t.Log("✅ test B: staged graph + staged record inside epoch")
 }
 
@@ -182,20 +184,20 @@ func TestE4_OverlayEdgeRemoval(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	gr, _ := NewGraph(GraphConfig{})
 	defer gr.Close()
 	col, _ := db.CreateCollection(context.Background(), "docs", WithDimension(3), WithGraph(gr))
-	col.Insert(context.Background(), "A", []float32{1, 0, 0}, nil)
-	col.Insert(context.Background(), "B", []float32{0, 1, 0}, nil)
+	testutil.CheckError(t, col.Insert(context.Background(), "A", []float32{1, 0, 0}, nil))
+	testutil.CheckError(t, col.Insert(context.Background(), "B", []float32{0, 1, 0}, nil))
 	aNode, _ := db.GetNodeID(context.Background(), "docs", "A")
 	bNode, _ := db.GetNodeID(context.Background(), "docs", "B")
 
 	graph.RegisterEdgeKind("LINKS", 1)
 	txn := gr.BeginTxn()
-	txn.AddEdge(aNode, bNode, 1.0, 1)
-	txn.Commit(context.Background())
+	testutil.CheckError(t, txn.AddEdge(aNode, bNode, 1.0, 1))
+	testutil.CheckError(t, txn.Commit(context.Background()))
 
 	// Verify base edge exists.
 	edges, _ := gr.Neighbors(aNode)
@@ -207,7 +209,7 @@ func TestE4_OverlayEdgeRemoval(t *testing.T) {
 	// Begin epoch and remove the edge.
 	epoch, _ := db.BeginEpochTx(context.Background())
 	gtx, _ := epoch.GraphTxn("docs")
-	gtx.RemoveEdge(aNode, bNode, 1)
+	testutil.CheckError(t, gtx.RemoveEdge(aNode, bNode, 1))
 
 	// Within epoch, the edge should be invisible.
 	overlayEdges, _ := gtx.NeighborsOverlay(aNode)
@@ -217,7 +219,7 @@ func TestE4_OverlayEdgeRemoval(t *testing.T) {
 	t.Logf("Phase 1: epoch overlay hides removed edge ✓")
 
 	// Rollback — edge should reappear.
-	epoch.Rollback(context.Background())
+	testutil.CheckError(t, epoch.Rollback(context.Background()))
 	restoredEdges, _ := gr.Neighbors(aNode)
 	if len(restoredEdges) == 0 {
 		t.Fatal("base edge should be restored after rollback")
@@ -241,20 +243,20 @@ func TestE4_InboundPath(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	gr, _ := NewGraph(GraphConfig{})
 	defer gr.Close()
 	col, _ := db.CreateCollection(context.Background(), "docs", WithDimension(3), WithGraph(gr))
-	col.Insert(context.Background(), "Source", []float32{1, 0, 0}, nil)
-	col.Insert(context.Background(), "Target", []float32{0, 1, 0}, nil)
+	testutil.CheckError(t, col.Insert(context.Background(), "Source", []float32{1, 0, 0}, nil))
+	testutil.CheckError(t, col.Insert(context.Background(), "Target", []float32{0, 1, 0}, nil))
 	src, _ := db.GetNodeID(context.Background(), "docs", "Source")
 	tgt, _ := db.GetNodeID(context.Background(), "docs", "Target")
 
 	graph.RegisterEdgeKind("CITES", 1)
 	txn := gr.BeginTxn()
-	txn.AddEdge(src, tgt, 1.0, 1)
-	txn.Commit(context.Background())
+	testutil.CheckError(t, txn.AddEdge(src, tgt, 1.0, 1))
+	testutil.CheckError(t, txn.Commit(context.Background()))
 
 	// Verify inbound edge exists on live graph.
 	inbound, _ := gr.InboundNeighbors(tgt)
@@ -264,12 +266,12 @@ func TestE4_InboundPath(t *testing.T) {
 	t.Logf("Phase 1: live inbound edge Source→Target exists")
 
 	// Begin epoch, stage an additional inbound edge.
-	col.Insert(context.Background(), "NewSource", []float32{0, 0, 1}, nil)
+	testutil.CheckError(t, col.Insert(context.Background(), "NewSource", []float32{0, 0, 1}, nil))
 	newSrc, _ := db.GetNodeID(context.Background(), "docs", "NewSource")
 
 	epoch, _ := db.BeginEpochTx(context.Background())
 	gtx, _ := epoch.GraphTxn("docs")
-	gtx.AddEdge(newSrc, tgt, 1.0, 1)
+	testutil.CheckError(t, gtx.AddEdge(newSrc, tgt, 1.0, 1))
 
 	// Inbound overlay should see both the base edge and the staged edge.
 	ibOverlay, _ := gtx.InboundNeighborsOverlay(tgt)
@@ -291,7 +293,7 @@ func TestE4_InboundPath(t *testing.T) {
 	}
 	t.Logf("Phase 2: inbound overlay sees base (src) + staged (newSrc) ✓")
 
-	epoch.Rollback(context.Background())
+	testutil.CheckError(t, epoch.Rollback(context.Background()))
 
 	// Live graph should be unchanged.
 	liveInbound, _ := gr.InboundNeighbors(tgt)
@@ -310,15 +312,15 @@ func TestE4_ASOFRejection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	gr, _ := NewGraph(GraphConfig{})
 	defer gr.Close()
 	col, _ := db.CreateCollection(context.Background(), "docs", WithDimension(3), WithGraph(gr))
-	col.Insert(context.Background(), "A", []float32{1, 0, 0}, nil)
+	testutil.CheckError(t, col.Insert(context.Background(), "A", []float32{1, 0, 0}, nil))
 
 	epoch, _ := db.BeginEpochTx(context.Background())
-	defer epoch.Rollback(context.Background())
+	defer func() { testutil.CheckError(t, epoch.Rollback(context.Background())) }()
 
 	// Attempt AS OF TIMESTAMP inside epoch.
 	_, err = epoch.Query(context.Background(),
@@ -370,15 +372,15 @@ func TestE4_GraphWriteConflict(t *testing.T) {
 		gr, _ := NewGraph(GraphConfig{})
 		defer gr.Close()
 		col, _ := db.CreateCollection(context.Background(), "docs", WithDimension(3), WithGraph(gr))
-		col.Insert(context.Background(), "A", []float32{1, 0, 0}, nil)
-		col.Insert(context.Background(), "B", []float32{0, 1, 0}, nil)
+		testutil.CheckError(t, col.Insert(context.Background(), "A", []float32{1, 0, 0}, nil))
+		testutil.CheckError(t, col.Insert(context.Background(), "B", []float32{0, 1, 0}, nil))
 		aNode, _ = db.GetNodeID(context.Background(), "docs", "A")
 		bNode, _ = db.GetNodeID(context.Background(), "docs", "B")
 
 		graph.RegisterEdgeKind("RELATES", 1)
 		txn := gr.BeginTxn()
-		txn.AddEdge(aNode, bNode, 1.0, 1)
-		txn.Commit(context.Background())
+		testutil.CheckError(t, txn.AddEdge(aNode, bNode, 1.0, 1))
+		testutil.CheckError(t, txn.Commit(context.Background()))
 		time.Sleep(50 * time.Millisecond)
 		t.Logf("Phase 1: base edge A(%d)→B(%d) committed", aNode, bNode)
 	}()
@@ -399,7 +401,7 @@ func TestE4_GraphWriteConflict(t *testing.T) {
 		// Epoch 1: remove the edge.
 		epoch1, _ := db.BeginEpochTx(context.Background())
 		gtx1, _ := epoch1.GraphTxn("docs")
-		gtx1.RemoveEdge(aNode, bNode, 1)
+		testutil.CheckError(t, gtx1.RemoveEdge(aNode, bNode, 1))
 		if err := epoch1.Commit(context.Background()); err != nil {
 			t.Fatalf("epoch1 commit: %v", err)
 		}
@@ -408,7 +410,9 @@ func TestE4_GraphWriteConflict(t *testing.T) {
 		// Epoch 2: also tries to remove the same edge (read at same S0 but edge now changed).
 		epoch2, _ := db.BeginEpochTx(context.Background())
 		gtx2, _ := epoch2.GraphTxn("docs")
-		gtx2.RemoveEdge(aNode, bNode, 1)
+		if err := gtx2.RemoveEdge(aNode, bNode, 1); err != nil && !errors.Is(err, graph.ErrEdgeNotFound) {
+			t.Errorf("epoch2 remove edge: %v", err)
+		}
 
 		// Commit should detect conflict.
 		err = epoch2.Commit(context.Background())
@@ -430,12 +434,12 @@ func TestE4_RollbackLeakCheck(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	gr, _ := NewGraph(GraphConfig{})
 	defer gr.Close()
 	col, _ := db.CreateCollection(context.Background(), "docs", WithDimension(3), WithGraph(gr))
-	col.Insert(context.Background(), "Existing", []float32{1, 0, 0}, nil)
+	testutil.CheckError(t, col.Insert(context.Background(), "Existing", []float32{1, 0, 0}, nil))
 
 	// Capture pre-epoch state.
 	snap, _ := db.SnapshotAt(context.Background(), time.Now().UTC())
@@ -443,19 +447,25 @@ func TestE4_RollbackLeakCheck(t *testing.T) {
 	snap.Close()
 
 	recCount := 0
-	col.Iterate(context.Background(), func(rec Record) error { recCount++; return nil })
+	testutil.CheckError(t, col.Iterate(context.Background(), func(rec Record) error { recCount++; return nil }))
 	t.Logf("Pre-epoch: LSN=%d, records=%d", preLSN, recCount)
 
 	// Execute staged changes.
 	epoch, _ := db.BeginEpochTx(context.Background())
-	epoch.Query(context.Background(), "INSERT INTO docs (id, embedding) VALUES ('Staged', '[0,1,0]')", nil)
-	epoch.Query(context.Background(), "INSERT INTO docs (id, embedding) VALUES ('Staged2', '[1,1,0]')", nil)
+	testutil.CheckError(t, func() error {
+		_, err := epoch.Query(context.Background(), "INSERT INTO docs (id, embedding) VALUES ('Staged', '[0,1,0]')", nil)
+		return err
+	}())
+	testutil.CheckError(t, func() error {
+		_, err := epoch.Query(context.Background(), "INSERT INTO docs (id, embedding) VALUES ('Staged2', '[1,1,0]')", nil)
+		return err
+	}())
 
 	graph.RegisterEdgeKind("TEST", 1)
 	gtx, _ := epoch.GraphTxn("docs")
 	existingNode, _ := db.GetNodeID(context.Background(), "docs", "Existing")
 	stagedNode, _ := epoch.LookupNodeID(context.Background(), "docs", "Staged")
-	gtx.AddEdge(stagedNode, existingNode, 1.0, 1)
+	testutil.CheckError(t, gtx.AddEdge(stagedNode, existingNode, 1.0, 1))
 
 	// Verify epoch sees the staged data.
 	recs, _ := epoch.ListRecords(context.Background(), "docs")
@@ -465,11 +475,11 @@ func TestE4_RollbackLeakCheck(t *testing.T) {
 	t.Logf("Phase 1: epoch sees %d records (base=%d)", len(recs), recCount)
 
 	// Rollback.
-	epoch.Rollback(context.Background())
+	testutil.CheckError(t, epoch.Rollback(context.Background()))
 
 	// Verify nothing leaked.
 	postRecCount := 0
-	col.Iterate(context.Background(), func(rec Record) error { postRecCount++; return nil })
+	testutil.CheckError(t, col.Iterate(context.Background(), func(rec Record) error { postRecCount++; return nil }))
 	if postRecCount != recCount {
 		t.Fatalf("record leak: pre=%d, post=%d", recCount, postRecCount)
 	}
@@ -510,15 +520,15 @@ func TestE4_GraphConflictWithFailpoint(t *testing.T) {
 		gr, _ := NewGraph(GraphConfig{})
 		defer gr.Close()
 		col, _ := db.CreateCollection(context.Background(), "docs", WithDimension(3), WithGraph(gr))
-		col.Insert(context.Background(), "X", []float32{1, 0, 0}, nil)
-		col.Insert(context.Background(), "Y", []float32{0, 1, 0}, nil)
+		testutil.CheckError(t, col.Insert(context.Background(), "X", []float32{1, 0, 0}, nil))
+		testutil.CheckError(t, col.Insert(context.Background(), "Y", []float32{0, 1, 0}, nil))
 		x, _ := db.GetNodeID(context.Background(), "docs", "X")
 		y, _ := db.GetNodeID(context.Background(), "docs", "Y")
 
 		graph.RegisterEdgeKind("EDGE", 1)
 		txn := gr.BeginTxn()
-		txn.AddEdge(x, y, 1.0, 1)
-		txn.Commit(context.Background())
+		testutil.CheckError(t, txn.AddEdge(x, y, 1.0, 1))
+		testutil.CheckError(t, txn.Commit(context.Background()))
 		t.Logf("Phase 1: baseline edge X→Y committed")
 	}()
 
@@ -541,9 +551,12 @@ func TestE4_GraphConflictWithFailpoint(t *testing.T) {
 
 		epoch, _ := db.BeginEpochTx(context.Background())
 		// Stage a record mutation so the commit flows through CommitTx.
-		epoch.Query(context.Background(), "INSERT INTO docs (id, embedding) VALUES ('Z', '[0,0,1]')", nil)
+		testutil.CheckError(t, func() error {
+			_, err := epoch.Query(context.Background(), "INSERT INTO docs (id, embedding) VALUES ('Z', '[0,0,1]')", nil)
+			return err
+		}())
 		gtx, _ := epoch.GraphTxn("docs")
-		gtx.AddEdge(y, x, 1.0, 1) // reverse edge
+		testutil.CheckError(t, gtx.AddEdge(y, x, 1.0, 1)) // reverse edge
 
 		err = epoch.Commit(context.Background())
 		if err == nil {

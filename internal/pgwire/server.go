@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"sync"
 	"time"
@@ -490,7 +491,11 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn, tlsConfig *tls.C
 	if err != nil {
 		return
 	}
-	defer arena.close()
+	defer func() {
+		if err := arena.close(); err != nil {
+			log.Printf("pgwire: close connection arena: %v", err)
+		}
+	}()
 
 	// Message processing loop
 	readDeadlineConn, hasReadDeadline := rw.(interface{ SetReadDeadline(time.Time) error })

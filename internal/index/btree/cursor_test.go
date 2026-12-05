@@ -6,6 +6,8 @@ import (
 	"math/rand"
 	"strings"
 	"testing"
+
+	"github.com/xDarkicex/libravdb/internal/testutil"
 )
 
 func TestCursor_SeekNext(t *testing.T) {
@@ -15,7 +17,7 @@ func TestCursor_SeekNext(t *testing.T) {
 
 	keys := []string{"b", "d", "f", "h", "j"}
 	for _, k := range keys {
-		tree.Insert(ctx, []byte(k), []byte("v-"+k))
+		testutil.CheckError(t, tree.Insert(ctx, []byte(k), []byte("v-"+k)))
 	}
 
 	c := tree.Seek([]byte("c"))
@@ -49,7 +51,7 @@ func TestCursor_SeekFirst(t *testing.T) {
 	ctx := context.Background()
 
 	for i := 0; i < 10; i++ {
-		tree.Insert(ctx, []byte(fmt.Sprintf("k-%02d", i)), []byte(fmt.Sprintf("v-%02d", i)))
+		testutil.CheckError(t, tree.Insert(ctx, []byte(fmt.Sprintf("k-%02d", i)), []byte(fmt.Sprintf("v-%02d", i))))
 	}
 
 	c := tree.SeekFirst()
@@ -76,7 +78,7 @@ func TestCursor_IterateAll(t *testing.T) {
 
 	N := 500
 	for i := 0; i < N; i++ {
-		tree.Insert(ctx, []byte(fmt.Sprintf("key-%05d", i)), []byte(fmt.Sprintf("val-%05d", i)))
+		testutil.CheckError(t, tree.Insert(ctx, []byte(fmt.Sprintf("key-%05d", i)), []byte(fmt.Sprintf("val-%05d", i))))
 	}
 
 	c := tree.SeekFirst()
@@ -149,7 +151,7 @@ func TestCursor_Prev(t *testing.T) {
 
 	keys := []string{"a", "c", "e", "g", "i"}
 	for _, k := range keys {
-		tree.Insert(ctx, []byte(k), []byte("v-"+k))
+		testutil.CheckError(t, tree.Insert(ctx, []byte(k), []byte("v-"+k)))
 	}
 
 	// SeekLast → "i"
@@ -188,7 +190,7 @@ func TestCursor_BackAndForth(t *testing.T) {
 
 	N := 200
 	for i := 0; i < N; i++ {
-		tree.Insert(ctx, []byte(fmt.Sprintf("key-%03d", i)), []byte(fmt.Sprintf("val-%03d", i)))
+		testutil.CheckError(t, tree.Insert(ctx, []byte(fmt.Sprintf("key-%03d", i)), []byte(fmt.Sprintf("val-%03d", i))))
 	}
 
 	// Forward all the way

@@ -25,7 +25,11 @@ func main() {
 	srv := pgwire.NewServer(db, pgwire.ServerConfig{Addr: "127.0.0.1:15432"})
 	srvCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	go srv.Serve(srvCtx)
+	go func() {
+		if err := srv.Serve(srvCtx); err != nil {
+			log.Printf("pgwire server: %v", err)
+		}
+	}()
 	time.Sleep(300 * time.Millisecond)
 	fmt.Printf("pgwire server on %s\n", srv.Addr())
 

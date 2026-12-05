@@ -32,10 +32,6 @@ type ftsQueryNode struct {
 	phrase      []string
 }
 
-func buildFTSVector(text string) ftsVector {
-	return buildFTSVectorConfig(text, "simple")
-}
-
 func buildFTSVectorConfig(text, config string) ftsVector {
 	vector := ftsVector{terms: make(map[string][]int)}
 	position := 0
@@ -122,10 +118,6 @@ func hasVowel(term string) bool {
 	return false
 }
 
-func parseFTSQuery(query, mode string) *ftsQueryNode {
-	return parseFTSQueryConfig(query, mode, "simple")
-}
-
 func parseFTSQueryConfig(query, mode, config string) *ftsQueryNode {
 	if mode == "plain" {
 		var root *ftsQueryNode
@@ -159,10 +151,6 @@ func parseFTSQueryConfig(query, mode, config string) *ftsQueryNode {
 		return parseWebSearchQueryConfig(query, config)
 	}
 	return parseRawTSQueryConfig(query, config)
-}
-
-func parseWebSearchQuery(query string) *ftsQueryNode {
-	return parseWebSearchQueryConfig(query, "simple")
 }
 
 func parseWebSearchQueryConfig(query, config string) *ftsQueryNode {
@@ -231,10 +219,6 @@ func appendWebNode(root, node *ftsQueryNode, useOr bool) *ftsQueryNode {
 		return &ftsQueryNode{kind: ftsQueryOr, left: root, right: node}
 	}
 	return &ftsQueryNode{kind: ftsQueryAnd, left: root, right: node}
-}
-
-func parseRawTSQuery(query string) *ftsQueryNode {
-	return parseRawTSQueryConfig(query, "simple")
 }
 
 func parseRawTSQueryConfig(query, config string) *ftsQueryNode {
@@ -508,10 +492,6 @@ func ftsNodeScore(vector ftsVector, node *ftsQueryNode) float64 {
 	}
 }
 
-func ftsVectorString(text string) string {
-	return ftsVectorStringConfig(text, "simple")
-}
-
 func ftsVectorStringConfig(text, config string) string {
 	vector := buildFTSVectorConfig(text, config)
 	terms := make([]string, 0, len(vector.terms))
@@ -534,10 +514,6 @@ func ftsVectorStringConfig(text, config string) string {
 		}
 	}
 	return out.String()
-}
-
-func ftsQueryString(query, mode string) string {
-	return ftsQueryStringConfig(query, mode, "simple")
 }
 
 func ftsQueryStringConfig(query, mode, config string) string {

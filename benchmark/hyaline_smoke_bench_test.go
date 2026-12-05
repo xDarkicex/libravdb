@@ -29,6 +29,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xDarkicex/libravdb/internal/testutil"
 	"github.com/xDarkicex/memory"
 )
 
@@ -54,7 +55,7 @@ func BenchmarkHyalineSMR(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	defer sfl.Free()
+	defer func() { testutil.CheckError(b, sfl.Free()) }()
 
 	var (
 		wg           sync.WaitGroup

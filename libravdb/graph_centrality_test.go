@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"testing"
 	"time"
+
+	"github.com/xDarkicex/libravdb/internal/testutil"
 )
 
 // TestGraphCentrality_Basic verifies inbound degree centrality computation.
@@ -13,7 +15,7 @@ func TestGraphCentrality_Basic(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	gr, err := NewGraph(GraphConfig{})
 	if err != nil {
@@ -28,7 +30,7 @@ func TestGraphCentrality_Basic(t *testing.T) {
 	// Create 3 documents.
 	for i := 1; i <= 3; i++ {
 		id := fmt.Sprintf("D%d", i)
-		col.Insert(context.Background(), id, []float32{float32(i), 0, 0}, nil)
+		testutil.CheckError(t, col.Insert(context.Background(), id, []float32{float32(i), 0, 0}, nil))
 	}
 	d1, _ := db.GetNodeID(context.Background(), "docs", "D1")
 	d2, _ := db.GetNodeID(context.Background(), "docs", "D2")
@@ -36,9 +38,9 @@ func TestGraphCentrality_Basic(t *testing.T) {
 
 	// D2 and D3 cite D1 (inbound edges to D1).
 	txn := gr.BeginTxn()
-	txn.AddEdge(d2, d1, 1.0, 1)
-	txn.AddEdge(d3, d1, 1.0, 1)
-	txn.Commit(context.Background())
+	testutil.CheckError(t, txn.AddEdge(d2, d1, 1.0, 1))
+	testutil.CheckError(t, txn.AddEdge(d3, d1, 1.0, 1))
+	testutil.CheckError(t, txn.Commit(context.Background()))
 	time.Sleep(50 * time.Millisecond)
 
 	// D1 should have inbound degree 2 → highest centrality.
@@ -64,20 +66,20 @@ func TestGraphCentrality_EdgeKindFilter(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	gr, _ := NewGraph(GraphConfig{})
 	defer gr.Close()
 	col, _ := db.CreateCollection(context.Background(), "docs", WithDimension(3), WithGraph(gr))
-	col.Insert(context.Background(), "A", []float32{1, 0, 0}, nil)
-	col.Insert(context.Background(), "B", []float32{0, 0, 1}, nil)
+	testutil.CheckError(t, col.Insert(context.Background(), "A", []float32{1, 0, 0}, nil))
+	testutil.CheckError(t, col.Insert(context.Background(), "B", []float32{0, 0, 1}, nil))
 	a, _ := db.GetNodeID(context.Background(), "docs", "A")
 	b, _ := db.GetNodeID(context.Background(), "docs", "B")
 
 	// Edge kind 1 = CITES
 	txn := gr.BeginTxn()
-	txn.AddEdge(b, a, 1.0, 1) // kind 1
-	txn.Commit(context.Background())
+	testutil.CheckError(t, txn.AddEdge(b, a, 1.0, 1)) // kind 1
+	testutil.CheckError(t, txn.Commit(context.Background()))
 	time.Sleep(20 * time.Millisecond)
 
 	c := gr.GraphCentrality(a)
@@ -92,12 +94,12 @@ func TestGraphCentrality_ZeroDegree(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	gr, _ := NewGraph(GraphConfig{})
 	defer gr.Close()
 	col, _ := db.CreateCollection(context.Background(), "docs", WithDimension(3), WithGraph(gr))
-	col.Insert(context.Background(), "X", []float32{1, 0, 0}, nil)
+	testutil.CheckError(t, col.Insert(context.Background(), "X", []float32{1, 0, 0}, nil))
 
 	x, _ := db.GetNodeID(context.Background(), "docs", "X")
 	c := gr.GraphCentrality(x)
@@ -112,27 +114,27 @@ func TestGraphCentrality_Temporal(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	gr, _ := NewGraph(GraphConfig{})
 	defer gr.Close()
 	col, _ := db.CreateCollection(context.Background(), "docs", WithDimension(3), WithGraph(gr))
-	col.Insert(context.Background(), "A", []float32{1, 0, 0}, nil)
-	col.Insert(context.Background(), "B", []float32{0, 0, 1}, nil)
+	testutil.CheckError(t, col.Insert(context.Background(), "A", []float32{1, 0, 0}, nil))
+	testutil.CheckError(t, col.Insert(context.Background(), "B", []float32{0, 0, 1}, nil))
 	a, _ := db.GetNodeID(context.Background(), "docs", "A")
 	b, _ := db.GetNodeID(context.Background(), "docs", "B")
 
 	// T1: edge added, centrality > 0.
 	txn := gr.BeginTxn()
-	txn.AddEdge(b, a, 1.0, 1)
-	txn.Commit(context.Background())
+	testutil.CheckError(t, txn.AddEdge(b, a, 1.0, 1))
+	testutil.CheckError(t, txn.Commit(context.Background()))
 	time.Sleep(20 * time.Millisecond)
 	snap1, _ := db.SnapshotAt(context.Background(), time.Now().UTC().Add(time.Second))
 
 	// T2: edge removed, centrality = 0.
 	txn2 := gr.BeginTxn()
-	txn2.RemoveEdge(b, a, 1)
-	txn2.Commit(context.Background())
+	testutil.CheckError(t, txn2.RemoveEdge(b, a, 1))
+	testutil.CheckError(t, txn2.Commit(context.Background()))
 	time.Sleep(20 * time.Millisecond)
 	snap2, _ := db.SnapshotAt(context.Background(), time.Now().UTC().Add(time.Second))
 

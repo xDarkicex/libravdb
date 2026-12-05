@@ -408,7 +408,7 @@ func TestPgwireSimpleAndExtendedNullResultEncoding(t *testing.T) {
 	defer conn.Close()
 	doTestStartup(t, conn)
 
-	sendSimpleQuery(conn, "SELECT id, note FROM nullable_wire WHERE id = 'seed'")
+	sendSimpleQuery(t, conn, "SELECT id, note FROM nullable_wire WHERE id = 'seed'")
 	simpleRows := readNullableSimpleRows(t, conn)
 	if len(simpleRows) != 1 || len(simpleRows[0]) != 2 || simpleRows[0][1] == nil || *simpleRows[0][1] != "before" {
 		t.Fatalf("simple result rows=%v", simpleRows)
@@ -418,7 +418,7 @@ func TestPgwireSimpleAndExtendedNullResultEncoding(t *testing.T) {
 	insert := "INSERT INTO nullable_wire (id, note, required) VALUES ($1, $2, $3)"
 	runNullableExtended(t, conn, "insert-result-null", insert, nil,
 		[][]byte{[]byte("result-null"), nil, []byte("ok")})
-	sendSimpleQuery(conn, "SELECT id, note FROM nullable_wire WHERE id = 'result-null'")
+	sendSimpleQuery(t, conn, "SELECT id, note FROM nullable_wire WHERE id = 'result-null'")
 	simpleRows = readNullableSimpleRows(t, conn)
 	if len(simpleRows) != 1 || simpleRows[0][1] != nil {
 		t.Fatalf("simple NULL result rows=%v", simpleRows)

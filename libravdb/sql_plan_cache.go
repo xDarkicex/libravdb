@@ -136,15 +136,6 @@ func (c *sqlPlanCache) put(key string, generation uint64, cat *catalog.Catalog, 
 	}
 }
 
-func (c *sqlPlanCache) reset() {
-	if c == nil {
-		return
-	}
-	c.mu.Lock()
-	c.entries = make(map[string]sqlPlanCacheEntry, c.maxEntries)
-	c.mu.Unlock()
-}
-
 // cloneCachedSQLPlan copies the mutable plan slices used by relational,
 // aggregate, and the specialized graph-semijoin execution paths. The cache
 // never stores execution cursors or snapshot pins; those remain query-local.

@@ -128,18 +128,6 @@ func (g *graphHyalineGuard) handleAt(index int) graphHyalineHandle {
 	return g.extraHandles[index-len(g.handles)]
 }
 
-// withHyaline runs fn while all pages reachable through pool are protected.
-// Leave errors are returned as part of the same error chain; callers therefore
-// cannot accidentally hide an unbalanced or invalid Hyaline interval.
-func (g *graphStore) withHyaline(pool *memory.ShardedFreeList, preferredShard int, fn func() error) error {
-	guard, err := g.enterHyaline(pool, preferredShard)
-	if err != nil {
-		return err
-	}
-	fnErr := fn()
-	return joinGraphErrors(fnErr, guard.leave())
-}
-
 func (g *graphStore) withHyalineWrite(pool *memory.ShardedFreeList, preferredShard int, fn func() error) error {
 	guard, err := g.enterHyalineWrite(pool, preferredShard)
 	if err != nil {

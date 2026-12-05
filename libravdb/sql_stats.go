@@ -130,14 +130,6 @@ func recordMatchesPredicatesTracked(ctx context.Context, record Record, predicat
 	return false
 }
 
-func recordMatchesPredicatesSnapshotTracked(ctx context.Context, record *Record, predicates []optimizer.RelationalPredicate) bool {
-	if recordMatchesPredicatesSnapshot(record, predicates) {
-		return true
-	}
-	trackSQLPredicateRejection(ctx, 1)
-	return false
-}
-
 func graphJoinMatchesAlternativesTracked(ctx context.Context, plan *optimizer.PhysicalPlan, aliases map[string]Record, defaultAlias string) bool {
 	if graphJoinMatchesAlternatives(plan, aliases, defaultAlias) {
 		return true

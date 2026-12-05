@@ -11,7 +11,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"unsafe"
 
 	"github.com/xDarkicex/memory"
 
@@ -231,17 +230,6 @@ func (s *clusterStorage) append(ordinal uint32, code []byte, pool *memory.Pool) 
 	return nil
 }
 
-// clear logically resets every segment without freeing the underlying pool
-// memory. The retained segment backing arrays remain valid for reuse by a
-// subsequent append call. Used by hydration paths that want to overwrite
-// the in-memory inverted lists in place.
-func (s *clusterStorage) clear() {
-	for _, seg := range s.segments {
-		seg.used = 0
-	}
-	s.count = 0
-}
-
 func (s *clusterStorage) allocateSegment(pool *memory.Pool) (*clusterSegment, error) {
 	ordSlice, err := memory.PoolSlice[uint32](pool, int(s.segmentCapacity))
 	if err != nil {
@@ -366,7 +354,6 @@ type Index struct {
 	scratchPool  *sync.Pool
 	mutex        sync.RWMutex
 	adaptiveMode atomic.Bool
-	queryTiers   [4]ivfPoolTier
 	rand         *rand.Rand
 }
 
@@ -392,9 +379,8 @@ type SearchStats struct {
 }
 
 type candidate struct {
-	ordinal     uint32
-	distance    float32
-	clusterDist float32
+	ordinal  uint32
+	distance float32
 }
 
 // ivfHeapElement is a max-heap node storing a candidate entry and its distance.
@@ -433,61 +419,6 @@ func ivfDownHeap(h []ivfHeapElement, i, n int) {
 		h[i], h[largest] = h[largest], h[i]
 		i = largest
 	}
-}
-
-// ivfUserDataOffset is the byte offset within a ShardedFreeList slot where user
-// data begins. The memory package's SFL metadata occupies offsets 0–43 (Hyaline
-// chain at 0/8/16/24/32, structIdx+shardIdx at 40); 8-byte aligned to 48.
-const ivfUserDataOffset = 48
-
-// ivfHeapSlot binds an off-heap slot to its originating pool so that free()
-// routes to the correct tier by construction.
-type ivfHeapSlot struct {
-	pool *memory.ShardedFreeList
-	slot []byte
-}
-
-func (hs *ivfHeapSlot) free() { hs.pool.Deallocate(hs.slot) }
-
-// Power-of-2 tier table. Each tier's slot is sized for its maxK.
-type ivfPoolTier struct {
-	pool *memory.ShardedFreeList
-	maxK int
-	once sync.Once
-}
-
-// acquireIVFHeapSlot returns an ivfHeapSlot paired with a []ivfHeapElement buffer
-// backed by the appropriate off-heap tier. Returns nil, nil if k exceeds the
-// largest tier — caller must fall back to Go heap allocation.
-func (idx *Index) acquireIVFHeapSlot(k int) (*ivfHeapSlot, []ivfHeapElement) {
-	for i := range idx.queryTiers {
-		if k > idx.queryTiers[i].maxK {
-			continue
-		}
-		tier := &idx.queryTiers[i]
-		tier.once.Do(func() {
-			slotSize := uint64(ivfUserDataOffset + tier.maxK*16)
-			pool, err := memory.NewShardedFreeList(memory.FreeListConfig{
-				PoolSize:  16 * 1024 * 1024,
-				SlotSize:  slotSize,
-				SlabSize:  1 * 1024 * 1024,
-				SlabCount: 16,
-				Prealloc:  true,
-			}, 64, 16)
-			if err != nil {
-				panic("ivfpq: failed to create query pool tier: " + err.Error())
-			}
-			tier.pool = pool
-		})
-		slot, err := tier.pool.Allocate()
-		if err != nil {
-			return nil, nil
-		}
-		ptr := unsafe.Add(unsafe.Pointer(unsafe.SliceData(slot)), ivfUserDataOffset)
-		heapBuf := unsafe.Slice((*ivfHeapElement)(ptr), tier.maxK)[:k]
-		return &ivfHeapSlot{slot: slot, pool: tier.pool}, heapBuf
-	}
-	return nil, nil
 }
 
 // NewIVFPQ creates a new IVF-PQ index
@@ -602,12 +533,6 @@ func NewIVFPQ(config *Config) (*Index, error) {
 		searchStats: &SearchStats{
 			currentProbes:  config.NProbes,
 			lastAdjustment: time.Now(),
-		},
-		queryTiers: [4]ivfPoolTier{
-			{maxK: 16},
-			{maxK: 128},
-			{maxK: 1024},
-			{maxK: 4096},
 		},
 	}, nil
 }
@@ -1515,7 +1440,7 @@ func collectCandidatesSeqGen(ctx context.Context, query []float32, probeClusters
 		count--
 		heapBuf[0] = heapBuf[count]
 		ivfDownHeap(heapBuf, 0, count)
-		candidates[i] = candidate{ordinal: elem.ordinal, distance: elem.distance}
+		candidates[i] = candidate(elem)
 	}
 	return candidates, nil
 }
@@ -1887,12 +1812,6 @@ func (idx *Index) Close() error {
 		return nil
 	}
 	idx.gen = nil
-	for i := range idx.queryTiers {
-		if idx.queryTiers[i].pool != nil {
-			idx.queryTiers[i].pool.Free()
-			idx.queryTiers[i].pool = nil
-		}
-	}
 	idx.mutex.Unlock()
 
 	// Retire the detached generation outside the lock. Pinned searches

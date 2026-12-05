@@ -20,6 +20,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/xDarkicex/libravdb/internal/testutil"
 )
 
 func TestStartupTLSNegotiationAndReady(t *testing.T) {
@@ -762,7 +764,8 @@ func TestServerRequireTLSActualListener(t *testing.T) {
 	cancel()
 	server.Close()
 	select {
-	case <-errCh:
+	case err := <-errCh:
+		testutil.CheckError(t, err)
 	case <-time.After(2 * time.Second):
 		t.Fatal("TLS server did not stop")
 	}

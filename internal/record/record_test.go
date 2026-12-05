@@ -5,6 +5,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/xDarkicex/libravdb/internal/testutil"
 	"github.com/xDarkicex/memory"
 )
 
@@ -21,12 +22,12 @@ func TestRecordSealCopiesAllPayloadOffHeap(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer request.Free()
+	defer func() { testutil.CheckError(t, request.Free()) }()
 	persistent, err := memory.NewArena(4096, 64)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer persistent.Free()
+	defer func() { testutil.CheckError(t, persistent.Free()) }()
 
 	metadata, err := NewMetadataBuilder(request, 128)
 	if err != nil {
@@ -66,12 +67,12 @@ func TestDirectoryStoresOnlyOffHeapRecordPointers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer arena.Free()
+	defer func() { testutil.CheckError(t, arena.Free()) }()
 	directory, err := NewDirectory(8, 512)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer directory.Free()
+	defer func() { testutil.CheckError(t, directory.Free()) }()
 	id := []byte("r")
 	vector := []float32{1}
 	ref, err := (RecordBuilder{ID: bytesView(id), Vector: vectorView(vector)}).Seal(arena)

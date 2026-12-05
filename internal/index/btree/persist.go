@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/crc32"
+	"io"
 	"os"
 	"sort"
 )
@@ -15,62 +17,70 @@ const btreeVersion uint32 = 1
 
 // SerializeToBytes encodes the entire tree as a binary blob.
 // Format: [magic:8][version:4][page_count:4][pages...][crc32:4]
-func (t *BTree) SerializeToBytes() ([]byte, error) {
+func (t *BTree) SerializeToBytes() (out []byte, err error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	guard, err := t.enterRead()
 	if err != nil {
 		return nil, err
 	}
-	defer guard.leave()
+	defer func() { err = errors.Join(err, guard.leave()) }()
 
 	ids := t.pageReg.snapshotIDs()
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 
 	var buf bytes.Buffer
 	buf.WriteString(btreeMagic)
-	binary.Write(&buf, binary.LittleEndian, btreeVersion)
-	binary.Write(&buf, binary.LittleEndian, uint32(len(ids)))
-	binary.Write(&buf, binary.LittleEndian, t.rootID.Load())
+	if err := writeFields(&buf, btreeVersion, uint32(len(ids)), t.rootID.Load()); err != nil {
+		return nil, fmt.Errorf("write btree header: %w", err)
+	}
 
 	for _, id := range ids {
 		page := t.pageReg.get(id)
 		if page == nil {
 			continue
 		}
-		serializePage(&buf, page, id)
+		if err := serializePage(&buf, page, id); err != nil {
+			return nil, err
+		}
 	}
 
 	// CRC32 of body (everything after magic)
 	body := buf.Bytes()[len(btreeMagic):]
 	cksum := crc32.ChecksumIEEE(body)
-	binary.Write(&buf, binary.LittleEndian, cksum)
+	if err := writeFields(&buf, cksum); err != nil {
+		return nil, fmt.Errorf("write btree checksum: %w", err)
+	}
 
 	return buf.Bytes(), nil
 }
 
-func serializePage(w *bytes.Buffer, page *BTreePage, id uint32) {
+func serializePage(w *bytes.Buffer, page *BTreePage, id uint32) error {
 	h := &page.Header
-	binary.Write(w, binary.LittleEndian, id)
-	binary.Write(w, binary.LittleEndian, h.Flags)
-	binary.Write(w, binary.LittleEndian, h.Count)
-	binary.Write(w, binary.LittleEndian, h.RightSibling)
-	binary.Write(w, binary.LittleEndian, h.LeftSibling)
-	binary.Write(w, binary.LittleEndian, h.FirstChild)
-	binary.Write(w, binary.LittleEndian, h.Lower)
-	binary.Write(w, binary.LittleEndian, h.Upper)
-	binary.Write(w, binary.LittleEndian, h.Generation)
+	if err := writeFields(w, id, h.Flags, h.Count, h.RightSibling, h.LeftSibling, h.FirstChild, h.Lower, h.Upper, h.Generation); err != nil {
+		return fmt.Errorf("write btree page %d header: %w", id, err)
+	}
 
 	for i := uint16(0); i < h.Count; i++ {
 		n := page.NodeAt(int(i))
 		key := n.Key()
 		val := n.Value()
-		binary.Write(w, binary.LittleEndian, n.KeyLen)
-		binary.Write(w, binary.LittleEndian, n.ValLen)
-		binary.Write(w, binary.LittleEndian, n.Child)
+		if err := writeFields(w, n.KeyLen, n.ValLen, n.Child); err != nil {
+			return fmt.Errorf("write btree page %d node %d: %w", id, i, err)
+		}
 		w.Write(key)
 		w.Write(val)
 	}
+	return nil
+}
+
+func writeFields(w io.Writer, fields ...any) error {
+	for _, field := range fields {
+		if err := binary.Write(w, binary.LittleEndian, field); err != nil {
+			return fmt.Errorf("write %T: %w", field, err)
+		}
+	}
+	return nil
 }
 
 // DeserializeFromBytes reconstructs the tree from a binary blob.

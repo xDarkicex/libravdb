@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/xDarkicex/libravdb/internal/index/hnsw"
+	"github.com/xDarkicex/libravdb/internal/testutil"
 	"github.com/xDarkicex/libravdb/internal/util"
 )
 
@@ -102,7 +103,8 @@ func testFunctionalityMetrics(t *testing.T, ctx context.Context) {
 		}
 
 		// Write only header (incomplete)
-		file.Write([]byte("HNSW")) // Partial magic number
+		_, err = file.Write([]byte("HNSW")) // Partial magic number
+		testutil.CheckError(t, err)
 		file.Close()
 
 		// Try to load partial file - should fail gracefully

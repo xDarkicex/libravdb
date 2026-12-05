@@ -8,6 +8,7 @@ import (
 
 	"github.com/xDarkicex/libravdb/internal/graph"
 	"github.com/xDarkicex/libravdb/internal/optimizer"
+	"github.com/xDarkicex/libravdb/internal/testutil"
 	"github.com/xDarkicex/libravdb/internal/util"
 )
 
@@ -18,7 +19,7 @@ func TestGraphScoredSQL_AcceptanceQuery(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	gr, _ := NewGraph(GraphConfig{})
 	defer gr.Close()
@@ -36,12 +37,12 @@ func TestGraphScoredSQL_AcceptanceQuery(t *testing.T) {
 		t.Log("REFERENCES edge kind already registered (idempotent)")
 	}
 
-	col.Insert(context.Background(), "D1", []float32{1, 0, 0},
-		map[string]interface{}{"content": "auth module"})
-	col.Insert(context.Background(), "D2", []float32{0, 1, 0},
-		map[string]interface{}{"content": "network config"})
-	col.Insert(context.Background(), "D3", []float32{0, 0, 1},
-		map[string]interface{}{"content": "backup guide"})
+	testutil.CheckError(t, col.Insert(context.Background(), "D1", []float32{1, 0, 0},
+		map[string]interface{}{"content": "auth module"}))
+	testutil.CheckError(t, col.Insert(context.Background(), "D2", []float32{0, 1, 0},
+		map[string]interface{}{"content": "network config"}))
+	testutil.CheckError(t, col.Insert(context.Background(), "D3", []float32{0, 0, 1},
+		map[string]interface{}{"content": "backup guide"}))
 
 	d1, _ := db.GetNodeID(context.Background(), "documents", "D1")
 	d2, _ := db.GetNodeID(context.Background(), "documents", "D2")
@@ -55,10 +56,10 @@ func TestGraphScoredSQL_AcceptanceQuery(t *testing.T) {
 	// D2 and D3 cite D1 (kind 1 = CITES). D1 references D3 (kind 2 = non-CITES).
 	// The MATCH pattern only matches CITES edges, so only D1 qualifies.
 	txn := gr.BeginTxn()
-	txn.AddEdge(d2, d1, 1.0, 1) // D2 -[:CITES]-> D1
-	txn.AddEdge(d3, d1, 1.0, 1) // D3 -[:CITES]-> D1
-	txn.AddEdge(d1, d3, 1.0, 2) // D1 -[:REFERENCES]-> D3 (should NOT match CITES pattern)
-	txn.Commit(context.Background())
+	testutil.CheckError(t, txn.AddEdge(d2, d1, 1.0, 1)) // D2 -[:CITES]-> D1
+	testutil.CheckError(t, txn.AddEdge(d3, d1, 1.0, 1)) // D3 -[:CITES]-> D1
+	testutil.CheckError(t, txn.AddEdge(d1, d3, 1.0, 2)) // D1 -[:REFERENCES]-> D3 (should NOT match CITES pattern)
+	testutil.CheckError(t, txn.Commit(context.Background()))
 	time.Sleep(100 * time.Millisecond)
 
 	if edges, _ := gr.Neighbors(d2); len(edges) == 0 {
@@ -91,17 +92,17 @@ func TestGraphScoredSQL_AcceptanceQuery(t *testing.T) {
 	t.Logf("✅ WHERE MATCH: %d results", r2.Total)
 
 	// Add more fixtures to exercise ORDER BY + LIMIT with multiple qualifiers.
-	col.Insert(context.Background(), "D4", []float32{0.5, 0, 0},
-		map[string]interface{}{"content": "api docs"})
-	col.Insert(context.Background(), "D5", []float32{0, 0, 0.5},
-		map[string]interface{}{"content": "deploy guide"})
+	testutil.CheckError(t, col.Insert(context.Background(), "D4", []float32{0.5, 0, 0},
+		map[string]interface{}{"content": "api docs"}))
+	testutil.CheckError(t, col.Insert(context.Background(), "D5", []float32{0, 0, 0.5},
+		map[string]interface{}{"content": "deploy guide"}))
 	d4, _ := db.GetNodeID(context.Background(), "documents", "D4")
 	d5, _ := db.GetNodeID(context.Background(), "documents", "D5")
 	gr.RegisterVertexLabel(d4, "Document")
 	gr.RegisterVertexLabel(d5, "Document")
 	txn2 := gr.BeginTxn()
-	txn2.AddEdge(d5, d4, 1.0, 1) // D5 -[:CITES]-> D4
-	txn2.Commit(context.Background())
+	testutil.CheckError(t, txn2.AddEdge(d5, d4, 1.0, 1)) // D5 -[:CITES]-> D4
+	testutil.CheckError(t, txn2.Commit(context.Background()))
 	time.Sleep(100 * time.Millisecond)
 
 	// Now D1 (cited by D2,D3) and D4 (cited by D5) both qualify.
@@ -182,7 +183,7 @@ func TestGraphScoredSQL_PublicAPI(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	gr, _ := NewGraph(GraphConfig{})
 	defer gr.Close()
@@ -192,12 +193,12 @@ func TestGraphScoredSQL_PublicAPI(t *testing.T) {
 	)
 
 	// Insert documents.
-	col.Insert(context.Background(), "D1", []float32{1, 0, 0},
-		map[string]interface{}{"content": "auth module"})
-	col.Insert(context.Background(), "D2", []float32{0, 1, 0},
-		map[string]interface{}{"content": "network config"})
-	col.Insert(context.Background(), "D3", []float32{0, 0, 1},
-		map[string]interface{}{"content": "backup guide"})
+	testutil.CheckError(t, col.Insert(context.Background(), "D1", []float32{1, 0, 0},
+		map[string]interface{}{"content": "auth module"}))
+	testutil.CheckError(t, col.Insert(context.Background(), "D2", []float32{0, 1, 0},
+		map[string]interface{}{"content": "network config"}))
+	testutil.CheckError(t, col.Insert(context.Background(), "D3", []float32{0, 0, 1},
+		map[string]interface{}{"content": "backup guide"}))
 
 	d1, _ := db.GetNodeID(context.Background(), "documents", "D1")
 	d2, _ := db.GetNodeID(context.Background(), "documents", "D2")
@@ -205,9 +206,9 @@ func TestGraphScoredSQL_PublicAPI(t *testing.T) {
 
 	// D2 and D3 cite D1 (inbound to D1).
 	txn := gr.BeginTxn()
-	txn.AddEdge(d2, d1, 1.0, 1)
-	txn.AddEdge(d3, d1, 1.0, 1)
-	txn.Commit(context.Background())
+	testutil.CheckError(t, txn.AddEdge(d2, d1, 1.0, 1))
+	testutil.CheckError(t, txn.AddEdge(d3, d1, 1.0, 1))
+	testutil.CheckError(t, txn.Commit(context.Background()))
 	time.Sleep(50 * time.Millisecond)
 
 	// Test 1: Vector distance query through internal executor.
@@ -244,7 +245,7 @@ func TestGraphScoredSQL_InboundMatch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	gr, _ := NewGraph(GraphConfig{})
 	col, _ := db.CreateCollection(context.Background(), "documents",
@@ -252,15 +253,15 @@ func TestGraphScoredSQL_InboundMatch(t *testing.T) {
 
 	for i := 1; i <= 3; i++ {
 		id := fmt.Sprintf("D%d", i)
-		col.Insert(context.Background(), id, []float32{float32(i), 0, 0}, nil)
+		testutil.CheckError(t, col.Insert(context.Background(), id, []float32{float32(i), 0, 0}, nil))
 	}
 	d1, _ := db.GetNodeID(context.Background(), "documents", "D1")
 	d2, _ := db.GetNodeID(context.Background(), "documents", "D2")
 
 	// D2 cites D1 (outbound from D2, inbound to D1).
 	txn := gr.BeginTxn()
-	txn.AddEdge(d2, d1, 1.0, 1) // D2 → D1
-	txn.Commit(context.Background())
+	testutil.CheckError(t, txn.AddEdge(d2, d1, 1.0, 1)) // D2 → D1
+	testutil.CheckError(t, txn.Commit(context.Background()))
 	time.Sleep(50 * time.Millisecond)
 
 	// Inbound to D1 = D2 cites D1.
@@ -284,21 +285,21 @@ func TestGraphScoredSQL_VectorCentralityScoring(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	gr, _ := NewGraph(GraphConfig{})
 	col, _ := db.CreateCollection(context.Background(), "documents",
 		WithDimension(3), WithGraph(gr))
 
-	col.Insert(context.Background(), "A", []float32{1, 0, 0}, nil)
-	col.Insert(context.Background(), "B", []float32{0, 0, 1}, nil)
+	testutil.CheckError(t, col.Insert(context.Background(), "A", []float32{1, 0, 0}, nil))
+	testutil.CheckError(t, col.Insert(context.Background(), "B", []float32{0, 0, 1}, nil))
 	a, _ := db.GetNodeID(context.Background(), "documents", "A")
 	b, _ := db.GetNodeID(context.Background(), "documents", "B")
 
 	// B cites A (inbound to A).
 	txn := gr.BeginTxn()
-	txn.AddEdge(b, a, 1.0, 1)
-	txn.Commit(context.Background())
+	testutil.CheckError(t, txn.AddEdge(b, a, 1.0, 1))
+	testutil.CheckError(t, txn.Commit(context.Background()))
 	time.Sleep(50 * time.Millisecond)
 
 	snap, _ := db.SnapshotAt(context.Background(), time.Now().UTC().Add(time.Second))

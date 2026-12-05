@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/xDarkicex/libravdb/internal/optimizer"
+	"github.com/xDarkicex/libravdb/internal/testutil"
 )
 
 // TestTemporalExecution_VectorCorrectness verifies historical vector ranking.
@@ -19,7 +20,7 @@ func TestTemporalExecution_VectorCorrectness(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	gr, err := NewGraph(GraphConfig{})
 	if err != nil {
@@ -41,8 +42,8 @@ func TestTemporalExecution_VectorCorrectness(t *testing.T) {
 	c1Node, _ := db.GetNodeID(context.Background(), "c", "C1")
 	p1Node, _ := db.GetNodeID(context.Background(), "c", "P1")
 	txn := gr.BeginTxn()
-	txn.AddEdge(c1Node, p1Node, 1.0, 1)
-	txn.Commit(context.Background())
+	testutil.CheckError(t, txn.AddEdge(c1Node, p1Node, 1.0, 1))
+	testutil.CheckError(t, txn.Commit(context.Background()))
 	snap1, _ := db.SnapshotAt(context.Background(), time.Now().UTC())
 
 	// T2: Update C1 to V2=[5,0,0].
@@ -53,8 +54,8 @@ func TestTemporalExecution_VectorCorrectness(t *testing.T) {
 
 	// T3: Remove edge.
 	txn2 := gr.BeginTxn()
-	txn2.RemoveEdge(c1Node, p1Node, 1)
-	txn2.Commit(context.Background())
+	testutil.CheckError(t, txn2.RemoveEdge(c1Node, p1Node, 1))
+	testutil.CheckError(t, txn2.Commit(context.Background()))
 	snap3, _ := db.SnapshotAt(context.Background(), time.Now().UTC())
 
 	// Verify historical vectors via GetAtLSN.
@@ -82,7 +83,7 @@ func TestTemporalExecution_FutureStateLeakPrevention(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	col, err := db.CreateCollection(context.Background(), "c", WithDimension(3))
 	if err != nil {
@@ -116,7 +117,7 @@ func TestTemporalExecution_RelationalOnlyAtLSN(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	col, err := db.CreateCollection(context.Background(), "c", WithDimension(3))
 	if err != nil {
@@ -155,7 +156,7 @@ func TestTemporalExecution_GuardrailNoHNSW(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	plan := &optimizer.PhysicalPlan{
 		Kind:        optimizer.QueryKindKNN,

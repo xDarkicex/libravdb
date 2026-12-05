@@ -2,11 +2,11 @@ package ivfpq
 
 import (
 	"context"
-	"math/rand"
-	"testing"
 	"fmt"
 	"github.com/xDarkicex/libravdb/internal/quant"
 	"github.com/xDarkicex/libravdb/internal/util"
+	"math/rand"
+	"testing"
 )
 
 // mockThresholdFilter implements both index.GraphFilter and index.ThresholdFilter
@@ -31,7 +31,7 @@ func TestIVFPartitionPruningExecution(t *testing.T) {
 		MaxIterations: 20,
 		Tolerance:     1e-4,
 		RandomSeed:    42,
-		Quantization:  &quant.QuantizationConfig{
+		Quantization: &quant.QuantizationConfig{
 			Type:       quant.ProductQuantization,
 			Codebooks:  2,
 			Bits:       8,

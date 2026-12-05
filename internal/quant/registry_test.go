@@ -3,6 +3,8 @@ package quant
 import (
 	"context"
 	"testing"
+
+	"github.com/xDarkicex/libravdb/internal/testutil"
 )
 
 // Mock quantizer for testing
@@ -37,9 +39,9 @@ func (m *mockQuantizer) DistanceToQuery(compressed []byte, query []float32, stat
 	return 0.3, nil
 }
 
-func (m *mockQuantizer) CodeSize() int { return 4 }
-func (m *mockQuantizer) Dimension() int { return 4 }
-func (m *mockQuantizer) SerializeState() ([]byte, error) { return []byte{}, nil }
+func (m *mockQuantizer) CodeSize() int                      { return 4 }
+func (m *mockQuantizer) Dimension() int                     { return 4 }
+func (m *mockQuantizer) SerializeState() ([]byte, error)    { return []byte{}, nil }
 func (m *mockQuantizer) DeserializeState(data []byte) error { return nil }
 
 func (m *mockQuantizer) CompressionRatio() float32 {
@@ -70,7 +72,9 @@ type mockFactory struct {
 
 func (f *mockFactory) Create(config *QuantizationConfig) (Quantizer, error) {
 	q := &mockQuantizer{}
-	q.Configure(config)
+	if err := q.Configure(config); err != nil {
+		return nil, err
+	}
 	return q, nil
 }
 
@@ -214,8 +218,8 @@ func TestRegistry_SupportedTypes(t *testing.T) {
 		supportedType: ScalarQuantization,
 	}
 
-	registry.Register(ProductQuantization, factory1)
-	registry.Register(ScalarQuantization, factory2)
+	testutil.CheckError(t, registry.Register(ProductQuantization, factory1))
+	testutil.CheckError(t, registry.Register(ScalarQuantization, factory2))
 
 	types = registry.SupportedTypes()
 	if len(types) != 2 {
@@ -241,7 +245,7 @@ func TestRegistry_Unregister(t *testing.T) {
 	}
 
 	// Register and verify
-	registry.Register(ProductQuantization, factory)
+	testutil.CheckError(t, registry.Register(ProductQuantization, factory))
 	if !registry.IsSupported(ProductQuantization) {
 		t.Error("Factory should be registered")
 	}
@@ -268,8 +272,8 @@ func TestRegistry_Clear(t *testing.T) {
 	}
 
 	// Register factories
-	registry.Register(ProductQuantization, factory1)
-	registry.Register(ScalarQuantization, factory2)
+	testutil.CheckError(t, registry.Register(ProductQuantization, factory1))
+	testutil.CheckError(t, registry.Register(ScalarQuantization, factory2))
 
 	// Verify registration
 	if len(registry.SupportedTypes()) != 2 {

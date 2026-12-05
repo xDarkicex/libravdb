@@ -3,6 +3,8 @@ package libravdb
 import (
 	"context"
 	"testing"
+
+	"github.com/xDarkicex/libravdb/internal/testutil"
 )
 
 func TestGraphVertexLabelPersistsAcrossReopen(t *testing.T) {
@@ -36,7 +38,7 @@ func TestGraphVertexLabelPersistsAcrossReopen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Drop(ctx)
+	defer func() { testutil.CheckError(t, db.Drop(ctx)) }()
 	col, err = db.GetCollection("docs")
 	if err != nil {
 		t.Fatal(err)

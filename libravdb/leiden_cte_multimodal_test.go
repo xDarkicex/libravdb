@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/xDarkicex/libravdb/internal/graph"
+	"github.com/xDarkicex/libravdb/internal/testutil"
 )
 
 // This acceptance test covers the CTE path's non-Leiden SQL semantics:
@@ -15,7 +16,7 @@ func TestLeidenCTE_Execute_MultimodalProjectionFilterOrder(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	gr, err := NewGraph(GraphConfig{})
 	if err != nil {
@@ -52,9 +53,9 @@ func TestLeidenCTE_Execute_MultimodalProjectionFilterOrder(t *testing.T) {
 	far, _ := db.GetNodeID(context.Background(), "documents", "far")
 	gr.RegisterVertexLabel(seed, "seeds")
 	txn := gr.BeginTxn()
-	txn.AddEdge(seed, near, 1, 61)
-	txn.AddEdge(seed, mid, 1, 61)
-	txn.AddEdge(seed, far, 1, 61)
+	testutil.CheckError(t, txn.AddEdge(seed, near, 1, 61))
+	testutil.CheckError(t, txn.AddEdge(seed, mid, 1, 61))
+	testutil.CheckError(t, txn.AddEdge(seed, far, 1, 61))
 	if err := txn.Commit(context.Background()); err != nil {
 		t.Fatalf("graph commit: %v", err)
 	}

@@ -10,7 +10,7 @@ import (
 
 func execSimpleTransactionTest(t *testing.T, conn net.Conn, query string, wantStatus byte) {
 	t.Helper()
-	sendSimpleQuery(conn, query)
+	sendSimpleQuery(t, conn, query)
 	if got := readReadyStatus(t, conn); got != wantStatus {
 		t.Fatalf("%s ReadyForQuery status=%q, want %q", query, got, wantStatus)
 	}

@@ -6,6 +6,7 @@ import (
 	"github.com/leanovate/gopter"
 	"github.com/leanovate/gopter/gen"
 	"github.com/leanovate/gopter/prop"
+	"github.com/xDarkicex/libravdb/internal/testutil"
 )
 
 func TestBFS_Reachability(t *testing.T) {
@@ -144,7 +145,7 @@ func TestBFS_ZeroAllocations(t *testing.T) {
 	}
 
 	allocs := testing.AllocsPerRun(10, func() {
-		store.BFS(1, 100, visit, bitset, frontier)
+		testutil.CheckError(t, store.BFS(1, 100, visit, bitset, frontier))
 	})
 
 	if allocs > 0 {

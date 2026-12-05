@@ -6,6 +6,7 @@ import (
 	"net"
 	"testing"
 
+	"github.com/xDarkicex/libravdb/internal/testutil"
 	"github.com/xDarkicex/libravdb/libravdb"
 )
 
@@ -456,7 +457,7 @@ func TestCopyFromStdin_InsertsRecords(t *testing.T) {
 	doTestStartup(t, conn)
 
 	// Send COPY ... FROM STDIN query.
-	sendSimpleQuery(conn, "COPY cp_test (id, name, age) FROM STDIN")
+	sendSimpleQuery(t, conn, "COPY cp_test (id, name, age) FROM STDIN")
 
 	// Expect CopyInResponse ('G').
 	msgType, _, err := ReadMessage(conn)
@@ -468,12 +469,12 @@ func TestCopyFromStdin_InsertsRecords(t *testing.T) {
 	}
 
 	// Send data rows.
-	sendCopyDataMsg(conn, "r1\tAlice\t30\n")
-	sendCopyDataMsg(conn, "r2\tBob\t\\N\n") // NULL age
-	sendCopyDataMsg(conn, "r3\t\t25\n")     // empty name
+	sendCopyDataMsg(t, conn, "r1\tAlice\t30\n")
+	sendCopyDataMsg(t, conn, "r2\tBob\t\\N\n") // NULL age
+	sendCopyDataMsg(t, conn, "r3\t\t25\n")     // empty name
 
 	// Send CopyDone.
-	WriteMessage(conn, msgCopyDone, nil)
+	testutil.CheckError(t, WriteMessage(conn, msgCopyDone, nil))
 
 	// Expect CommandComplete + ReadyForQuery.
 	msgType, _, err = ReadMessage(conn)
@@ -525,7 +526,8 @@ func TestCopyFromStdin_CopyFailAborts(t *testing.T) {
 	defer db.Close()
 
 	ctx := context.Background()
-	db.CreateCollection(ctx, "cp_fail", libravdb.WithMetadataOnly())
+	_, err := db.CreateCollection(ctx, "cp_fail", libravdb.WithMetadataOnly())
+	testutil.CheckError(t, err)
 
 	srv := startTestServer(t, db)
 	defer srv.Close()
@@ -535,7 +537,7 @@ func TestCopyFromStdin_CopyFailAborts(t *testing.T) {
 	doTestStartup(t, conn)
 
 	// Start COPY.
-	sendSimpleQuery(conn, "COPY cp_fail (id) FROM STDIN")
+	sendSimpleQuery(t, conn, "COPY cp_fail (id) FROM STDIN")
 
 	// Expect CopyInResponse.
 	msgType, _, err := ReadMessage(conn)
@@ -547,7 +549,7 @@ func TestCopyFromStdin_CopyFailAborts(t *testing.T) {
 	}
 
 	// Send CopyFail — client aborts the COPY.
-	WriteMessage(conn, msgCopyFail, nil)
+	testutil.CheckError(t, WriteMessage(conn, msgCopyFail, nil))
 
 	// Expect ReadyForQuery directly (no CommandComplete).
 	msgType, _, err = ReadMessage(conn)
@@ -572,7 +574,7 @@ func TestCopyFromStdin_NonexistentTable(t *testing.T) {
 	defer conn.Close()
 	doTestStartup(t, conn)
 
-	sendSimpleQuery(conn, "COPY nonexistent FROM STDIN")
+	sendSimpleQuery(t, conn, "COPY nonexistent FROM STDIN")
 
 	// Expect CopyInResponse first.
 	msgType, _, err := ReadMessage(conn)
@@ -584,7 +586,7 @@ func TestCopyFromStdin_NonexistentTable(t *testing.T) {
 	}
 
 	// Send CopyDone immediately.
-	WriteMessage(conn, msgCopyDone, nil)
+	testutil.CheckError(t, WriteMessage(conn, msgCopyDone, nil))
 
 	// Expect ErrorResponse (table doesn't exist).
 	msgType, _, err = ReadMessage(conn)
@@ -613,8 +615,8 @@ func TestCopyToStdout_SendsRecords(t *testing.T) {
 	}
 
 	col, _ := db.GetCollection("cp_out")
-	col.Insert(ctx, "a", nil, map[string]interface{}{"name": "Alice"})
-	col.Insert(ctx, "b", nil, map[string]interface{}{"name": "Bob"})
+	testutil.CheckError(t, col.Insert(ctx, "a", nil, map[string]interface{}{"name": "Alice"}))
+	testutil.CheckError(t, col.Insert(ctx, "b", nil, map[string]interface{}{"name": "Bob"}))
 
 	srv := startTestServer(t, db)
 	defer srv.Close()
@@ -624,7 +626,7 @@ func TestCopyToStdout_SendsRecords(t *testing.T) {
 	doTestStartup(t, conn)
 
 	// Send COPY ... TO STDOUT.
-	sendSimpleQuery(conn, "COPY cp_out TO STDOUT")
+	sendSimpleQuery(t, conn, "COPY cp_out TO STDOUT")
 
 	// Expect CopyOutResponse ('H').
 	msgType, _, err := ReadMessage(conn)
@@ -672,9 +674,10 @@ func TestCopyToStdout_CSVWithHeader(t *testing.T) {
 	defer db.Close()
 
 	ctx := context.Background()
-	db.CreateCollection(ctx, "cp_csv", libravdb.WithMetadataOnly())
+	_, err := db.CreateCollection(ctx, "cp_csv", libravdb.WithMetadataOnly())
+	testutil.CheckError(t, err)
 	col, _ := db.GetCollection("cp_csv")
-	col.Insert(ctx, "x", nil, map[string]interface{}{"val": "42"})
+	testutil.CheckError(t, col.Insert(ctx, "x", nil, map[string]interface{}{"val": "42"}))
 
 	srv := startTestServer(t, db)
 	defer srv.Close()
@@ -683,7 +686,7 @@ func TestCopyToStdout_CSVWithHeader(t *testing.T) {
 	defer conn.Close()
 	doTestStartup(t, conn)
 
-	sendSimpleQuery(conn, "COPY cp_csv TO STDOUT WITH (FORMAT csv, HEADER true)")
+	sendSimpleQuery(t, conn, "COPY cp_csv TO STDOUT WITH (FORMAT csv, HEADER true)")
 
 	// CopyOutResponse.
 	msgType, _, _ := ReadMessage(conn)
@@ -732,7 +735,8 @@ func TestCopyFromStdin_InsideEpochTransaction(t *testing.T) {
 	defer db.Close()
 
 	ctx := context.Background()
-	db.CreateCollection(ctx, "cp_epoch", libravdb.WithMetadataOnly())
+	_, err := db.CreateCollection(ctx, "cp_epoch", libravdb.WithMetadataOnly())
+	testutil.CheckError(t, err)
 
 	srv := startTestServer(t, db)
 	defer srv.Close()
@@ -742,19 +746,19 @@ func TestCopyFromStdin_InsideEpochTransaction(t *testing.T) {
 	doTestStartup(t, conn)
 
 	// BEGIN EPOCH.
-	sendSimpleQuery(conn, "BEGIN EPOCH TRANSACTION")
+	sendSimpleQuery(t, conn, "BEGIN EPOCH TRANSACTION")
 	consumeUntilReady(t, conn) // Expect ReadyForQuery('T')
 
 	// COPY inside epoch.
-	sendSimpleQuery(conn, "COPY cp_epoch (id, name) FROM STDIN")
+	sendSimpleQuery(t, conn, "COPY cp_epoch (id, name) FROM STDIN")
 
 	msgType, _, _ := ReadMessage(conn) // CopyInResponse
 	if msgType != msgCopyInResponse {
 		t.Fatalf("expected 'G', got '%c'", msgType)
 	}
 
-	sendCopyDataMsg(conn, "e1\tEpochRow\n")
-	WriteMessage(conn, msgCopyDone, nil)
+	sendCopyDataMsg(t, conn, "e1\tEpochRow\n")
+	testutil.CheckError(t, WriteMessage(conn, msgCopyDone, nil))
 
 	// CommandComplete + ReadyForQuery('T') — still in transaction.
 	_, _, _ = ReadMessage(conn)       // CommandComplete
@@ -765,13 +769,13 @@ func TestCopyFromStdin_InsideEpochTransaction(t *testing.T) {
 
 	// Before commit, the row should NOT be visible.
 	col, _ := db.GetCollection("cp_epoch")
-	_, err := col.Get(ctx, "e1")
+	_, err = col.Get(ctx, "e1")
 	if err == nil {
 		t.Error("row should NOT be visible before commit")
 	}
 
 	// COMMIT.
-	sendSimpleQuery(conn, "COMMIT")
+	sendSimpleQuery(t, conn, "COMMIT")
 	consumeUntilReady(t, conn) // ReadyForQuery('I')
 
 	// After commit, the row SHOULD be visible.
@@ -795,7 +799,8 @@ func TestCopyFromStdin_CSVFormat(t *testing.T) {
 	defer db.Close()
 
 	ctx := context.Background()
-	db.CreateCollection(ctx, "cp_csv_in", libravdb.WithMetadataOnly())
+	_, err := db.CreateCollection(ctx, "cp_csv_in", libravdb.WithMetadataOnly())
+	testutil.CheckError(t, err)
 
 	srv := startTestServer(t, db)
 	defer srv.Close()
@@ -804,7 +809,7 @@ func TestCopyFromStdin_CSVFormat(t *testing.T) {
 	defer conn.Close()
 	doTestStartup(t, conn)
 
-	sendSimpleQuery(conn, "COPY cp_csv_in (id, name, email) FROM STDIN WITH (FORMAT csv)")
+	sendSimpleQuery(t, conn, "COPY cp_csv_in (id, name, email) FROM STDIN WITH (FORMAT csv)")
 
 	msgType, _, _ := ReadMessage(conn) // CopyInResponse
 	if msgType != msgCopyInResponse {
@@ -812,11 +817,11 @@ func TestCopyFromStdin_CSVFormat(t *testing.T) {
 	}
 
 	// Send CSV data: id, name, email (with NULL email)
-	sendCopyDataMsg(conn, "c1,Alice,alice@example.com\n")
-	sendCopyDataMsg(conn, "c2,Bob,\n")                 // NULL email (unquoted empty)
-	sendCopyDataMsg(conn, "\"c3\",\"Smith, John\",\n") // quoted name with comma
+	sendCopyDataMsg(t, conn, "c1,Alice,alice@example.com\n")
+	sendCopyDataMsg(t, conn, "c2,Bob,\n")                 // NULL email (unquoted empty)
+	sendCopyDataMsg(t, conn, "\"c3\",\"Smith, John\",\n") // quoted name with comma
 
-	WriteMessage(conn, msgCopyDone, nil)
+	testutil.CheckError(t, WriteMessage(conn, msgCopyDone, nil))
 	consumeUntilReady(t, conn)
 
 	col, _ := db.GetCollection("cp_csv_in")
@@ -844,6 +849,6 @@ func TestCopyFromStdin_CSVFormat(t *testing.T) {
 // Helper: send raw CopyData message
 // =============================================================================
 
-func sendCopyDataMsg(conn net.Conn, data string) {
-	WriteMessage(conn, msgCopyData, []byte(data))
+func sendCopyDataMsg(t testing.TB, conn net.Conn, data string) {
+	testutil.CheckError(t, WriteMessage(conn, msgCopyData, []byte(data)))
 }

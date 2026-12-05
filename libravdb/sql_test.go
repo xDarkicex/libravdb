@@ -10,6 +10,7 @@ import (
 	"unsafe"
 
 	"github.com/xDarkicex/libravdb/internal/catalog"
+	"github.com/xDarkicex/libravdb/internal/testutil"
 )
 
 func TestSQLExecutionE2E(t *testing.T) {
@@ -59,7 +60,7 @@ func TestSQLExecutionE2E(t *testing.T) {
 	}
 
 	// Wait for async index to process the insert (flush)
-	col.FlushIndex(ctx)
+	testutil.CheckError(t, col.FlushIndex(ctx))
 
 	// 4. Issue a SQL query
 	sql := `SELECT id FROM test_table WHERE SIMILARITY(vector, '[0.1, 0.2, 0.3]') > 0.5 LIMIT 10`
@@ -337,9 +338,9 @@ func TestSQL_AggregateCount(t *testing.T) {
 
 	// Insert rows
 	col, _ := db.GetCollection("users")
-	col.Insert(ctx, "u1", nil, nil)
-	col.Insert(ctx, "u2", nil, nil)
-	col.Insert(ctx, "u3", nil, nil)
+	testutil.CheckError(t, col.Insert(ctx, "u1", nil, nil))
+	testutil.CheckError(t, col.Insert(ctx, "u2", nil, nil))
+	testutil.CheckError(t, col.Insert(ctx, "u3", nil, nil))
 
 	// COUNT(*)
 	results, err := db.Query(ctx, "SELECT COUNT(*) FROM users")

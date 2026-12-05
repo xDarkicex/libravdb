@@ -106,38 +106,9 @@ func (c *Collection) initShards(storageEngine storage.Engine, shardStorageNames 
 	return nil
 }
 
-// closeShards closes all shard resources.
-func (c *Collection) closeShards() error {
-	var errs []error
-	for i := range c.shards {
-		if c.shards[i].index != nil {
-			if err := c.shards[i].index.Close(); err != nil {
-				errs = append(errs, fmt.Errorf("shard %d index close: %w", i, err))
-			}
-		}
-		if c.shards[i].storage != nil {
-			if err := c.shards[i].storage.Close(); err != nil {
-				errs = append(errs, fmt.Errorf("shard %d storage close: %w", i, err))
-			}
-		}
-	}
-	if len(errs) > 0 {
-		return fmt.Errorf("errors closing shards: %v", errs)
-	}
-	return nil
-}
-
 // getShard returns the shard for a given vector ID.
 func (c *Collection) getShard(id string) *shard {
 	return &c.shards[shardForID(id)]
-}
-
-// getShardByIndex returns the shard at a given index.
-func (c *Collection) getShardByIndex(idx int) *shard {
-	if idx < 0 || idx >= shardCount {
-		return nil
-	}
-	return &c.shards[idx]
 }
 
 // shardStorageNames returns the storage collection names for all shards of a parent.
@@ -147,16 +118,4 @@ func shardStorageNames(parent string) []string {
 		names[i] = shardName(parent, i)
 	}
 	return names
-}
-
-// isShardedCollectionName returns true if the name is a public collection name (not a shard).
-func isShardedCollectionName(name string) bool {
-	_, _, ok := parseShardName(name)
-	return !ok
-}
-
-// collectionOwnsShard returns true if the given shard name belongs to this collection.
-func (c *Collection) collectionOwnsShard(shardName string) bool {
-	parent, _, ok := parseShardName(shardName)
-	return ok && parent == c.name
 }

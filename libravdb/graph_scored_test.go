@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/xDarkicex/libravdb/internal/optimizer"
+	"github.com/xDarkicex/libravdb/internal/testutil"
 	"github.com/xDarkicex/libravdb/internal/util"
 )
 
@@ -20,7 +21,7 @@ func TestGraphScored_FullAcceptanceQuery(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	gr, _ := NewGraph(GraphConfig{})
 	defer gr.Close()
@@ -30,12 +31,12 @@ func TestGraphScored_FullAcceptanceQuery(t *testing.T) {
 	)
 
 	// Insert documents with vectors.
-	col.Insert(context.Background(), "D1", []float32{1, 0, 0},
-		map[string]interface{}{"content": "auth module docs"})
-	col.Insert(context.Background(), "D2", []float32{0, 1, 0},
-		map[string]interface{}{"content": "network config"})
-	col.Insert(context.Background(), "D3", []float32{0, 0, 1},
-		map[string]interface{}{"content": "backup guide"})
+	testutil.CheckError(t, col.Insert(context.Background(), "D1", []float32{1, 0, 0},
+		map[string]interface{}{"content": "auth module docs"}))
+	testutil.CheckError(t, col.Insert(context.Background(), "D2", []float32{0, 1, 0},
+		map[string]interface{}{"content": "network config"}))
+	testutil.CheckError(t, col.Insert(context.Background(), "D3", []float32{0, 0, 1},
+		map[string]interface{}{"content": "backup guide"}))
 
 	d1, _ := db.GetNodeID(context.Background(), "documents", "D1")
 	d2, _ := db.GetNodeID(context.Background(), "documents", "D2")
@@ -43,9 +44,9 @@ func TestGraphScored_FullAcceptanceQuery(t *testing.T) {
 
 	// D2 and D3 cite D1 (inbound edges to D1). Kind 1 = CITES.
 	txn := gr.BeginTxn()
-	txn.AddEdge(d2, d1, 1.0, 1) // D2 -[:CITES]-> D1
-	txn.AddEdge(d3, d1, 1.0, 1) // D3 -[:CITES]-> D1
-	txn.Commit(context.Background())
+	testutil.CheckError(t, txn.AddEdge(d2, d1, 1.0, 1)) // D2 -[:CITES]-> D1
+	testutil.CheckError(t, txn.AddEdge(d3, d1, 1.0, 1)) // D3 -[:CITES]-> D1
+	testutil.CheckError(t, txn.Commit(context.Background()))
 	// Wait for graph edge batch flush and verify edges are live.
 	time.Sleep(100 * time.Millisecond)
 	edges, _ := gr.Neighbors(d2)
@@ -140,11 +141,11 @@ func TestGraphScored_VectorDistanceOnly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	col, _ := db.CreateCollection(context.Background(), "docs", WithDimension(3))
-	col.Insert(context.Background(), "A", []float32{1, 0, 0}, nil)
-	col.Insert(context.Background(), "B", []float32{0, 0, 1}, nil)
+	testutil.CheckError(t, col.Insert(context.Background(), "A", []float32{1, 0, 0}, nil))
+	testutil.CheckError(t, col.Insert(context.Background(), "B", []float32{0, 0, 1}, nil))
 	time.Sleep(20 * time.Millisecond)
 
 	snap, _ := db.SnapshotAt(context.Background(), time.Now().UTC().Add(time.Second))
@@ -197,20 +198,20 @@ func TestGraphScored_InboundMatchDirection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	gr, _ := NewGraph(GraphConfig{})
 	defer gr.Close()
 	col, _ := db.CreateCollection(context.Background(), "docs", WithDimension(3), WithGraph(gr))
-	col.Insert(context.Background(), "A", []float32{1, 0, 0}, nil)
-	col.Insert(context.Background(), "B", []float32{0, 0, 1}, nil)
+	testutil.CheckError(t, col.Insert(context.Background(), "A", []float32{1, 0, 0}, nil))
+	testutil.CheckError(t, col.Insert(context.Background(), "B", []float32{0, 0, 1}, nil))
 	a, _ := db.GetNodeID(context.Background(), "docs", "A")
 	b, _ := db.GetNodeID(context.Background(), "docs", "B")
 
 	// A -[:CITES]-> B  (A cites B, so B's inbound neighbor is A).
 	txn := gr.BeginTxn()
-	txn.AddEdge(a, b, 1.0, 1) // outbound from A to B, inbound to B
-	txn.Commit(context.Background())
+	testutil.CheckError(t, txn.AddEdge(a, b, 1.0, 1)) // outbound from A to B, inbound to B
+	testutil.CheckError(t, txn.Commit(context.Background()))
 	time.Sleep(20 * time.Millisecond)
 
 	// Inbound from B's perspective: who cites B?

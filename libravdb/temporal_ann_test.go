@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"testing"
 	"time"
+
+	"github.com/xDarkicex/libravdb/internal/testutil"
 )
 
 // TestTemporalANN_BasicBuild verifies cache entry construction from visible vectors.
@@ -14,7 +16,7 @@ func TestTemporalANN_BasicBuild(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	col, err := db.CreateCollection(context.Background(), "c", WithDimension(3))
 	if err != nil {
@@ -24,7 +26,7 @@ func TestTemporalANN_BasicBuild(t *testing.T) {
 	// Insert vectors at T1.
 	for i := 0; i < 100; i++ {
 		id := fmt.Sprintf("v%d", i)
-		col.Insert(context.Background(), id, []float32{float32(i), 0, 0}, nil)
+		testutil.CheckError(t, col.Insert(context.Background(), id, []float32{float32(i), 0, 0}, nil))
 	}
 	time.Sleep(20 * time.Millisecond)
 	snap, _ := db.SnapshotAt(context.Background(), time.Now().UTC().Add(time.Second))
@@ -76,7 +78,7 @@ func TestTemporalANN_ExactFallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	// No ANN config → exact only.
 	if db.temporalANNEnabled() {
@@ -84,7 +86,7 @@ func TestTemporalANN_ExactFallback(t *testing.T) {
 	}
 
 	col, _ := db.CreateCollection(context.Background(), "c", WithDimension(3))
-	col.Insert(context.Background(), "r1", []float32{1, 0, 0}, nil)
+	testutil.CheckError(t, col.Insert(context.Background(), "r1", []float32{1, 0, 0}, nil))
 	time.Sleep(20 * time.Millisecond)
 
 	// Exact temporal query should still work.
@@ -106,19 +108,19 @@ func TestTemporalANN_NoLiveIndexLeak(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	col, _ := db.CreateCollection(context.Background(), "c", WithDimension(3))
 
 	// T1: Insert V1.
-	col.Insert(context.Background(), "r1", []float32{1, 0, 0}, nil)
+	testutil.CheckError(t, col.Insert(context.Background(), "r1", []float32{1, 0, 0}, nil))
 	time.Sleep(20 * time.Millisecond)
 	snap, _ := db.SnapshotAt(context.Background(), time.Now().UTC().Add(time.Second))
 	lsn1 := snap.LSN
 	snap.Close()
 
 	// T2: Insert V2 (after T1 snapshot).
-	col.Insert(context.Background(), "r2", []float32{2, 0, 0}, nil)
+	testutil.CheckError(t, col.Insert(context.Background(), "r2", []float32{2, 0, 0}, nil))
 
 	// Build cache at T1 — should only contain r1.
 	cfg := col.Config()

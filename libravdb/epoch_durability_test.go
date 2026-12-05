@@ -8,6 +8,7 @@ import (
 
 	"github.com/xDarkicex/libravdb/internal/graph"
 	"github.com/xDarkicex/libravdb/internal/storage/singlefile"
+	"github.com/xDarkicex/libravdb/internal/testutil"
 )
 
 // TestDurability_ScratchpadCommitReopen verifies:
@@ -34,7 +35,7 @@ func TestDurability_ScratchpadCommitReopen(t *testing.T) {
 		graph.RegisterEdgeKind("CAUSES", 50)
 
 		// Pre-populate a committed record.
-		col.Insert(context.Background(), "Server_Crash", []float32{1, 0, 0}, nil)
+		testutil.CheckError(t, col.Insert(context.Background(), "Server_Crash", []float32{1, 0, 0}, nil))
 		sc, _ := db.GetNodeID(context.Background(), "docs", "Server_Crash")
 
 		// Begin epoch, insert record + edge.
@@ -48,7 +49,7 @@ func TestDurability_ScratchpadCommitReopen(t *testing.T) {
 		}
 		gtx, _ := epoch.GraphTxn("docs")
 		ha, _ := epoch.LookupNodeID(context.Background(), "docs", "Hypothesis_A")
-		gtx.AddEdge(ha, sc, 1.0, 50)
+		testutil.CheckError(t, gtx.AddEdge(ha, sc, 1.0, 50))
 
 		// Verify within-epoch visibility.
 		overlay, _ := gtx.NeighborsOverlay(ha)
@@ -159,8 +160,8 @@ func TestDurability_TwoCollectionCollision(t *testing.T) {
 		colSvc, _ := db.CreateCollection(context.Background(), "services", WithDimension(3), WithGraph(grSvc))
 
 		// Pre-populate a committed record in each collection.
-		colDocs.Insert(context.Background(), "Server_Crash", []float32{1, 0, 0}, nil)
-		colSvc.Insert(context.Background(), "Service_Alpha", []float32{0, 1, 0}, nil)
+		testutil.CheckError(t, colDocs.Insert(context.Background(), "Server_Crash", []float32{1, 0, 0}, nil))
+		testutil.CheckError(t, colSvc.Insert(context.Background(), "Service_Alpha", []float32{0, 1, 0}, nil))
 		scDocs, _ := db.GetNodeID(context.Background(), "docs", "Server_Crash")
 		saSvc, _ := db.GetNodeID(context.Background(), "services", "Service_Alpha")
 
@@ -182,11 +183,11 @@ func TestDurability_TwoCollectionCollision(t *testing.T) {
 
 		gtxDocs, _ := epoch.GraphTxn("docs")
 		haDocs, _ := epoch.LookupNodeID(context.Background(), "docs", "Hypothesis_A")
-		gtxDocs.AddEdge(haDocs, scDocs, 1.0, 50)
+		testutil.CheckError(t, gtxDocs.AddEdge(haDocs, scDocs, 1.0, 50))
 
 		gtxSvc, _ := epoch.GraphTxn("services")
 		haSvc, _ := epoch.LookupNodeID(context.Background(), "services", "Hypothesis_A")
-		gtxSvc.AddEdge(haSvc, saSvc, 1.0, 50)
+		testutil.CheckError(t, gtxSvc.AddEdge(haSvc, saSvc, 1.0, 50))
 
 		if err := epoch.Commit(context.Background()); err != nil {
 			t.Fatalf("Commit: %v", err)
@@ -278,8 +279,8 @@ func TestDurability_DirectGraphTransactionRecovery(t *testing.T) {
 			t.Fatalf("CreateCollection: %v", err)
 		}
 
-		col.Insert(context.Background(), "A", []float32{1, 0, 0}, nil)
-		col.Insert(context.Background(), "B", []float32{0, 1, 0}, nil)
+		testutil.CheckError(t, col.Insert(context.Background(), "A", []float32{1, 0, 0}, nil))
+		testutil.CheckError(t, col.Insert(context.Background(), "B", []float32{0, 1, 0}, nil))
 		a, _ := db.GetNodeID(context.Background(), "docs", "A")
 		b, _ := db.GetNodeID(context.Background(), "docs", "B")
 
@@ -352,9 +353,9 @@ func TestDurability_RemoveAndNodeDropRecovery(t *testing.T) {
 			t.Fatalf("CreateCollection: %v", err)
 		}
 
-		col.Insert(context.Background(), "A", []float32{1, 0, 0}, nil)
-		col.Insert(context.Background(), "B", []float32{0, 1, 0}, nil)
-		col.Insert(context.Background(), "C", []float32{0, 0, 1}, nil)
+		testutil.CheckError(t, col.Insert(context.Background(), "A", []float32{1, 0, 0}, nil))
+		testutil.CheckError(t, col.Insert(context.Background(), "B", []float32{0, 1, 0}, nil))
+		testutil.CheckError(t, col.Insert(context.Background(), "C", []float32{0, 0, 1}, nil))
 		a, _ := db.GetNodeID(context.Background(), "docs", "A")
 		b, _ := db.GetNodeID(context.Background(), "docs", "B")
 		c, _ := db.GetNodeID(context.Background(), "docs", "C")
@@ -364,8 +365,8 @@ func TestDurability_RemoveAndNodeDropRecovery(t *testing.T) {
 
 		// Commit edge adds: A→B (LINKS), A→C (KNOWS).
 		txn1 := gr.BeginTxn()
-		txn1.AddEdge(a, b, 1.0, 1)
-		txn1.AddEdge(a, c, 1.0, 2)
+		testutil.CheckError(t, txn1.AddEdge(a, b, 1.0, 1))
+		testutil.CheckError(t, txn1.AddEdge(a, c, 1.0, 2))
 		if err := txn1.Commit(context.Background()); err != nil {
 			t.Fatalf("txn1 commit: %v", err)
 		}
@@ -379,7 +380,7 @@ func TestDurability_RemoveAndNodeDropRecovery(t *testing.T) {
 
 		// Remove A→B edge.
 		txn2 := gr.BeginTxn()
-		txn2.RemoveEdge(a, b, 1)
+		testutil.CheckError(t, txn2.RemoveEdge(a, b, 1))
 		if err := txn2.Commit(context.Background()); err != nil {
 			t.Fatalf("txn2 commit: %v", err)
 		}
@@ -396,7 +397,7 @@ func TestDurability_RemoveAndNodeDropRecovery(t *testing.T) {
 
 		// Drop all edges incident to C.
 		txn3 := gr.BeginTxn()
-		txn3.DropNodeEdges(c)
+		testutil.CheckError(t, txn3.DropNodeEdges(c))
 		if err := txn3.Commit(context.Background()); err != nil {
 			t.Fatalf("txn3 commit: %v", err)
 		}
@@ -449,7 +450,7 @@ func TestDurability_IncompleteWALTransaction(t *testing.T) {
 		if err != nil {
 			t.Fatalf("CreateCollection: %v", err)
 		}
-		col.Insert(context.Background(), "A", []float32{1, 0, 0}, nil)
+		testutil.CheckError(t, col.Insert(context.Background(), "A", []float32{1, 0, 0}, nil))
 		a, _ := db.GetNodeID(context.Background(), "docs", "A")
 
 		graph.RegisterEdgeKind("LINKS", 1)
@@ -473,7 +474,7 @@ func TestDurability_IncompleteWALTransaction(t *testing.T) {
 		}
 		gtx, _ := epoch.GraphTxn("docs")
 		sv, _ := epoch.LookupNodeID(context.Background(), "docs", "ShouldVanish")
-		gtx.AddEdge(sv, a, 1.0, 1)
+		testutil.CheckError(t, gtx.AddEdge(sv, a, 1.0, 1))
 		err = epoch.Commit(context.Background())
 		if err == nil {
 			t.Fatal("commit should fail with failpoint")
@@ -530,14 +531,14 @@ func TestDurability_ReplayFailureVisibility(t *testing.T) {
 			t.Fatalf("CreateCollection: %v", err)
 		}
 
-		col.Insert(context.Background(), "A", []float32{1, 0, 0}, nil)
-		col.Insert(context.Background(), "B", []float32{0, 1, 0}, nil)
+		testutil.CheckError(t, col.Insert(context.Background(), "A", []float32{1, 0, 0}, nil))
+		testutil.CheckError(t, col.Insert(context.Background(), "B", []float32{0, 1, 0}, nil))
 		a, _ := db.GetNodeID(context.Background(), "docs", "A")
 		b, _ := db.GetNodeID(context.Background(), "docs", "B")
 
 		graph.RegisterEdgeKind("LINKS", 1)
 		txn := gr.BeginTxn()
-		txn.AddEdge(a, b, 1.0, 1)
+		testutil.CheckError(t, txn.AddEdge(a, b, 1.0, 1))
 		if err := txn.Commit(context.Background()); err != nil {
 			t.Fatalf("commit: %v", err)
 		}
@@ -590,7 +591,7 @@ func TestDurability_GraphWALCollectionIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	gr, _ := NewGraph(GraphConfig{})
 	defer gr.Close()
@@ -599,8 +600,8 @@ func TestDurability_GraphWALCollectionIdentity(t *testing.T) {
 		t.Fatalf("CreateCollection: %v", err)
 	}
 
-	col.Insert(context.Background(), "A", []float32{1, 0, 0}, nil)
-	col.Insert(context.Background(), "B", []float32{0, 1, 0}, nil)
+	testutil.CheckError(t, col.Insert(context.Background(), "A", []float32{1, 0, 0}, nil))
+	testutil.CheckError(t, col.Insert(context.Background(), "B", []float32{0, 1, 0}, nil))
 	a, _ := db.GetNodeID(context.Background(), "docs", "A")
 	b, _ := db.GetNodeID(context.Background(), "docs", "B")
 
@@ -612,7 +613,7 @@ func TestDurability_GraphWALCollectionIdentity(t *testing.T) {
 	adds, _, _ := txn.StagedOps()
 	_ = adds // before any ops, this is empty
 
-	txn.AddEdge(a, b, 1.0, 1)
+	testutil.CheckError(t, txn.AddEdge(a, b, 1.0, 1))
 	adds, _, _ = txn.StagedOps()
 	if len(adds) != 1 {
 		t.Fatalf("expected 1 staged add, got %d", len(adds))
@@ -625,13 +626,13 @@ func TestDurability_GraphWALCollectionIdentity(t *testing.T) {
 	// Also verify via epoch path.
 	epoch, _ := db.BeginEpochTx(context.Background())
 	gtx, _ := epoch.GraphTxn("docs")
-	gtx.AddEdge(b, a, 1.0, 1)
+	testutil.CheckError(t, gtx.AddEdge(b, a, 1.0, 1))
 	adds2, _, _ := gtx.StagedOps()
 	if len(adds2) != 1 || adds2[0].Collection != "docs" {
 		t.Fatalf("epoch graph op Collection: want %q, got %q", "docs", adds2[0].Collection)
 	}
 	t.Logf("✅ epoch graph op carries Collection=%q", adds2[0].Collection)
-	epoch.Rollback(context.Background())
+	testutil.CheckError(t, epoch.Rollback(context.Background()))
 
 	t.Log("✅ graph collection identity fix verified")
 }

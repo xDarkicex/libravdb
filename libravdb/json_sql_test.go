@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/xDarkicex/libravdb/internal/testutil"
 	"github.com/xDarkicex/libravdb/internal/util"
 )
 
@@ -369,16 +370,16 @@ func TestSQLJSONBMutationDMLInEpoch(t *testing.T) {
 		SET payload = jsonb_set(payload, '{career}',
 			CASE WHEN id = 'd2' THEN 'not-json'::jsonb ELSE '[]'::jsonb END, true)
 		WHERE id IN ('d1', 'd2')`, nil); err == nil {
-		invalidEpoch.Rollback(ctx)
+		testutil.CheckError(t, invalidEpoch.Rollback(ctx))
 		t.Fatal("invalid JSONB assignment unexpectedly succeeded")
 	}
 	unchangedInEpoch, err := invalidEpoch.Query(ctx, "SELECT payload FROM jsonb_epoch WHERE id = 'd1'", nil)
 	if err != nil {
-		invalidEpoch.Rollback(ctx)
+		testutil.CheckError(t, invalidEpoch.Rollback(ctx))
 		t.Fatalf("read JSONB after failed epoch assignment: %v", err)
 	}
 	if got := unchangedInEpoch.Results[0].Metadata["payload"].(map[string]interface{})["career"]; got != "engineer" {
-		invalidEpoch.Rollback(ctx)
+		testutil.CheckError(t, invalidEpoch.Rollback(ctx))
 		t.Fatalf("failed epoch assignment partially changed d1: %#v", got)
 	}
 	if err := invalidEpoch.Rollback(ctx); err != nil {
@@ -392,16 +393,16 @@ func TestSQLJSONBMutationDMLInEpoch(t *testing.T) {
 	if _, err := epoch.Query(ctx, `UPDATE jsonb_epoch
 		SET payload = jsonb_set(payload, '{career}', '[]'::jsonb, true)
 		WHERE id = 'd1'`, nil); err != nil {
-		epoch.Rollback(ctx)
+		testutil.CheckError(t, epoch.Rollback(ctx))
 		t.Fatalf("epoch jsonb_set UPDATE: %v", err)
 	}
 	inEpoch, err := epoch.Query(ctx, "SELECT payload FROM jsonb_epoch WHERE id = 'd1'", nil)
 	if err != nil {
-		epoch.Rollback(ctx)
+		testutil.CheckError(t, epoch.Rollback(ctx))
 		t.Fatalf("read JSONB in epoch: %v", err)
 	}
 	if got := inEpoch.Results[0].Metadata["payload"].(map[string]interface{})["career"].([]interface{}); len(got) != 0 {
-		epoch.Rollback(ctx)
+		testutil.CheckError(t, epoch.Rollback(ctx))
 		t.Fatalf("epoch JSONB value: %#v", got)
 	}
 	if err := epoch.Rollback(ctx); err != nil {
@@ -423,7 +424,7 @@ func TestSQLJSONBMutationDMLInEpoch(t *testing.T) {
 	if _, err := committed.Query(ctx, `UPDATE jsonb_epoch
 		SET payload = jsonb_set(payload, '{career}', '[]'::jsonb, true)
 		WHERE id = 'd1'`, nil); err != nil {
-		committed.Rollback(ctx)
+		testutil.CheckError(t, committed.Rollback(ctx))
 		t.Fatalf("committed epoch jsonb_set UPDATE: %v", err)
 	}
 	if err := committed.Commit(ctx); err != nil {

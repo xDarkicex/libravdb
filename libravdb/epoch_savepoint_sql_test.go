@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/xDarkicex/libravdb/internal/graph"
+	"github.com/xDarkicex/libravdb/internal/testutil"
 )
 
 // =============================================================================
@@ -15,22 +16,22 @@ import (
 
 func TestSession_Savepoint_AgentBranchWorkflow(t *testing.T) {
 	db, _ := Open(WithStoragePath(t.TempDir() + "/savepoint_branch.libravdb"))
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	gr, _ := NewGraph(GraphConfig{})
 	defer gr.Close()
 	col, _ := db.CreateCollection(context.Background(), "docs", WithDimension(3), WithGraph(gr))
-	col.Insert(context.Background(), "Target", []float32{1, 0, 0}, nil)
+	testutil.CheckError(t, col.Insert(context.Background(), "Target", []float32{1, 0, 0}, nil))
 	graph.RegisterEdgeKind("LINKS", 30)
 
 	s, _ := db.NewSQLSession(context.Background())
 	defer s.Close()
 
 	// BEGIN EPOCH
-	s.Exec("BEGIN EPOCH TRANSACTION")
+	testutil.CheckError(t, s.Exec("BEGIN EPOCH TRANSACTION"))
 
 	// Outer base insert.
-	s.ExecWithParams("INSERT INTO docs (id, embedding) VALUES ('BaseHypothesis', '[1,0,0]')", nil)
+	testutil.CheckError(t, s.ExecWithParams("INSERT INTO docs (id, embedding) VALUES ('BaseHypothesis', '[1,0,0]')", nil))
 	t.Log("Phase 1: inserted outer BaseHypothesis")
 
 	// SAVEPOINT candidate_a
@@ -39,8 +40,8 @@ func TestSession_Savepoint_AgentBranchWorkflow(t *testing.T) {
 	}
 
 	// Candidate A mutations.
-	s.ExecWithParams("INSERT INTO docs (id, embedding) VALUES ('CandidateA', '[0,1,0]')", nil)
-	s.Exec("INSERT INTO GRAPH_EDGES VALUES ('CandidateA', 'LINKS', 'Target')")
+	testutil.CheckError(t, s.ExecWithParams("INSERT INTO docs (id, embedding) VALUES ('CandidateA', '[0,1,0]')", nil))
+	testutil.CheckError(t, s.Exec("INSERT INTO GRAPH_EDGES VALUES ('CandidateA', 'LINKS', 'Target')"))
 
 	// Verify A is visible via VECTOR_DISTANCE query.
 	recs, _ := s.QueryWithParams("SELECT id FROM docs ORDER BY VECTOR_DISTANCE(embedding, '[0,1,0]') ASC LIMIT 10", nil)
@@ -81,9 +82,9 @@ func TestSession_Savepoint_AgentBranchWorkflow(t *testing.T) {
 	t.Log("Phase 3: CandidateA absent, BaseHypothesis present after rollback ✓")
 
 	// SAVEPOINT candidate_b
-	s.Exec("SAVEPOINT candidate_b")
-	s.ExecWithParams("INSERT INTO docs (id, embedding) VALUES ('CandidateB', '[0,0,1]')", nil)
-	s.Exec("INSERT INTO GRAPH_EDGES VALUES ('CandidateB', 'LINKS', 'Target')")
+	testutil.CheckError(t, s.Exec("SAVEPOINT candidate_b"))
+	testutil.CheckError(t, s.ExecWithParams("INSERT INTO docs (id, embedding) VALUES ('CandidateB', '[0,0,1]')", nil))
+	testutil.CheckError(t, s.Exec("INSERT INTO GRAPH_EDGES VALUES ('CandidateB', 'LINKS', 'Target')"))
 
 	recs3, _ := s.QueryWithParams("SELECT id FROM docs ORDER BY VECTOR_DISTANCE(embedding, '[1,0,0]') ASC LIMIT 10", nil)
 	foundB := false
@@ -98,7 +99,7 @@ func TestSession_Savepoint_AgentBranchWorkflow(t *testing.T) {
 	t.Log("Phase 4: CandidateB visible in branch B ✓")
 
 	// RELEASE candidate_b
-	s.Exec("RELEASE SAVEPOINT candidate_b")
+	testutil.CheckError(t, s.Exec("RELEASE SAVEPOINT candidate_b"))
 
 	// COMMIT
 	if err := s.Exec("COMMIT"); err != nil {
@@ -130,23 +131,26 @@ func TestSession_Savepoint_AgentBranchWorkflow(t *testing.T) {
 
 func TestSession_Savepoint_NestedSavepoints(t *testing.T) {
 	db, _ := Open(WithStoragePath(t.TempDir() + "/savepoint_nested.libravdb"))
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	gr, _ := NewGraph(GraphConfig{})
 	defer gr.Close()
-	db.CreateCollection(context.Background(), "docs", WithDimension(3), WithGraph(gr))
+	testutil.CheckError(t, func() error {
+		_, err := db.CreateCollection(context.Background(), "docs", WithDimension(3), WithGraph(gr))
+		return err
+	}())
 
 	s, _ := db.NewSQLSession(context.Background())
 	defer s.Close()
 
-	s.Exec("BEGIN EPOCH TRANSACTION")
-	s.ExecWithParams("INSERT INTO docs (id, embedding) VALUES ('outer', '[1,0,0]')", nil)
+	testutil.CheckError(t, s.Exec("BEGIN EPOCH TRANSACTION"))
+	testutil.CheckError(t, s.ExecWithParams("INSERT INTO docs (id, embedding) VALUES ('outer', '[1,0,0]')", nil))
 
-	s.Exec("SAVEPOINT s1")
-	s.ExecWithParams("INSERT INTO docs (id, embedding) VALUES ('one', '[0,1,0]')", nil)
+	testutil.CheckError(t, s.Exec("SAVEPOINT s1"))
+	testutil.CheckError(t, s.ExecWithParams("INSERT INTO docs (id, embedding) VALUES ('one', '[0,1,0]')", nil))
 
-	s.Exec("SAVEPOINT s2")
-	s.ExecWithParams("INSERT INTO docs (id, embedding) VALUES ('two', '[0,0,1]')", nil)
+	testutil.CheckError(t, s.Exec("SAVEPOINT s2"))
+	testutil.CheckError(t, s.ExecWithParams("INSERT INTO docs (id, embedding) VALUES ('two', '[0,0,1]')", nil))
 
 	// All three visible.
 	recs, _ := s.QueryWithParams("SELECT id FROM docs ORDER BY VECTOR_DISTANCE(embedding, '[1,0,0]') ASC LIMIT 10", nil)
@@ -155,7 +159,7 @@ func TestSession_Savepoint_NestedSavepoints(t *testing.T) {
 	}
 
 	// ROLLBACK TO s2
-	s.Exec("ROLLBACK TO SAVEPOINT s2")
+	testutil.CheckError(t, s.Exec("ROLLBACK TO SAVEPOINT s2"))
 	recs2, _ := s.QueryWithParams("SELECT id FROM docs ORDER BY VECTOR_DISTANCE(embedding, '[1,0,0]') ASC LIMIT 10", nil)
 	if countResults(recs2, "two") > 0 {
 		t.Fatal("two must be absent after rollback to s2")
@@ -166,7 +170,7 @@ func TestSession_Savepoint_NestedSavepoints(t *testing.T) {
 	t.Log("Phase 1: ROLLBACK TO s2: two absent, outer+one present ✓")
 
 	// ROLLBACK TO s1
-	s.Exec("ROLLBACK TO SAVEPOINT s1")
+	testutil.CheckError(t, s.Exec("ROLLBACK TO SAVEPOINT s1"))
 	recs3, _ := s.QueryWithParams("SELECT id FROM docs ORDER BY VECTOR_DISTANCE(embedding, '[1,0,0]') ASC LIMIT 10", nil)
 	if countResults(recs3, "one") > 0 || countResults(recs3, "two") > 0 {
 		t.Fatal("one and two must be absent after rollback to s1")
@@ -176,7 +180,7 @@ func TestSession_Savepoint_NestedSavepoints(t *testing.T) {
 	}
 	t.Log("Phase 2: ROLLBACK TO s1: only outer visible ✓")
 
-	s.Exec("COMMIT")
+	testutil.CheckError(t, s.Exec("COMMIT"))
 	t.Log("✅ test B: nested savepoints")
 }
 
@@ -202,7 +206,7 @@ func countResults(r *SearchResults, ids ...string) int {
 
 func TestSession_Savepoint_LastWriteWinsUndo(t *testing.T) {
 	db, _ := Open(WithStoragePath(t.TempDir() + "/savepoint_lww.libravdb"))
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	gr, _ := NewGraph(GraphConfig{})
 	defer gr.Close()
@@ -312,7 +316,7 @@ func TestSession_Savepoint_LastWriteWinsUndo(t *testing.T) {
 
 func TestSession_Savepoint_GraphOpCancellation(t *testing.T) {
 	db, _ := Open(WithStoragePath(t.TempDir() + "/savepoint_graph.libravdb"))
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	gr, _ := NewGraph(GraphConfig{})
 	defer gr.Close()
@@ -481,11 +485,14 @@ func TestSession_Savepoint_GraphOpCancellation(t *testing.T) {
 
 func TestSession_Savepoint_ErrorStates(t *testing.T) {
 	db, _ := Open(WithStoragePath(t.TempDir() + "/savepoint_errors.libravdb"))
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	gr, _ := NewGraph(GraphConfig{})
 	defer gr.Close()
-	db.CreateCollection(context.Background(), "docs", WithDimension(3), WithGraph(gr))
+	testutil.CheckError(t, func() error {
+		_, err := db.CreateCollection(context.Background(), "docs", WithDimension(3), WithGraph(gr))
+		return err
+	}())
 
 	s, _ := db.NewSQLSession(context.Background())
 	defer s.Close()
@@ -498,8 +505,8 @@ func TestSession_Savepoint_ErrorStates(t *testing.T) {
 	t.Log("SAVEPOINT outside epoch rejected ✓")
 
 	// BEGIN EPOCH
-	s.Exec("BEGIN EPOCH TRANSACTION")
-	s.Exec("SAVEPOINT a")
+	testutil.CheckError(t, s.Exec("BEGIN EPOCH TRANSACTION"))
+	testutil.CheckError(t, s.Exec("SAVEPOINT a"))
 
 	// Duplicate name.
 	err = s.Exec("SAVEPOINT a")
@@ -516,7 +523,7 @@ func TestSession_Savepoint_ErrorStates(t *testing.T) {
 	t.Log("ROLLBACK TO unknown rejected ✓")
 
 	// Release non-top savepoint.
-	s.Exec("SAVEPOINT b")
+	testutil.CheckError(t, s.Exec("SAVEPOINT b"))
 	err = s.Exec("RELEASE SAVEPOINT a")
 	if !errors.Is(err, ErrSavepointNotTop) {
 		t.Fatalf("RELEASE non-top: want ErrSavepointNotTop, got %v", err)
@@ -524,7 +531,7 @@ func TestSession_Savepoint_ErrorStates(t *testing.T) {
 	t.Log("RELEASE non-top savepoint rejected ✓")
 
 	// Outer ROLLBACK clears savepoints.
-	s.Exec("ROLLBACK")
+	testutil.CheckError(t, s.Exec("ROLLBACK"))
 	err = s.Exec("SAVEPOINT x")
 	if !errors.Is(err, ErrSavepointOutsideEpoch) {
 		t.Fatalf("SAVEPOINT after ROLLBACK: want ErrSavepointOutsideEpoch, got %v", err)
@@ -540,12 +547,12 @@ func TestSession_Savepoint_ErrorStates(t *testing.T) {
 
 func TestSession_Savepoint_ConcurrentSafety(t *testing.T) {
 	db, _ := Open(WithStoragePath(t.TempDir() + "/savepoint_race.libravdb"))
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	gr, _ := NewGraph(GraphConfig{})
 	defer gr.Close()
 	col, _ := db.CreateCollection(context.Background(), "docs", WithDimension(3), WithGraph(gr))
-	col.Insert(context.Background(), "Base", []float32{1, 0, 0}, nil)
+	testutil.CheckError(t, col.Insert(context.Background(), "Base", []float32{1, 0, 0}, nil))
 	graph.RegisterEdgeKind("E", 1)
 
 	var wg sync.WaitGroup
@@ -556,12 +563,14 @@ func TestSession_Savepoint_ConcurrentSafety(t *testing.T) {
 		defer wg.Done()
 		for i := 0; i < 10; i++ {
 			s, _ := db.NewSQLSession(context.Background())
-			s.Exec("BEGIN EPOCH TRANSACTION")
-			s.ExecWithParams("INSERT INTO docs (id, embedding) VALUES ('Outer', '[1,0,0]')", nil)
-			s.Exec("SAVEPOINT branch")
-			s.ExecWithParams("INSERT INTO docs (id, embedding) VALUES ('BranchOnly', '[0,1,0]')", nil)
-			s.Exec("ROLLBACK TO SAVEPOINT branch")
-			s.Exec("COMMIT")
+			testutil.CheckError(t, s.Exec("BEGIN EPOCH TRANSACTION"))
+			testutil.CheckError(t, s.ExecWithParams("INSERT INTO docs (id, embedding) VALUES ('Outer', '[1,0,0]')", nil))
+			testutil.CheckError(t, s.Exec("SAVEPOINT branch"))
+			testutil.CheckError(t, s.ExecWithParams("INSERT INTO docs (id, embedding) VALUES ('BranchOnly', '[0,1,0]')", nil))
+			testutil.CheckError(t, s.Exec("ROLLBACK TO SAVEPOINT branch"))
+			if err := s.Exec("COMMIT"); err != nil && !errors.Is(err, ErrTxConflict) {
+				t.Errorf("commit concurrent Outer insert: %v", err)
+			}
 			s.Close()
 		}
 	}()

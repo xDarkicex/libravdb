@@ -7,6 +7,7 @@ import (
 	"time"
 
 	internalgraph "github.com/xDarkicex/libravdb/internal/graph"
+	"github.com/xDarkicex/libravdb/internal/testutil"
 )
 
 func snapshotAfterGraphCommit(t *testing.T, db *Database, g Graph, source, target uint64) *TemporalSnapshot {
@@ -41,7 +42,7 @@ func TestTemporalAcceptance_FullPipeline(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(ctx)
+	defer func() { testutil.CheckError(t, db.Drop(ctx)) }()
 
 	gr, err := NewGraph(GraphConfig{})
 	if err != nil {

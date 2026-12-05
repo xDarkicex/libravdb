@@ -526,10 +526,10 @@ func TestChangesSnapshotCodecRejectsCorruptFeedInputs(t *testing.T) {
 				enc.WriteBytes(nonce[:])
 				enc.WriteUint32(1)
 				enc.WriteUint64(1)
-				enc.WriteByte(250)
+				enc.AppendByte(250)
 				enc.WriteString("rows")
 				enc.WriteString("a")
-				enc.WriteByte(0)
+				enc.AppendByte(0)
 			},
 		},
 		{
@@ -542,10 +542,10 @@ func TestChangesSnapshotCodecRejectsCorruptFeedInputs(t *testing.T) {
 				enc.WriteBytes(nonce[:])
 				enc.WriteUint32(1)
 				enc.WriteUint64(1)
-				enc.WriteByte(0)
+				enc.AppendByte(0)
 				enc.WriteString("rows")
 				enc.WriteString("a")
-				enc.WriteByte(0x08)
+				enc.AppendByte(0x08)
 			},
 		},
 		{
@@ -558,10 +558,10 @@ func TestChangesSnapshotCodecRejectsCorruptFeedInputs(t *testing.T) {
 				enc.WriteBytes(nonce[:])
 				enc.WriteUint32(1)
 				enc.WriteUint64(1)
-				enc.WriteByte(0)
+				enc.AppendByte(0)
 				enc.WriteString("rows")
 				enc.WriteString("a")
-				enc.WriteByte(1) // Source flag set, 8 bytes missing
+				enc.AppendByte(1) // Source flag set, 8 bytes missing
 			},
 		},
 	}

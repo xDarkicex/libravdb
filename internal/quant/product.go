@@ -696,18 +696,6 @@ func (pq *ProductQuantizer) squaredEuclideanDistance(a, b []float32) float32 {
 	return sum
 }
 
-func (pq *ProductQuantizer) vectorsEqual(a, b []float32) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
-}
-
 func (pq *ProductQuantizer) sampleVectors(vectors [][]float32, n int) [][]float32 {
 	if n >= len(vectors) {
 		return vectors

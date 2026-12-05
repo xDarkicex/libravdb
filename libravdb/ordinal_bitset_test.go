@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/xDarkicex/libravdb/internal/optimizer"
+	"github.com/xDarkicex/libravdb/internal/testutil"
 )
 
 // TestOrdinalBitset_Basic verifies set / test / clear semantics.
@@ -173,7 +174,7 @@ func TestBuildOrdinalBitmapFromIDs_UsesDirectOrdinalLookup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	col, err := db.CreateCollection(context.Background(), "bits", WithDimension(3))
 	if err != nil {

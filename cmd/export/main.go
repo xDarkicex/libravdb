@@ -62,13 +62,16 @@ func main() {
 
 		switch *format {
 		case "json":
-			exportJSON(out, name, records)
+			err = exportJSON(out, name, records)
 		case "csv":
-			exportCSV(out, name, records)
+			err = exportCSV(out, name, records)
 		case "markdown":
-			exportMarkdown(out, name, records)
+			err = exportMarkdown(out, name, records)
 		default:
 			log.Fatalf("unknown format: %s", *format)
+		}
+		if err != nil {
+			log.Fatalf("export %q: %v", name, err)
 		}
 	}
 }

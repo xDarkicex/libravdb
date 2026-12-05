@@ -320,7 +320,7 @@ var changeOperations = [...]string{"record_put", "record_delete", "edge_add", "e
 
 func encodeChangeReference(enc *util.BinaryEncoder, m changeMutation) {
 	enc.WriteUint64(m.LSN)
-	enc.WriteByte(changeOperationCode(m.Operation))
+	enc.AppendByte(changeOperationCode(m.Operation))
 	enc.WriteString(m.Collection)
 	enc.WriteString(m.ID)
 	var flags byte
@@ -333,7 +333,7 @@ func encodeChangeReference(enc *util.BinaryEncoder, m changeMutation) {
 	if m.Kind != 0 {
 		flags |= 4
 	}
-	enc.WriteByte(flags)
+	enc.AppendByte(flags)
 	if flags&1 != 0 {
 		enc.WriteUint64(m.Source)
 	}
@@ -341,7 +341,7 @@ func encodeChangeReference(enc *util.BinaryEncoder, m changeMutation) {
 		enc.WriteUint64(m.Target)
 	}
 	if flags&4 != 0 {
-		enc.WriteByte(m.Kind)
+		enc.AppendByte(m.Kind)
 	}
 }
 func changeOperationCode(operation string) byte {

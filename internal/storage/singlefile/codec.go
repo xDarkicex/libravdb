@@ -44,7 +44,7 @@ func detachPayload(enc *util.BinaryEncoder) encodedPayload {
 func encodeStateBinary(state *persistedState) ([]byte, error) {
 	enc := util.AcquireBinaryEncoder(estimateStateSize(state))
 	defer util.ReleaseBinaryEncoder(enc)
-	enc.WriteByte(snapshotCodecVersion)
+	enc.AppendByte(snapshotCodecVersion)
 	enc.WriteUint64(state.NextCollectionID)
 	enc.WriteUint64(state.NextGraphNodeID)
 	enc.WriteUint32(uint32(len(state.TombstonedGraphNodeIDs)))
@@ -71,11 +71,11 @@ func encodeStateBinary(state *persistedState) ([]byte, error) {
 	enc.WriteUint32(uint32(len(edgeKindNames)))
 	for _, name := range edgeKindNames {
 		enc.WriteString(name)
-		_ = enc.WriteByte(state.EdgeKinds[name])
+		enc.AppendByte(state.EdgeKinds[name])
 		if state.UndirectedEdgeKinds[name] {
-			_ = enc.WriteByte(1)
+			enc.AppendByte(1)
 		} else {
-			_ = enc.WriteByte(0)
+			enc.AppendByte(0)
 		}
 	}
 	names := make([]string, 0, len(state.Collections))
@@ -225,7 +225,7 @@ func decodeStateBinary(data []byte) (*persistedState, error) {
 
 func encodeCollectionCreatePayloadBinary(payload collectionCreatePayload) (encodedPayload, error) {
 	enc := util.AcquireBinaryEncoder(estimateCollectionCreatePayloadSize(payload))
-	enc.WriteByte(codecVersion)
+	enc.AppendByte(codecVersion)
 	enc.WriteString(payload.Name)
 	if err := writeCollectionConfig(enc, payload.Config); err != nil {
 		util.ReleaseBinaryEncoder(enc)
@@ -252,7 +252,7 @@ func decodeCollectionCreatePayloadBinary(data []byte) (collectionCreatePayload, 
 
 func encodeCollectionDeletePayloadBinary(payload collectionDeletePayload) (encodedPayload, error) {
 	enc := util.AcquireBinaryEncoder(1 + 4 + len(payload.Name))
-	enc.WriteByte(codecVersion)
+	enc.AppendByte(codecVersion)
 	enc.WriteString(payload.Name)
 	return detachPayload(enc), nil
 }
@@ -271,7 +271,7 @@ func decodeCollectionDeletePayloadBinary(data []byte) (collectionDeletePayload, 
 
 func encodeCollectionStatsPayloadBinary(payload collectionStatsPayload) (encodedPayload, error) {
 	enc := util.AcquireBinaryEncoder(1 + 4 + len(payload.Name) + 4 + len(payload.Stats))
-	enc.WriteByte(codecVersion)
+	enc.AppendByte(codecVersion)
 	enc.WriteString(payload.Name)
 	enc.WriteBytes(payload.Stats)
 	return detachPayload(enc), nil
@@ -295,7 +295,7 @@ func decodeCollectionStatsPayloadBinary(data []byte) (collectionStatsPayload, er
 
 func encodeRecordPutPayloadBinary(payload recordPutPayload) (encodedPayload, error) {
 	enc := util.AcquireBinaryEncoder(estimateRecordPutPayloadSize(payload))
-	enc.WriteByte(codecVersion)
+	enc.AppendByte(codecVersion)
 	enc.WriteString(payload.Collection)
 	enc.WriteString(payload.ID)
 	enc.WriteUint32(payload.Ordinal)
@@ -357,7 +357,7 @@ func decodeRecordPutPayloadBinary(data []byte) (recordPutPayload, error) {
 
 func encodeRecordDeletePayloadBinary(payload recordDeletePayload) (encodedPayload, error) {
 	enc := util.AcquireBinaryEncoder(1 + 8 + len(payload.Collection) + len(payload.ID))
-	enc.WriteByte(codecVersion)
+	enc.AppendByte(codecVersion)
 	enc.WriteString(payload.Collection)
 	enc.WriteString(payload.ID)
 	return detachPayload(enc), nil
@@ -415,13 +415,13 @@ type edgeKindCreatePayload struct {
 
 func encodeEdgeKindCreatePayload(p edgeKindCreatePayload) encodedPayload {
 	enc := util.AcquireBinaryEncoder(1 + 4 + len(p.Name) + 2)
-	enc.WriteByte(codecVersion)
+	enc.AppendByte(codecVersion)
 	enc.WriteString(p.Name)
-	_ = enc.WriteByte(p.Kind)
+	enc.AppendByte(p.Kind)
 	if p.Undirected {
-		_ = enc.WriteByte(1)
+		enc.AppendByte(1)
 	} else {
-		_ = enc.WriteByte(0)
+		enc.AppendByte(0)
 	}
 	return detachPayload(enc)
 }
@@ -454,7 +454,7 @@ func decodeEdgeKindCreatePayload(data []byte) (edgeKindCreatePayload, error) {
 
 func encodeGraphVertexLabelPayload(p graphVertexLabelPayload) encodedPayload {
 	enc := util.AcquireBinaryEncoder(1 + 8 + 4 + len(p.Label))
-	enc.WriteByte(codecVersion)
+	enc.AppendByte(codecVersion)
 	enc.WriteUint64(p.NodeID)
 	enc.WriteString(p.Label)
 	return detachPayload(enc)
@@ -477,12 +477,12 @@ func decodeGraphVertexLabelPayload(data []byte) (graphVertexLabelPayload, error)
 
 func encodeGraphEdgeAddPayload(p graphEdgeAddPayload) encodedPayload {
 	enc := util.AcquireBinaryEncoder(1 + 4 + len(p.Collection) + 8 + 8 + 4 + 1 + 4 + len(p.Properties))
-	enc.WriteByte(codecVersion)
+	enc.AppendByte(codecVersion)
 	enc.WriteString(p.Collection)
 	enc.WriteUint64(p.Src)
 	enc.WriteUint64(p.Tgt)
 	enc.WriteFloat32(p.Weight)
-	enc.WriteByte(p.Kind)
+	enc.AppendByte(p.Kind)
 	enc.WriteBytes(p.Properties)
 	return detachPayload(enc)
 }
@@ -526,11 +526,11 @@ func decodeGraphEdgeAddPayload(data []byte) (graphEdgeAddPayload, error) {
 
 func encodeGraphEdgeRemovePayload(p graphEdgeRemovePayload) encodedPayload {
 	enc := util.AcquireBinaryEncoder(1 + 4 + len(p.Collection) + 8 + 8 + 1)
-	enc.WriteByte(codecVersion)
+	enc.AppendByte(codecVersion)
 	enc.WriteString(p.Collection)
 	enc.WriteUint64(p.Src)
 	enc.WriteUint64(p.Tgt)
-	enc.WriteByte(p.Kind)
+	enc.AppendByte(p.Kind)
 	return detachPayload(enc)
 }
 
@@ -560,7 +560,7 @@ func decodeGraphEdgeRemovePayload(data []byte) (graphEdgeRemovePayload, error) {
 
 func encodeGraphNodeDropPayload(p graphNodeDropPayload) encodedPayload {
 	enc := util.AcquireBinaryEncoder(1 + 4 + len(p.Collection) + 8)
-	enc.WriteByte(codecVersion)
+	enc.AppendByte(codecVersion)
 	enc.WriteString(p.Collection)
 	enc.WriteUint64(p.NodeID)
 	return detachPayload(enc)
@@ -594,10 +594,10 @@ type txCommitPayload struct {
 
 func encodeTxCommitPayload(p txCommitPayload) encodedPayload {
 	enc := util.AcquireBinaryEncoder(1 + 8 + 16)
-	enc.WriteByte(codecVersion)
+	enc.AppendByte(codecVersion)
 	enc.WriteUint64(uint64(p.Timestamp))
 	for _, value := range p.Nonce {
-		enc.WriteByte(value)
+		enc.AppendByte(value)
 	}
 	return detachPayload(enc)
 }
@@ -687,7 +687,7 @@ func encodeCollectionDeclarations(config storage.CollectionConfig) []byte {
 	enc.WriteUint32(uint32(len(fields)))
 	for _, field := range fields {
 		enc.WriteString(field)
-		_ = enc.WriteByte(config.MetadataSchema[field])
+		enc.AppendByte(config.MetadataSchema[field])
 	}
 	enc.WriteUint32(uint32(len(config.IndexedFields)))
 	for _, field := range config.IndexedFields {

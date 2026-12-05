@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/xDarkicex/libravdb/internal/graph"
+	"github.com/xDarkicex/libravdb/internal/testutil"
 )
 
 // =============================================================================
@@ -24,15 +25,15 @@ func TestE5_SnapshotHybridExclusion(t *testing.T) {
 		defer gr.Close()
 		col, _ := db.CreateCollection(context.Background(), "docs", WithDimension(3), WithGraph(gr))
 
-		col.Insert(context.Background(), "Source", []float32{1, 0, 0}, nil)
-		col.Insert(context.Background(), "Terminal", []float32{2, 2, 2}, nil)
+		testutil.CheckError(t, col.Insert(context.Background(), "Source", []float32{1, 0, 0}, nil))
+		testutil.CheckError(t, col.Insert(context.Background(), "Terminal", []float32{2, 2, 2}, nil))
 		src, _ := db.GetNodeID(context.Background(), "docs", "Source")
 		tgt, _ := db.GetNodeID(context.Background(), "docs", "Terminal")
 
 		graph.RegisterEdgeKind("LINKS", 1)
 		txn := gr.BeginTxn()
-		txn.AddEdge(src, tgt, 1.0, 1)
-		txn.Commit(context.Background())
+		testutil.CheckError(t, txn.AddEdge(src, tgt, 1.0, 1))
+		testutil.CheckError(t, txn.Commit(context.Background()))
 		time.Sleep(100 * time.Millisecond)
 		t0 = time.Now().UTC()
 		t.Logf("Phase 1: base Source→Terminal committed at %v", t0)
@@ -45,7 +46,7 @@ func TestE5_SnapshotHybridExclusion(t *testing.T) {
 		db, _ := Open(WithStoragePath(dir))
 		defer db.Close()
 		col, _ := db.GetCollection("docs")
-		col.Insert(context.Background(), "CloserTerminal", []float32{1, 1, 1}, nil)
+		testutil.CheckError(t, col.Insert(context.Background(), "CloserTerminal", []float32{1, 1, 1}, nil))
 		t.Logf("Phase 2: CloserTerminal [1,1,1] committed after t0")
 	}()
 
@@ -63,7 +64,7 @@ func TestE5_SnapshotHybridExclusion(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BeginEpochTxAt: %v", err)
 	}
-	defer epoch.Rollback(context.Background())
+	defer func() { testutil.CheckError(t, epoch.Rollback(context.Background())) }()
 
 	// Verify post-t0 record is excluded from epoch view.
 	recs, _ := epoch.ListRecords(context.Background(), "docs")
@@ -93,7 +94,7 @@ func TestE5_SnapshotHybridExclusion(t *testing.T) {
 		t.Fatalf("epoch insert: %v", err)
 	}
 	swNode, _ := epoch.LookupNodeID(context.Background(), "docs", "StagedWinner")
-	gtx.AddEdge(src, swNode, 1.0, 1)
+	testutil.CheckError(t, gtx.AddEdge(src, swNode, 1.0, 1))
 	t.Logf("Phase 3: staged StagedWinner [0,0,0] is closer than Terminal [2,2,2]")
 
 	// The epoch overlay should see both edges now.
@@ -111,20 +112,20 @@ func TestE5_SnapshotHybridExclusion(t *testing.T) {
 
 func TestE5_OverlayRemoval(t *testing.T) {
 	db, _ := Open(WithStoragePath(t.TempDir() + "/e5_overlay_removal.libravdb"))
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	gr, _ := NewGraph(GraphConfig{})
 	defer gr.Close()
 	col, _ := db.CreateCollection(context.Background(), "docs", WithDimension(3), WithGraph(gr))
-	col.Insert(context.Background(), "Source", []float32{1, 0, 0}, nil)
-	col.Insert(context.Background(), "Terminal", []float32{2, 2, 2}, nil)
+	testutil.CheckError(t, col.Insert(context.Background(), "Source", []float32{1, 0, 0}, nil))
+	testutil.CheckError(t, col.Insert(context.Background(), "Terminal", []float32{2, 2, 2}, nil))
 	src, _ := db.GetNodeID(context.Background(), "docs", "Source")
 	tgt, _ := db.GetNodeID(context.Background(), "docs", "Terminal")
 
 	graph.RegisterEdgeKind("LINKS", 1)
 	txn := gr.BeginTxn()
-	txn.AddEdge(src, tgt, 1.0, 1)
-	txn.Commit(context.Background())
+	testutil.CheckError(t, txn.AddEdge(src, tgt, 1.0, 1))
+	testutil.CheckError(t, txn.Commit(context.Background()))
 
 	// Verify base edge exists.
 	baseNeighbors, _ := gr.Neighbors(src)
@@ -136,7 +137,7 @@ func TestE5_OverlayRemoval(t *testing.T) {
 	// Begin epoch and remove the edge.
 	epoch, _ := db.BeginEpochTx(context.Background())
 	gtx, _ := epoch.GraphTxn("docs")
-	gtx.RemoveEdge(src, tgt, 1)
+	testutil.CheckError(t, gtx.RemoveEdge(src, tgt, 1))
 
 	// Epoch overlay must show zero results through the removed edge.
 	overlayNeighbors, _ := gtx.NeighborsOverlay(src)
@@ -146,7 +147,7 @@ func TestE5_OverlayRemoval(t *testing.T) {
 	t.Logf("Phase 2: epoch overlay shows 0 neighbors after edge removal ✓")
 
 	// Rollback restores only the epoch's local view.
-	epoch.Rollback(context.Background())
+	testutil.CheckError(t, epoch.Rollback(context.Background()))
 	restoredNeighbors, _ := gr.Neighbors(src)
 	if len(restoredNeighbors) == 0 {
 		t.Fatal("live edge should be restored after rollback")
@@ -161,20 +162,20 @@ func TestE5_OverlayRemoval(t *testing.T) {
 
 func TestE5_InboundHybridPath(t *testing.T) {
 	db, _ := Open(WithStoragePath(t.TempDir() + "/e5_inbound.libravdb"))
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	gr, _ := NewGraph(GraphConfig{})
 	defer gr.Close()
 	col, _ := db.CreateCollection(context.Background(), "docs", WithDimension(3), WithGraph(gr))
-	col.Insert(context.Background(), "Target", []float32{1, 0, 0}, nil)
-	col.Insert(context.Background(), "BaseSource", []float32{2, 0, 0}, nil)
+	testutil.CheckError(t, col.Insert(context.Background(), "Target", []float32{1, 0, 0}, nil))
+	testutil.CheckError(t, col.Insert(context.Background(), "BaseSource", []float32{2, 0, 0}, nil))
 	tgt, _ := db.GetNodeID(context.Background(), "docs", "Target")
 	baseSrc, _ := db.GetNodeID(context.Background(), "docs", "BaseSource")
 
 	graph.RegisterEdgeKind("CITES", 1)
 	txn := gr.BeginTxn()
-	txn.AddEdge(baseSrc, tgt, 1.0, 1)
-	txn.Commit(context.Background())
+	testutil.CheckError(t, txn.AddEdge(baseSrc, tgt, 1.0, 1))
+	testutil.CheckError(t, txn.Commit(context.Background()))
 
 	// Verify live inbound edge.
 	inbound, _ := gr.InboundNeighbors(tgt)
@@ -184,12 +185,12 @@ func TestE5_InboundHybridPath(t *testing.T) {
 	t.Logf("Phase 1: live inbound edge BaseSource→Target exists")
 
 	// Begin epoch, stage an additional inbound edge.
-	col.Insert(context.Background(), "StagedSource", []float32{3, 0, 0}, nil)
+	testutil.CheckError(t, col.Insert(context.Background(), "StagedSource", []float32{3, 0, 0}, nil))
 	stagedSrc, _ := db.GetNodeID(context.Background(), "docs", "StagedSource")
 
 	epoch, _ := db.BeginEpochTx(context.Background())
 	gtx, _ := epoch.GraphTxn("docs")
-	gtx.AddEdge(stagedSrc, tgt, 1.0, 1)
+	testutil.CheckError(t, gtx.AddEdge(stagedSrc, tgt, 1.0, 1))
 
 	// Inbound overlay must see both base and staged inbound edges.
 	ibOverlay, _ := gtx.InboundNeighborsOverlay(tgt)
@@ -210,7 +211,7 @@ func TestE5_InboundHybridPath(t *testing.T) {
 	}
 	t.Logf("Phase 2: inbound overlay includes base + staged sources ✓")
 
-	epoch.Rollback(context.Background())
+	testutil.CheckError(t, epoch.Rollback(context.Background()))
 	t.Log("✅ test D: inbound hybrid path")
 }
 
@@ -220,12 +221,12 @@ func TestE5_InboundHybridPath(t *testing.T) {
 
 func TestE5_ProvisionalNodeIdentity(t *testing.T) {
 	db, _ := Open(WithStoragePath(t.TempDir() + "/e5_provisional.libravdb"))
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	gr, _ := NewGraph(GraphConfig{})
 	defer gr.Close()
 	col, _ := db.CreateCollection(context.Background(), "docs", WithDimension(3), WithGraph(gr))
-	col.Insert(context.Background(), "Existing", []float32{1, 0, 0}, nil)
+	testutil.CheckError(t, col.Insert(context.Background(), "Existing", []float32{1, 0, 0}, nil))
 
 	graph.RegisterEdgeKind("KNOWS", 10)
 
@@ -297,15 +298,15 @@ func TestE5_ProvisionalNodeIdentity(t *testing.T) {
 
 func TestE5_HNSWGuard(t *testing.T) {
 	db, _ := Open(WithStoragePath(t.TempDir() + "/e5_hnsw_guard.libravdb"))
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	gr, _ := NewGraph(GraphConfig{})
 	defer gr.Close()
 	col, _ := db.CreateCollection(context.Background(), "docs", WithDimension(3), WithGraph(gr))
-	col.Insert(context.Background(), "A", []float32{1, 0, 0}, nil)
+	testutil.CheckError(t, col.Insert(context.Background(), "A", []float32{1, 0, 0}, nil))
 
 	epoch, _ := db.BeginEpochTx(context.Background())
-	defer epoch.Rollback(context.Background())
+	defer func() { testutil.CheckError(t, epoch.Rollback(context.Background())) }()
 
 	// Execute a vector query inside the epoch. It must use exact scoring, not HNSW.
 	results, err := epoch.Query(context.Background(),
@@ -332,15 +333,15 @@ func TestE5_HNSWGuard(t *testing.T) {
 
 func TestE5_ASOFGuard(t *testing.T) {
 	db, _ := Open(WithStoragePath(t.TempDir() + "/e5_asof_guard.libravdb"))
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	gr, _ := NewGraph(GraphConfig{})
 	defer gr.Close()
 	col, _ := db.CreateCollection(context.Background(), "docs", WithDimension(3), WithGraph(gr))
-	col.Insert(context.Background(), "A", []float32{1, 0, 0}, nil)
+	testutil.CheckError(t, col.Insert(context.Background(), "A", []float32{1, 0, 0}, nil))
 
 	epoch, _ := db.BeginEpochTx(context.Background())
-	defer epoch.Rollback(context.Background())
+	defer func() { testutil.CheckError(t, epoch.Rollback(context.Background())) }()
 
 	// AS OF TIMESTAMP inside epoch must be rejected.
 	_, err := epoch.Query(context.Background(),
@@ -358,13 +359,13 @@ func TestE5_ASOFGuard(t *testing.T) {
 
 func TestE5_StagedMultiHop(t *testing.T) {
 	db, _ := Open(WithStoragePath(t.TempDir() + "/e5_multihop.libravdb"))
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	gr, _ := NewGraph(GraphConfig{})
 	defer gr.Close()
 	col, _ := db.CreateCollection(context.Background(), "docs", WithDimension(3), WithGraph(gr))
-	col.Insert(context.Background(), "A", []float32{1, 0, 0}, nil)
-	col.Insert(context.Background(), "B", []float32{2, 0, 0}, nil)
+	testutil.CheckError(t, col.Insert(context.Background(), "A", []float32{1, 0, 0}, nil))
+	testutil.CheckError(t, col.Insert(context.Background(), "B", []float32{2, 0, 0}, nil))
 	a, _ := db.GetNodeID(context.Background(), "docs", "A")
 	b, _ := db.GetNodeID(context.Background(), "docs", "B")
 
@@ -372,7 +373,7 @@ func TestE5_StagedMultiHop(t *testing.T) {
 
 	// Commit A→B as baseline BEFORE creating the epoch so it's visible at S0.
 	txn := gr.BeginTxn()
-	txn.AddEdge(a, b, 1.0, 1)
+	testutil.CheckError(t, txn.AddEdge(a, b, 1.0, 1))
 	if err := txn.Commit(context.Background()); err != nil {
 		t.Fatalf("commit A→B: %v", err)
 	}
@@ -432,7 +433,7 @@ func TestE5_StagedMultiHop(t *testing.T) {
 	}
 	t.Logf("Phase 1: 3-hop path A→B→C→D traversable in epoch ✓")
 
-	epoch.Rollback(context.Background())
+	testutil.CheckError(t, epoch.Rollback(context.Background()))
 
 	// After rollback: only A→B should exist in live graph.
 	liveA, _ := gr.Neighbors(a)

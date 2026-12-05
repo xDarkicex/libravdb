@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/xDarkicex/libravdb/internal/graph"
+	"github.com/xDarkicex/libravdb/internal/testutil"
 )
 
 // TestSQLInsertGraphEdge_EpochStageAndRollback verifies that
@@ -15,7 +16,7 @@ func TestSQLInsertGraphEdge_EpochStageAndRollback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	gr, _ := NewGraph(GraphConfig{})
 	defer gr.Close()
@@ -28,8 +29,8 @@ func TestSQLInsertGraphEdge_EpochStageAndRollback(t *testing.T) {
 	graph.RegisterEdgeKind("CAUSES", 50)
 
 	// Insert records so we have node IDs to reference.
-	col.Insert(context.Background(), "Hypothesis_A", []float32{1, 0, 0}, nil)
-	col.Insert(context.Background(), "Server_Crash", []float32{0, 0, 1}, nil)
+	testutil.CheckError(t, col.Insert(context.Background(), "Hypothesis_A", []float32{1, 0, 0}, nil))
+	testutil.CheckError(t, col.Insert(context.Background(), "Server_Crash", []float32{0, 0, 1}, nil))
 	a, _ := db.GetNodeID(context.Background(), "docs", "Hypothesis_A")
 
 	// Verify no edge exists yet.
@@ -88,7 +89,7 @@ func TestSQLInsertGraphEdge_DirectCommit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	gr, _ := NewGraph(GraphConfig{})
 	defer gr.Close()
@@ -99,8 +100,8 @@ func TestSQLInsertGraphEdge_DirectCommit(t *testing.T) {
 
 	graph.RegisterEdgeKind("CAUSES", 50)
 
-	col.Insert(context.Background(), "Hypothesis_A", []float32{1, 0, 0}, nil)
-	col.Insert(context.Background(), "Server_Crash", []float32{0, 0, 1}, nil)
+	testutil.CheckError(t, col.Insert(context.Background(), "Hypothesis_A", []float32{1, 0, 0}, nil))
+	testutil.CheckError(t, col.Insert(context.Background(), "Server_Crash", []float32{0, 0, 1}, nil))
 	a, _ := db.GetNodeID(context.Background(), "docs", "Hypothesis_A")
 
 	// Insert edge via SQL outside any epoch.
@@ -126,7 +127,7 @@ func TestSQLInsertGraphEdge_BadKindName(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	gr, _ := NewGraph(GraphConfig{})
 	_, err = db.CreateCollection(context.Background(), "docs", WithDimension(3), WithGraph(gr))
@@ -147,7 +148,7 @@ func TestSQLInsertGraphEdge_Properties(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Drop(ctx)
+	defer func() { testutil.CheckError(t, db.Drop(ctx)) }()
 	gr, err := NewGraph(GraphConfig{})
 	if err != nil {
 		t.Fatal(err)
@@ -184,7 +185,7 @@ func TestSQLInsertGraphEdge_NonexistentNode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	gr, _ := NewGraph(GraphConfig{})
 	_, err = db.CreateCollection(context.Background(), "docs", WithDimension(3), WithGraph(gr))

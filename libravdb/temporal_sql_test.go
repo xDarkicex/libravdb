@@ -8,6 +8,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/xDarkicex/libravdb/internal/testutil"
 )
 
 // TestTemporalSQL_AsOfTimestamp verifies the full AS OF TIMESTAMP pipeline:
@@ -17,7 +19,7 @@ func TestTemporalSQL_AsOfTimestamp(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	gr, err := NewGraph(GraphConfig{})
 	if err != nil {
@@ -45,8 +47,8 @@ func TestTemporalSQL_AsOfTimestamp(t *testing.T) {
 	c1Node, _ := db.GetNodeID(context.Background(), "customers", "C1")
 	p1Node, _ := db.GetNodeID(context.Background(), "customers", "P1")
 	txn := gr.BeginTxn()
-	txn.AddEdge(c1Node, p1Node, 1.0, 1) // kind 1 = PURCHASED
-	txn.Commit(context.Background())
+	testutil.CheckError(t, txn.AddEdge(c1Node, p1Node, 1.0, 1)) // kind 1 = PURCHASED
+	testutil.CheckError(t, txn.Commit(context.Background()))
 	time.Sleep(50 * time.Millisecond)       // let batch flusher run
 	t1 := time.Now().UTC().Add(time.Second) // well after the commit
 
@@ -60,8 +62,8 @@ func TestTemporalSQL_AsOfTimestamp(t *testing.T) {
 
 	// T3: Remove edge.
 	txn2 := gr.BeginTxn()
-	txn2.RemoveEdge(c1Node, p1Node, 1)
-	txn2.Commit(context.Background())
+	testutil.CheckError(t, txn2.RemoveEdge(c1Node, p1Node, 1))
+	testutil.CheckError(t, txn2.Commit(context.Background()))
 	time.Sleep(20 * time.Millisecond)
 
 	// Query at T1: should see C1 with V1=[1,0,0].
@@ -86,7 +88,7 @@ func TestTemporalSQL_ErrorCases(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	// AS OF TIMESTAMP with missing timestamp literal
 	_, err = db.Query(context.Background(), "SELECT * FROM c AS OF TIMESTAMP")
@@ -102,7 +104,7 @@ func TestTemporalSQL_ErrorCases(t *testing.T) {
 
 	// AS OF TIMESTAMP before any commit
 	col, _ := db.CreateCollection(context.Background(), "c", WithDimension(3))
-	col.Insert(context.Background(), "r1", []float32{1, 0, 0}, nil)
+	testutil.CheckError(t, col.Insert(context.Background(), "r1", []float32{1, 0, 0}, nil))
 	_, err = db.Query(context.Background(), "SELECT * FROM c AS OF TIMESTAMP '2020-01-01T00:00:00Z'")
 	if err == nil {
 		t.Error("timestamp before first commit should error")
@@ -115,13 +117,13 @@ func TestTemporalSQL_CurrentUnaffected(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	col, err := db.CreateCollection(context.Background(), "c", WithDimension(3))
 	if err != nil {
 		t.Fatalf("CreateCollection: %v", err)
 	}
-	col.Insert(context.Background(), "r1", []float32{1, 0, 0}, nil)
+	testutil.CheckError(t, col.Insert(context.Background(), "r1", []float32{1, 0, 0}, nil))
 
 	// SELECT * works — full scan fallback for non-B-tree indexes.
 	results, err := db.Query(context.Background(), "SELECT * FROM c")
@@ -145,7 +147,7 @@ func TestTemporalSQL_CypherAndSQLConcurrentWithCompact(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(ctx)
+	defer func() { testutil.CheckError(t, db.Drop(ctx)) }()
 
 	gr, err := NewGraph(GraphConfig{})
 	if err != nil {
@@ -167,17 +169,17 @@ func TestTemporalSQL_CypherAndSQLConcurrentWithCompact(t *testing.T) {
 	}
 
 	// T1: Insert Alice, Bob, Charlie and graph edge Alice -> Bob
-	col.Insert(ctx, "u1", []float32{1, 0, 0}, map[string]interface{}{"name": "Alice", "role": "admin"})
-	col.Insert(ctx, "u2", []float32{0, 1, 0}, map[string]interface{}{"name": "Bob", "role": "dev"})
-	col.Insert(ctx, "u3", []float32{0, 0, 1}, map[string]interface{}{"name": "Charlie", "role": "dev"})
+	testutil.CheckError(t, col.Insert(ctx, "u1", []float32{1, 0, 0}, map[string]interface{}{"name": "Alice", "role": "admin"}))
+	testutil.CheckError(t, col.Insert(ctx, "u2", []float32{0, 1, 0}, map[string]interface{}{"name": "Bob", "role": "dev"}))
+	testutil.CheckError(t, col.Insert(ctx, "u3", []float32{0, 0, 1}, map[string]interface{}{"name": "Charlie", "role": "dev"}))
 	u1Node, _ := db.GetNodeID(ctx, "people", "u1")
 	u2Node, _ := db.GetNodeID(ctx, "people", "u2")
 	gr.RegisterVertexLabel(u1Node, "User")
 	gr.RegisterVertexLabel(u2Node, "User")
 
 	txn := gr.BeginTxn()
-	txn.AddEdge(u1Node, u2Node, 1.0, 1) // kind 1 = TEMPORAL_FOLLOWS
-	txn.Commit(ctx)
+	testutil.CheckError(t, txn.AddEdge(u1Node, u2Node, 1.0, 1)) // kind 1 = TEMPORAL_FOLLOWS
+	testutil.CheckError(t, txn.Commit(ctx))
 	time.Sleep(30 * time.Millisecond)
 
 	snap1, err := db.SnapshotAt(ctx, time.Now().UTC())
@@ -189,8 +191,8 @@ func TestTemporalSQL_CypherAndSQLConcurrentWithCompact(t *testing.T) {
 	snap1.Close()
 
 	// T2: Update Alice and Bob
-	col.Update(ctx, "u1", []float32{2, 0, 0}, map[string]interface{}{"name": "Alice", "role": "lead"})
-	col.Update(ctx, "u2", []float32{0, 2, 0}, map[string]interface{}{"name": "Bob", "role": "lead"})
+	testutil.CheckError(t, col.Update(ctx, "u1", []float32{2, 0, 0}, map[string]interface{}{"name": "Alice", "role": "lead"}))
+	testutil.CheckError(t, col.Update(ctx, "u2", []float32{0, 2, 0}, map[string]interface{}{"name": "Bob", "role": "lead"}))
 	time.Sleep(30 * time.Millisecond)
 
 	snap2, err := db.SnapshotAt(ctx, time.Now().UTC())

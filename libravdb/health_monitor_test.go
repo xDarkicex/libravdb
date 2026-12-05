@@ -6,6 +6,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/xDarkicex/libravdb/internal/testutil"
 )
 
 // TestHealthMonitorCallbackCleanup verifies that Stop() waits for in-flight
@@ -26,8 +28,8 @@ func TestHealthMonitorCallbackCleanup(t *testing.T) {
 
 	// Track callbacks ourselves so the test knows when they finish.
 	// The monitor's internal WaitGroup tracks goroutine completion.
-	wg.Add(1)                      // expect at least one callback during the run
-	hm.Start(context.Background()) // nil context triggers immediate status check via performHealthCheck
+	wg.Add(1)                                              // expect at least one callback during the run
+	testutil.CheckError(t, hm.Start(context.Background())) // nil context triggers immediate status check via performHealthCheck
 
 	// Wait for the initial callback to be scheduled.
 	time.Sleep(100 * time.Millisecond)

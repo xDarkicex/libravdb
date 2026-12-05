@@ -116,8 +116,8 @@ func (db *Database) BeginEpochTxAt(ctx context.Context, t time.Time) (*EpochTx, 
 	}
 	snap, err := db.SnapshotAt(ctx, t)
 	if err != nil {
-		tx.Rollback(ctx)
-		return nil, fmt.Errorf("resolve snapshot at %v: %w", t, err)
+		rollbackErr := tx.Rollback(ctx)
+		return nil, errors.Join(fmt.Errorf("resolve snapshot at %v: %w", t, err), rollbackErr)
 	}
 	return &EpochTx{
 		db:               db,
@@ -295,13 +295,6 @@ func (e *EpochTx) ReleaseSavepoint(name string) error {
 	}
 	e.savepoints = e.savepoints[:len(e.savepoints)-1]
 	return nil
-}
-
-// numSavepoints returns the number of active savepoints.
-func (e *EpochTx) numSavepoints() int {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return len(e.savepoints)
 }
 
 func (e *EpochTx) Context(ctx context.Context) context.Context {

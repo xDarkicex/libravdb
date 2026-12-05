@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/xDarkicex/libravdb/internal/graph"
+	"github.com/xDarkicex/libravdb/internal/testutil"
 )
 
 // =============================================================================
@@ -15,12 +16,12 @@ import (
 
 func TestSession_FullMarketingFlow_Rollback(t *testing.T) {
 	db, _ := Open(WithStoragePath(t.TempDir() + "/session_flow_rollback.libravdb"))
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	gr, _ := NewGraph(GraphConfig{})
 	defer gr.Close()
 	col, _ := db.CreateCollection(context.Background(), "documents", WithDimension(3), WithGraph(gr))
-	col.Insert(context.Background(), "Server_Crash", []float32{1, 0, 0}, nil)
+	testutil.CheckError(t, col.Insert(context.Background(), "Server_Crash", []float32{1, 0, 0}, nil))
 	graph.RegisterEdgeKind("CAUSES", 50)
 
 	s, _ := db.NewSQLSession(context.Background())
@@ -107,15 +108,15 @@ func TestSession_FullMarketingFlow_CommitReopen(t *testing.T) {
 		gr, _ := NewGraph(GraphConfig{})
 		defer gr.Close()
 		col, _ := db.CreateCollection(context.Background(), "documents", WithDimension(3), WithGraph(gr))
-		col.Insert(context.Background(), "Server_Crash", []float32{1, 0, 0}, nil)
+		testutil.CheckError(t, col.Insert(context.Background(), "Server_Crash", []float32{1, 0, 0}, nil))
 		graph.RegisterEdgeKind("CAUSES", 50)
 
 		s, _ := db.NewSQLSession(context.Background())
 		defer s.Close()
 
-		s.Exec("BEGIN EPOCH TRANSACTION")
-		s.ExecWithParams("INSERT INTO documents (id, embedding) VALUES ('Hypothesis_A', '[1,0,0]')", nil)
-		s.Exec("INSERT INTO GRAPH_EDGES VALUES ('Hypothesis_A', 'CAUSES', 'Server_Crash')")
+		testutil.CheckError(t, s.Exec("BEGIN EPOCH TRANSACTION"))
+		testutil.CheckError(t, s.ExecWithParams("INSERT INTO documents (id, embedding) VALUES ('Hypothesis_A', '[1,0,0]')", nil))
+		testutil.CheckError(t, s.Exec("INSERT INTO GRAPH_EDGES VALUES ('Hypothesis_A', 'CAUSES', 'Server_Crash')"))
 
 		// Verify inside session via VECTOR_DISTANCE query.
 		results, _ := s.QueryWithParams(
@@ -189,20 +190,20 @@ func TestSession_FullMarketingFlow_CommitReopen(t *testing.T) {
 
 func TestSession_TwoSessionIsolation(t *testing.T) {
 	db, _ := Open(WithStoragePath(t.TempDir() + "/session_isolation.libravdb"))
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	gr, _ := NewGraph(GraphConfig{})
 	defer gr.Close()
 	col, _ := db.CreateCollection(context.Background(), "docs", WithDimension(3), WithGraph(gr))
-	col.Insert(context.Background(), "Target", []float32{1, 0, 0}, nil)
+	testutil.CheckError(t, col.Insert(context.Background(), "Target", []float32{1, 0, 0}, nil))
 	graph.RegisterEdgeKind("LINKS", 1)
 
 	// Session A: begin epoch, stage data.
 	sA, _ := db.NewSQLSession(context.Background())
 	defer sA.Close()
-	sA.Exec("BEGIN EPOCH TRANSACTION")
-	sA.ExecWithParams("INSERT INTO docs (id, embedding) VALUES ('StagedA', '[1,0,0]')", nil)
-	sA.Exec("INSERT INTO GRAPH_EDGES VALUES ('StagedA', 'LINKS', 'Target')")
+	testutil.CheckError(t, sA.Exec("BEGIN EPOCH TRANSACTION"))
+	testutil.CheckError(t, sA.ExecWithParams("INSERT INTO docs (id, embedding) VALUES ('StagedA', '[1,0,0]')", nil))
+	testutil.CheckError(t, sA.Exec("INSERT INTO GRAPH_EDGES VALUES ('StagedA', 'LINKS', 'Target')"))
 
 	// Session A sees its staged data via VECTOR_DISTANCE query.
 	resultsA, _ := sA.QueryWithParams(
@@ -233,7 +234,7 @@ func TestSession_TwoSessionIsolation(t *testing.T) {
 	t.Logf("Phase 1: Session B cannot see StagedA ✓")
 
 	// A commits.
-	sA.Exec("COMMIT")
+	testutil.CheckError(t, sA.Exec("COMMIT"))
 
 	// B can now see it in a fresh query.
 	resultsB2, _ := sB.QueryWithParams(
@@ -257,18 +258,18 @@ func TestSession_TwoSessionIsolation(t *testing.T) {
 
 func TestSession_ParameterPropagation(t *testing.T) {
 	db, _ := Open(WithStoragePath(t.TempDir() + "/session_params.libravdb"))
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	gr, _ := NewGraph(GraphConfig{})
 	defer gr.Close()
 	col, _ := db.CreateCollection(context.Background(), "docs", WithDimension(3), WithGraph(gr))
-	col.Insert(context.Background(), "A", []float32{1, 0, 0}, nil)
-	col.Insert(context.Background(), "B", []float32{0, 1, 0}, nil)
+	testutil.CheckError(t, col.Insert(context.Background(), "A", []float32{1, 0, 0}, nil))
+	testutil.CheckError(t, col.Insert(context.Background(), "B", []float32{0, 1, 0}, nil))
 
 	s, _ := db.NewSQLSession(context.Background())
 	defer s.Close()
 
-	s.Exec("BEGIN EPOCH TRANSACTION")
+	testutil.CheckError(t, s.Exec("BEGIN EPOCH TRANSACTION"))
 
 	// Query with parameterized vector.
 	results, err := s.QueryWithParams(
@@ -282,7 +283,7 @@ func TestSession_ParameterPropagation(t *testing.T) {
 	}
 	t.Logf("Phase 1: parameterized vector query returns '%s' ✓", results.Results[0].ID)
 
-	s.Exec("ROLLBACK")
+	testutil.CheckError(t, s.Exec("ROLLBACK"))
 	t.Log("✅ test E: parameter propagation in epoch session")
 }
 
@@ -292,11 +293,14 @@ func TestSession_ParameterPropagation(t *testing.T) {
 
 func TestSession_StateMachineErrors(t *testing.T) {
 	db, _ := Open(WithStoragePath(t.TempDir() + "/session_errors.libravdb"))
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	gr, _ := NewGraph(GraphConfig{})
 	defer gr.Close()
-	db.CreateCollection(context.Background(), "docs", WithDimension(3), WithGraph(gr))
+	testutil.CheckError(t, func() error {
+		_, err := db.CreateCollection(context.Background(), "docs", WithDimension(3), WithGraph(gr))
+		return err
+	}())
 
 	s, _ := db.NewSQLSession(context.Background())
 
@@ -315,7 +319,7 @@ func TestSession_StateMachineErrors(t *testing.T) {
 	t.Logf("ROLLBACK without epoch rejected ✓")
 
 	// BEGIN EPOCH works.
-	s.Exec("BEGIN EPOCH TRANSACTION")
+	testutil.CheckError(t, s.Exec("BEGIN EPOCH TRANSACTION"))
 
 	// Nested BEGIN EPOCH must fail.
 	err = s.Exec("BEGIN EPOCH")
@@ -324,7 +328,7 @@ func TestSession_StateMachineErrors(t *testing.T) {
 	}
 	t.Logf("nested BEGIN rejected ✓")
 
-	s.Exec("ROLLBACK")
+	testutil.CheckError(t, s.Exec("ROLLBACK"))
 
 	// Close.
 	s.Close()
@@ -349,20 +353,20 @@ func TestSession_StateMachineErrors(t *testing.T) {
 
 func TestSession_CloseRollsBackEpoch(t *testing.T) {
 	db, _ := Open(WithStoragePath(t.TempDir() + "/session_close_rollback.libravdb"))
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	gr, _ := NewGraph(GraphConfig{})
 	defer gr.Close()
 	col, _ := db.CreateCollection(context.Background(), "docs", WithDimension(3), WithGraph(gr))
-	col.Insert(context.Background(), "Existing", []float32{1, 0, 0}, nil)
+	testutil.CheckError(t, col.Insert(context.Background(), "Existing", []float32{1, 0, 0}, nil))
 
 	// Capture pre-session state.
 	recCount := 0
-	col.Iterate(context.Background(), func(rec Record) error { recCount++; return nil })
+	testutil.CheckError(t, col.Iterate(context.Background(), func(rec Record) error { recCount++; return nil }))
 
 	s, _ := db.NewSQLSession(context.Background())
-	s.Exec("BEGIN EPOCH TRANSACTION")
-	s.ExecWithParams("INSERT INTO docs (id, embedding) VALUES ('Staged', '[0,1,0]')", nil)
+	testutil.CheckError(t, s.Exec("BEGIN EPOCH TRANSACTION"))
+	testutil.CheckError(t, s.ExecWithParams("INSERT INTO docs (id, embedding) VALUES ('Staged', '[0,1,0]')", nil))
 
 	// Close without explicit ROLLBACK.
 	if err := s.Close(); err != nil {
@@ -371,7 +375,7 @@ func TestSession_CloseRollsBackEpoch(t *testing.T) {
 
 	// Verify no record leaked.
 	postCount := 0
-	col.Iterate(context.Background(), func(rec Record) error { postCount++; return nil })
+	testutil.CheckError(t, col.Iterate(context.Background(), func(rec Record) error { postCount++; return nil }))
 	if postCount != recCount {
 		t.Fatalf("record leak: before=%d, after=%d", recCount, postCount)
 	}
@@ -385,12 +389,12 @@ func TestSession_CloseRollsBackEpoch(t *testing.T) {
 
 func TestSession_ConcurrentRaceSafety(t *testing.T) {
 	db, _ := Open(WithStoragePath(t.TempDir() + "/session_race.libravdb"))
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	gr, _ := NewGraph(GraphConfig{})
 	defer gr.Close()
 	col, _ := db.CreateCollection(context.Background(), "docs", WithDimension(3), WithGraph(gr))
-	col.Insert(context.Background(), "Base", []float32{1, 0, 0}, nil)
+	testutil.CheckError(t, col.Insert(context.Background(), "Base", []float32{1, 0, 0}, nil))
 	graph.RegisterEdgeKind("LINKS", 1)
 
 	var wg sync.WaitGroup
@@ -401,10 +405,10 @@ func TestSession_ConcurrentRaceSafety(t *testing.T) {
 		defer wg.Done()
 		for i := 0; i < 20; i++ {
 			s, _ := db.NewSQLSession(context.Background())
-			s.Exec("BEGIN EPOCH TRANSACTION")
-			s.ExecWithParams("INSERT INTO docs (id, embedding) VALUES ('Staged_A', '[1,1,1]')", nil)
-			s.Exec("INSERT INTO GRAPH_EDGES VALUES ('Staged_A', 'LINKS', 'Base')")
-			s.Exec("ROLLBACK")
+			testutil.CheckError(t, s.Exec("BEGIN EPOCH TRANSACTION"))
+			testutil.CheckError(t, s.ExecWithParams("INSERT INTO docs (id, embedding) VALUES ('Staged_A', '[1,1,1]')", nil))
+			testutil.CheckError(t, s.Exec("INSERT INTO GRAPH_EDGES VALUES ('Staged_A', 'LINKS', 'Base')"))
+			testutil.CheckError(t, s.Exec("ROLLBACK"))
 			s.Close()
 		}
 	}()

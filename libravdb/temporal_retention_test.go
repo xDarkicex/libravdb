@@ -8,6 +8,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/xDarkicex/libravdb/internal/testutil"
 )
 
 // TestTemporalRetention_CompactRecordHistory prunes old record versions
@@ -17,7 +19,7 @@ func TestTemporalRetention_CompactRecordHistory(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	col, err := db.CreateCollection(context.Background(), "c", WithDimension(3))
 	if err != nil {
@@ -25,14 +27,14 @@ func TestTemporalRetention_CompactRecordHistory(t *testing.T) {
 	}
 
 	// T1: Insert V1=[1,0,0].
-	col.Insert(context.Background(), "r1", []float32{1, 0, 0}, nil)
+	testutil.CheckError(t, col.Insert(context.Background(), "r1", []float32{1, 0, 0}, nil))
 	time.Sleep(20 * time.Millisecond)
 	snap1, _ := db.SnapshotAt(context.Background(), time.Now().UTC().Add(time.Second))
 	lsn1 := snap1.LSN
 	snap1.Close()
 
 	// T2: Update to V2=[2,0,0].
-	col.Update(context.Background(), "r1", []float32{2, 0, 0}, nil)
+	testutil.CheckError(t, col.Update(context.Background(), "r1", []float32{2, 0, 0}, nil))
 	time.Sleep(20 * time.Millisecond)
 	snap2, _ := db.SnapshotAt(context.Background(), time.Now().UTC().Add(time.Second))
 	lsn2 := snap2.LSN
@@ -68,13 +70,13 @@ func TestTemporalRetention_ExpiredSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	col, err := db.CreateCollection(context.Background(), "c", WithDimension(3))
 	if err != nil {
 		t.Fatalf("CreateCollection: %v", err)
 	}
-	col.Insert(context.Background(), "r1", []float32{1, 0, 0}, nil)
+	testutil.CheckError(t, col.Insert(context.Background(), "r1", []float32{1, 0, 0}, nil))
 	time.Sleep(20 * time.Millisecond)
 
 	// Query at a time before the first commit.
@@ -90,13 +92,13 @@ func TestTemporalRetention_SnapshotPin(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	col, err := db.CreateCollection(context.Background(), "c", WithDimension(3))
 	if err != nil {
 		t.Fatalf("CreateCollection: %v", err)
 	}
-	col.Insert(context.Background(), "r1", []float32{1, 0, 0}, nil)
+	testutil.CheckError(t, col.Insert(context.Background(), "r1", []float32{1, 0, 0}, nil))
 	time.Sleep(20 * time.Millisecond)
 
 	// Pin a snapshot at T1.
@@ -108,7 +110,7 @@ func TestTemporalRetention_SnapshotPin(t *testing.T) {
 
 	// Update record so there is a newer version.
 	time.Sleep(20 * time.Millisecond)
-	col.Update(context.Background(), "r1", []float32{2, 0, 0}, nil)
+	testutil.CheckError(t, col.Update(context.Background(), "r1", []float32{2, 0, 0}, nil))
 	time.Sleep(20 * time.Millisecond)
 
 	// Compact — should respect the pin and NOT compact past pinnedLSN.
@@ -151,16 +153,17 @@ func TestTemporalRetention_ReopenAfterCompact(t *testing.T) {
 		t.Fatalf("Open: %v", err)
 	}
 	col, _ := db.CreateCollection(context.Background(), "c", WithDimension(3))
-	col.Insert(context.Background(), "r1", []float32{1, 0, 0}, nil)
+	testutil.CheckError(t, col.Insert(context.Background(), "r1", []float32{1, 0, 0}, nil))
 	time.Sleep(20 * time.Millisecond)
-	col.Update(context.Background(), "r1", []float32{2, 0, 0}, nil)
+	testutil.CheckError(t, col.Update(context.Background(), "r1", []float32{2, 0, 0}, nil))
 	time.Sleep(20 * time.Millisecond)
 	snap, _ := db.SnapshotAt(context.Background(), time.Now().UTC().Add(time.Second))
 	lsn := snap.LSN
 	snap.Close()
 
 	// Compact and close.
-	db.CompactHistory(context.Background())
+	_, compactErr := db.CompactHistory(context.Background())
+	testutil.CheckError(t, compactErr)
 	db.Close()
 
 	// Reopen and verify.
@@ -168,7 +171,7 @@ func TestTemporalRetention_ReopenAfterCompact(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Reopen: %v", err)
 	}
-	defer db2.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db2.Drop(context.Background())) }()
 	col2, _ := db2.GetCollection("c")
 	rec, err := col2.GetAtLSN(context.Background(), "r1", lsn)
 	if err != nil {
@@ -185,7 +188,7 @@ func TestTemporalRetention_DefaultConservative(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	// Default config: no retention pruning.
 	if db.config.Temporal.RetainDuration != 0 {
@@ -206,7 +209,7 @@ func TestTemporalRetention_ConcurrentCompactAndSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Drop(context.Background())
+	defer func() { testutil.CheckError(t, db.Drop(context.Background())) }()
 
 	col, err := db.CreateCollection(context.Background(), "concurrent_test", WithDimension(3))
 	if err != nil {
@@ -215,13 +218,13 @@ func TestTemporalRetention_ConcurrentCompactAndSnapshot(t *testing.T) {
 
 	// Insert and update across time so there are multiple historical versions and commit LSNs.
 	for i := 0; i < 30; i++ {
-		col.Insert(context.Background(), fmt.Sprintf("r_%d", i), []float32{float32(i), 0, 0}, nil)
+		testutil.CheckError(t, col.Insert(context.Background(), fmt.Sprintf("r_%d", i), []float32{float32(i), 0, 0}, nil))
 		if i%5 == 0 {
 			time.Sleep(2 * time.Millisecond)
 		}
 	}
 	for i := 0; i < 30; i++ {
-		col.Update(context.Background(), fmt.Sprintf("r_%d", i), []float32{float32(i * 10), 0, 0}, nil)
+		testutil.CheckError(t, col.Update(context.Background(), fmt.Sprintf("r_%d", i), []float32{float32(i * 10), 0, 0}, nil))
 		if i%5 == 0 {
 			time.Sleep(2 * time.Millisecond)
 		}
