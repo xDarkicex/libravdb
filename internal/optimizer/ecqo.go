@@ -816,18 +816,17 @@ func (o *Optimizer) optimize(doc *parser.QueryDoc, src []byte, legacyParams map[
 						if inline.PredicateError != "" {
 							plan.PredicateError = inline.PredicateError
 						}
-						if n == 0 {
+						switch n {
+						case 0:
 							gjp.SourcePredicates = append(gjp.SourcePredicates, inline.Predicates...)
-						} else if n == mp.PathNodesCount-1 {
+						case mp.PathNodesCount - 1:
 							gjp.TerminalPredicates = append(gjp.TerminalPredicates, inline.Predicates...)
 						}
 					}
-					if n == 0 {
+					switch n {
+					case 0:
 						gjp.SeedLabels = labels
-						if len(labels) > 0 {
-							gjp.LeftAlias = gjp.LeftAlias
-						}
-					} else if n == mp.PathNodesCount-1 {
+					case mp.PathNodesCount - 1:
 						gjp.TerminalLabels = labels
 						if len(labels) > 0 {
 							gjp.TerminalLabel = labels[0]
@@ -964,9 +963,10 @@ func (o *Optimizer) optimize(doc *parser.QueryDoc, src []byte, legacyParams map[
 					gjp.TerminalAlias = string(src[v.Alias:v.AliasEnd])
 				}
 				if len(labels) > 0 {
-					if i == 0 {
+					switch i {
+					case 0:
 						gjp.SeedLabels = labels
-					} else if i == mp.PathNodesCount-1 {
+					case mp.PathNodesCount - 1:
 						gjp.TerminalLabels = labels
 						gjp.TerminalLabel = labels[0]
 					}
@@ -977,9 +977,10 @@ func (o *Optimizer) optimize(doc *parser.QueryDoc, src []byte, legacyParams map[
 					if inline.PredicateError != "" {
 						plan.PredicateError = inline.PredicateError
 					}
-					if i == 0 {
+					switch i {
+					case 0:
 						gjp.SourcePredicates = append(gjp.SourcePredicates, inline.Predicates...)
-					} else if i == mp.PathNodesCount-1 {
+					case mp.PathNodesCount - 1:
 						gjp.TerminalPredicates = append(gjp.TerminalPredicates, inline.Predicates...)
 					}
 				}
@@ -1289,7 +1290,8 @@ func (o *Optimizer) optimize(doc *parser.QueryDoc, src []byte, legacyParams map[
 	// HAVING clause
 	if stmt.HavingExpr.Kind == parser.NodeKindBinaryExpr {
 		be := &doc.BinaryExprs[stmt.HavingExpr.ID]
-		if be.Left.Kind == parser.NodeKindAggregateExpr {
+		switch be.Left.Kind {
+		case parser.NodeKindAggregateExpr:
 			ae := &doc.AggregateExprs[be.Left.ID]
 			plan.HavingAggregate = true
 			plan.HavingAggregateFunc = uint8(ae.Func)
@@ -1298,20 +1300,22 @@ func (o *Optimizer) optimize(doc *parser.QueryDoc, src []byte, legacyParams map[
 				plan.HavingAggregateColumn = string(src[id.Start:id.End])
 			}
 			plan.HavingOp = be.Operator
-			if be.Right.Kind == parser.NodeKindNumber {
+			switch be.Right.Kind {
+			case parser.NodeKindNumber:
 				num := &doc.Numbers[be.Right.ID]
 				plan.HavingValue = src[num.Start:num.End]
-			} else if be.Right.Kind == parser.NodeKindString {
+			case parser.NodeKindString:
 				sl := &doc.Strings[be.Right.ID]
 				plan.HavingValue = decodeSQLStringLiteral(src, *sl)
 			}
-		} else if be.Left.Kind == parser.NodeKindIdentifier {
+		case parser.NodeKindIdentifier:
 			id := &doc.Identifiers[be.Left.ID]
 			plan.HavingExpr = string(src[id.Start:id.End])
 			plan.HavingOp = be.Operator
-			if be.Right.Kind == parser.NodeKindNumber {
+			switch be.Right.Kind {
+			case parser.NodeKindNumber:
 				plan.HavingValue = src[doc.Numbers[be.Right.ID].Start:doc.Numbers[be.Right.ID].End]
-			} else if be.Right.Kind == parser.NodeKindString {
+			case parser.NodeKindString:
 				sl := &doc.Strings[be.Right.ID]
 				plan.HavingValue = decodeSQLStringLiteral(src, *sl)
 			}
@@ -1580,9 +1584,10 @@ func (o *Optimizer) lowerGraphPatternProjection(doc *parser.QueryDoc, src []byte
 				pattern.TerminalAlias = alias
 			}
 		}
-		if i == 0 {
+		switch i {
+		case 0:
 			pattern.SeedLabels = labels
-		} else if i == mp.PathNodesCount-1 {
+		case mp.PathNodesCount - 1:
 			pattern.TerminalLabels = labels
 		}
 	}
@@ -1599,13 +1604,14 @@ func (o *Optimizer) lowerGraphPatternProjection(doc *parser.QueryDoc, src []byte
 		}
 		pattern.Predicates = append(pattern.Predicates, predicatePlan.Predicates...)
 	}
-	if pc.Projection.Kind == parser.NodeKindIdentifier {
+	switch pc.Projection.Kind {
+	case parser.NodeKindIdentifier:
 		id := &doc.Identifiers[pc.Projection.ID]
 		pattern.ProjectionName = string(src[id.Start:id.End])
 		if id.QualEnd > id.QualStart {
 			pattern.ProjectionAlias = string(src[id.QualStart:id.QualEnd])
 		}
-	} else if pc.Projection.Kind == parser.NodeKindMatchPath {
+	case parser.NodeKindMatchPath:
 		pattern.ProjectionName = pattern.TerminalAlias
 	}
 	return pattern, nil
@@ -1639,9 +1645,10 @@ func (o *Optimizer) lowerShortestPathProjection(doc *parser.QueryDoc, src []byte
 				pattern.TerminalAlias = alias
 			}
 		}
-		if i == 0 {
+		switch i {
+		case 0:
 			pattern.SeedLabels = labels
-		} else if i == mp.PathNodesCount-1 {
+		case mp.PathNodesCount - 1:
 			pattern.TerminalLabels = labels
 		}
 	}

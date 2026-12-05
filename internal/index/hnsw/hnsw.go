@@ -620,50 +620,6 @@ func (h *Index) insertSingleMetadata(ctx context.Context, entry *VectorEntry) (*
 
 const SentinelNodeID uint32 = 0xFFFFFFFF
 
-func (h *Index) newNodeArrays(level int, baseM int) (links, backlinks [MaxLevel]*uint32) {
-	for i := 0; i <= level; i++ {
-		capacity := levelMaxLinks(baseM, i)
-		slack := capacity / 4
-		if slack < 4 {
-			slack = 4
-		}
-		maxCapacity := capacity + slack
-
-		// Allocate Links
-		var slotL, slotB []byte
-		var err error
-		if i == 0 {
-			slotL, err = h.link0SFL.Allocate()
-			if err == nil {
-				slotB, err = h.link0SFL.Allocate()
-			}
-		} else {
-			slotL, err = h.linkSFL.Allocate()
-			if err == nil {
-				slotB, err = h.linkSFL.Allocate()
-			}
-		}
-		if err != nil {
-			panic(fmt.Sprintf("hnsw: failed to allocate links/backlinks: %v", err))
-		}
-
-		ptrL := (*uint32)(unsafe.Pointer(&slotL[SFLMetadataOverhead]))
-		ptrB := (*uint32)(unsafe.Pointer(&slotB[SFLMetadataOverhead]))
-
-		// Initialize with SentinelNodeID
-		sliceL := unsafe.Slice(ptrL, maxCapacity)
-		sliceB := unsafe.Slice(ptrB, maxCapacity)
-		for j := 0; j < maxCapacity; j++ {
-			sliceL[j] = SentinelNodeID
-			sliceB[j] = SentinelNodeID
-		}
-
-		links[i] = ptrL
-		backlinks[i] = ptrB
-	}
-	return links, backlinks
-}
-
 func inlineNodeLinkOffset() uintptr {
 	const align = uintptr(8)
 	size := uintptr(unsafe.Sizeof(Node{}))
@@ -1358,7 +1314,7 @@ func (c *Config) validate() error {
 		return fmt.Errorf("dimension must be positive")
 	}
 	if c.M <= 0 {
-		return fmt.Errorf("M must be positive")
+		return fmt.Errorf("m must be positive")
 	}
 	if c.EfConstruction <= 0 {
 		return fmt.Errorf("EfConstruction must be positive")

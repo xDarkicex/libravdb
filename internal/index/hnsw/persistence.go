@@ -447,25 +447,27 @@ func (h *Index) readConfig(reader io.Reader) error {
 		return err
 	}
 
-	// Update parameters
-	h.config.M = int(m)
-	h.config.EfConstruction = int(efConstruction)
-	h.config.EfSearch = int(efSearch)
-	// MaxLevels is not stored in config, skip
-
 	// Read dimension
 	var dimension uint32
 	if err := binary.Read(reader, binary.LittleEndian, &dimension); err != nil {
 		return err
 	}
-	h.config.Dimension = int(dimension)
-
 	// Read metric type
 	var metric uint32
 	if err := binary.Read(reader, binary.LittleEndian, &metric); err != nil {
 		return err
 	}
-	h.config.Metric = util.DistanceMetric(metric)
+	if int(m) != h.config.M {
+		return fmt.Errorf("persisted M %d differs from configured M %d", m, h.config.M)
+	}
+	if int(dimension) != h.config.Dimension {
+		return fmt.Errorf("persisted dimension %d differs from configured dimension %d", dimension, h.config.Dimension)
+	}
+	if util.DistanceMetric(metric) != h.config.Metric {
+		return fmt.Errorf("persisted metric %d differs from configured metric %d", metric, h.config.Metric)
+	}
+	h.config.EfConstruction = int(efConstruction)
+	h.config.EfSearch = int(efSearch)
 
 	return nil
 }
@@ -554,9 +556,17 @@ func (h *Index) readNodes(ctx context.Context, reader io.Reader) error {
 		if err := binary.Read(reader, binary.LittleEndian, &level); err != nil {
 			return err
 		}
+		if level >= MaxLevel {
+			return fmt.Errorf("node level %d exceeds maximum %d", level, MaxLevel-1)
+		}
 
-		// Create node
-		node := &Node{
+		// The segmented registry is off-heap and cannot keep Go heap nodes alive.
+		slot, err := h.nodeSFL.Allocate()
+		if err != nil {
+			return fmt.Errorf("allocate restored node: %w", err)
+		}
+		node := (*Node)(unsafe.Pointer(&slot[SFLMetadataOverhead]))
+		*node = Node{
 			Ordinal: ordinal,
 			Level:   int(level),
 			Slot:    SentinelNodeID,
@@ -564,6 +574,7 @@ func (h *Index) readNodes(ctx context.Context, reader io.Reader) error {
 		if h.rawVectorStore != nil {
 			ref, err := h.rawVectorStore.Put(vector)
 			if err != nil {
+				h.releaseUnpublishedNode(node)
 				return fmt.Errorf("failed to restore raw vector into store: %w", err)
 			}
 			node.Slot = ref.Slot
@@ -626,7 +637,7 @@ func (h *Index) readLinks(ctx context.Context, reader io.Reader) error {
 
 		// Initialize links for this node. Allocate from SFL (not Go heap)
 		// so freeNodeLinks can safely deallocate them during Delete.
-		node.Links, node.Backlinks = h.newNodeArrays(node.Level, h.config.M)
+		h.initNodeArrays(node, node.Level, h.config.M)
 		for j := uint32(0); j < levelCount; j++ {
 			var level uint32
 			if err := binary.Read(reader, binary.LittleEndian, &level); err != nil {

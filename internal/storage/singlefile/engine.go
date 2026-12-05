@@ -722,7 +722,7 @@ type Option func(*Engine) error
 func WithReverseDirectoryLimit(limit int) Option {
 	return func(e *Engine) error {
 		if limit <= 0 {
-			return fmt.Errorf("Reverse directory limit must be positive")
+			return fmt.Errorf("reverse directory limit must be positive")
 		}
 		e.reverseDirectoryLimit = limit
 		return nil
@@ -1147,10 +1147,8 @@ func (e *Engine) loadIndexes(chosen *metaPage) error {
 	// Validate community registry staleness
 	// If the community snapshot of the index checksum doesn't match the current index checksum,
 	// the community registry is stale and should be ignored/rebuilt lazily.
-	communitiesStale := false
-	if chosen.Magic == metaMagicV3 && chosen.CommunityIndexChecksum != chosen.IndexChecksum {
-		communitiesStale = true
-	}
+	communitiesStale := chosen.Magic == metaMagicV3 && chosen.CommunityIndexChecksum != chosen.IndexChecksum
+
 	_ = communitiesStale // TODO: pass staleness down to collections if needed, or simply don't load communities
 
 	entries, err := decodeIndexBlock(indexBlock)
@@ -2149,8 +2147,7 @@ func (e *Engine) applyCommittedFrames(
 				return fmt.Errorf("invalid ordinal reservation")
 			}
 			next := binary.LittleEndian.Uint32(record.Payload[:4])
-			name := string(record.Payload[4:])
-			if col := e.state.Collections[name]; col != nil && next > col.NextOrdinal {
+			if col := e.state.Collections[string(record.Payload[4:])]; col != nil && next > col.NextOrdinal {
 				col.NextOrdinal = next
 				if next > 0 {
 					advanceReservedOrdinal(col, next-1)
@@ -3409,6 +3406,9 @@ func (e *Engine) CreateEdgeKindDefinition(name string, kind uint8, undirected bo
 		}
 		return fmt.Errorf("edge type %q already uses kind %d", name, existing)
 	}
+	if err := checkEdgeKindAvailable(e.state.EdgeKinds, name, kind); err != nil {
+		return err
+	}
 
 	txID := e.nextTxID()
 	beginLSN := e.nextLSN()
@@ -3436,6 +3436,17 @@ func (e *Engine) CreateEdgeKindDefinition(name string, kind uint8, undirected bo
 	e.applyEdgeKindCreate(name, kind, undirected)
 	e.markDirtyLocked(written, 1)
 	return e.maybeCheckpointLocked()
+}
+
+// A graph stores only the numeric kind, so two names in one database cannot
+// share a kind without making typed traversals indistinguishable.
+func checkEdgeKindAvailable(kinds map[string]uint8, name string, kind uint8) error {
+	for existingName, existingKind := range kinds {
+		if existingKind == kind {
+			return fmt.Errorf("edge type %q cannot use kind %d: already used by %q", name, kind, existingName)
+		}
+	}
+	return nil
 }
 
 // AppendGraphEdges submits graph edge operations into the unified batch

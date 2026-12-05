@@ -943,10 +943,10 @@ func TestBatchOperations_ComprehensiveIntegration(t *testing.T) {
 	entries := make([]*VectorEntry, 25)
 	for i := 0; i < 25; i++ {
 		var entry *VectorEntry
-		switch {
-		case i%10 == 1: // Every 10th item starting at 1 has empty ID (validation error)
+		switch i % 10 {
+		case 1: // Every 10th item starting at 1 has empty ID (validation error)
 			entry = &VectorEntry{ID: "", Vector: []float32{float32(i), float32(i + 1), float32(i + 2)}}
-		case i%10 == 2: // Every 10th item starting at 2 has wrong dimension
+		case 2: // Every 10th item starting at 2 has wrong dimension
 			entry = &VectorEntry{ID: fmt.Sprintf("item_%d", i), Vector: []float32{float32(i), float32(i + 1)}}
 		default: // Valid entries
 			entry = &VectorEntry{

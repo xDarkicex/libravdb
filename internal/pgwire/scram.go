@@ -470,7 +470,7 @@ func validSASLMechanism(mechanism string) bool {
 	}
 	for i := 0; i < len(mechanism); i++ {
 		c := mechanism[i]
-		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+		if (c < 'A' || c > 'Z') && (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' {
 			return false
 		}
 	}
@@ -579,7 +579,7 @@ func parseSCRAMAttributes(message string) (map[byte]string, error) {
 			return nil, fmt.Errorf("malformed SCRAM attribute")
 		}
 		key := field[0]
-		if !((key >= 'A' && key <= 'Z') || (key >= 'a' && key <= 'z')) {
+		if (key < 'A' || key > 'Z') && (key < 'a' || key > 'z') {
 			return nil, fmt.Errorf("invalid SCRAM attribute name")
 		}
 		if _, exists := attrs[key]; exists {

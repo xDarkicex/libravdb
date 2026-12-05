@@ -234,7 +234,7 @@ func sqlLazyJSONValueFromApex(value apexjson.Value, textResult bool) (interface{
 		if textResult {
 			return string(raw), true, nil
 		}
-		if bytes.IndexAny(raw, ".eE") >= 0 {
+		if bytes.ContainsAny(raw, ".eE") {
 			parsed, err := strconv.ParseFloat(string(raw), 64)
 			if err != nil || math.IsNaN(parsed) || math.IsInf(parsed, 0) {
 				return nil, false, fmt.Errorf("invalid JSON number %q", raw)
@@ -372,7 +372,7 @@ func canonicalJSONValue(value apexjson.Value) (interface{}, bool) {
 		return value.Str(), true
 	case apexjson.TypeNumber:
 		text := value.Bytes()
-		if bytes.IndexAny(text, ".eE") >= 0 {
+		if bytes.ContainsAny(text, ".eE") {
 			f, err := strconv.ParseFloat(string(text), 64)
 			if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
 				return nil, false

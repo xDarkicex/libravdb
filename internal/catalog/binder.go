@@ -450,13 +450,14 @@ func (b *Binder) Bind(doc *parser.QueryDoc) error {
 		path := &doc.MatchPaths[pattern.MatchPath.ID]
 		for n := int32(0); n < path.PathNodesCount; n++ {
 			ref := doc.Nodes[path.PathNodesStart+n]
-			if ref.Kind == parser.NodeKindEdge {
+			switch ref.Kind {
+			case parser.NodeKindEdge:
 				edge := &doc.Edges[ref.ID]
 				if edge.AliasEnd > edge.Alias {
 					virtualQualifiers[hashIdentifier(b.src, edge.Alias, edge.AliasEnd)] = struct{}{}
 				}
 				bindMatchEdgePredicate(doc, ref)
-			} else if ref.Kind == parser.NodeKindVertex {
+			case parser.NodeKindVertex:
 				vertex := &doc.Vertexes[ref.ID]
 				if vertex.AliasEnd > vertex.Alias {
 					virtualQualifiers[hashIdentifier(b.src, vertex.Alias, vertex.AliasEnd)] = struct{}{}
@@ -472,13 +473,14 @@ func (b *Binder) Bind(doc *parser.QueryDoc) error {
 		path := &doc.MatchPaths[shortest.MatchPath.ID]
 		for n := int32(0); n < path.PathNodesCount; n++ {
 			ref := doc.Nodes[path.PathNodesStart+n]
-			if ref.Kind == parser.NodeKindEdge {
+			switch ref.Kind {
+			case parser.NodeKindEdge:
 				edge := &doc.Edges[ref.ID]
 				if edge.AliasEnd > edge.Alias {
 					virtualQualifiers[hashIdentifier(b.src, edge.Alias, edge.AliasEnd)] = struct{}{}
 				}
 				bindMatchEdgePredicate(doc, ref)
-			} else if ref.Kind == parser.NodeKindVertex {
+			case parser.NodeKindVertex:
 				vertex := &doc.Vertexes[ref.ID]
 				if vertex.AliasEnd > vertex.Alias {
 					virtualQualifiers[hashIdentifier(b.src, vertex.Alias, vertex.AliasEnd)] = struct{}{}

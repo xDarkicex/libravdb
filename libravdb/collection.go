@@ -891,6 +891,7 @@ func newCollection(ctx context.Context, name string, storageEngine storage.Engin
 			c.storage.Close()
 			return nil, fmt.Errorf("failed to create index: %w", err)
 		}
+		c.setIndex(c.index)
 
 		// Register the index as a memory-mappable component if supported
 		if memManager != nil {
@@ -5286,7 +5287,7 @@ func (config *CollectionConfig) validate() error {
 	// dimension == 0 is valid: metadata-only collection (WithMetadataOnly)
 
 	if config.M <= 0 {
-		return fmt.Errorf("M must be positive, got %d", config.M)
+		return fmt.Errorf("m must be positive, got %d", config.M)
 	}
 
 	if config.EfConstruction <= 0 {

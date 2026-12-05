@@ -101,17 +101,18 @@ func parsePROXYv1Line(line []byte, fallback net.Addr) (net.Addr, error) {
 	if sourceIP == nil || destinationIP == nil {
 		return nil, fmt.Errorf("invalid PROXY protocol address")
 	}
-	if protocol == "TCP4" {
+	switch protocol {
+	case "TCP4":
 		if sourceIP.To4() == nil || destinationIP.To4() == nil {
 			return nil, fmt.Errorf("TCP4 PROXY protocol address is not IPv4")
 		}
 		sourceIP = sourceIP.To4()
-	} else if protocol == "TCP6" {
+	case "TCP6":
 		if sourceIP.To16() == nil || destinationIP.To16() == nil || sourceIP.To4() != nil || destinationIP.To4() != nil {
 			return nil, fmt.Errorf("TCP6 PROXY protocol address is not IPv6")
 		}
 		sourceIP = sourceIP.To16()
-	} else {
+	default:
 		return nil, fmt.Errorf("unsupported PROXY protocol transport %q", protocol)
 	}
 	sourcePort, err := parseProxyPort(fields[4])
