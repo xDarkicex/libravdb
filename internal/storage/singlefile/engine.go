@@ -439,11 +439,10 @@ type Engine struct {
 	mu              sync.RWMutex
 	status          atomic.Int32
 	closed          atomic.Bool
-	// writesDisabled is set when a post-WAL-write durability failure
-	// (sync or short write) makes the committed/uncommitted boundary
-	// ambiguous. All mutation paths must reject writes until the
-	// engine is closed and reopened for recovery. Never reset
-	// in-process: reserved GraphNodeID capacity stays reserved.
+	// writesDisabled is set when a post-WAL-write durability or cleanup
+	// failure makes the transaction outcome ambiguous. Mutation paths reject
+	// writes until close and reopen recovery. Never reset in-process: reserved
+	// GraphNodeID capacity stays reserved.
 	writesDisabled        atomic.Bool
 	walSync               bool
 	groupCommitTarget     int32
@@ -451,6 +450,7 @@ type Engine struct {
 	reverseDirectoryLimit int
 	walWriteFn            func([]byte) (int, error) // test hook; nil uses e.file.Write
 	walSyncFn             func(*os.File) error      // test hook; nil uses (*os.File).Sync
+	walArenaFreeFn        func(*memory.Arena) error // test hook; nil uses Arena.Free
 	// checkpointWriteFn intercepts every raw file write issued by
 	// checkpointLocked (snapshot chunk, metapage, header). Test hook;
 	// nil uses the direct file methods.
@@ -1366,10 +1366,9 @@ func (e *Engine) rebuildCollectionIndexFromRecords(name string, collection *pers
 // uncommitted transactions, so writes are refused until close and reopen.
 var errRecoveryRequired = errors.New("storage: recovery required; close and reopen the database before writing")
 
-// ambiguousWriteError marks a WAL append where an unknown nonzero prefix
-// reached the file. Callers must treat the transaction as potentially
-// durable and gate further writes; a plain error with n == 0 is a known
-// pre-write failure and safe to retry.
+// ambiguousWriteError marks a WAL append that may be replayed after an error.
+// Callers must treat the transaction as potentially durable and gate further
+// writes; a plain error with n == 0 is a known pre-write failure and safe to retry.
 type ambiguousWriteError struct {
 	n   int
 	err error
@@ -4533,10 +4532,20 @@ func (e *Engine) appendTransactionLocked(records []walRecord) (lsn uint64, retEr
 	if err != nil {
 		return 0, err
 	}
+	walWriteComplete := false
+	walWriteBytes := 0
 	if temporaryArena != nil {
 		defer func() {
-			if err := temporaryArena.Free(); err != nil {
-				retErr = errors.Join(retErr, fmt.Errorf("free temporary WAL arena: %w", err))
+			if err := e.freeWALWriteArena(temporaryArena); err != nil {
+				cleanupErr := fmt.Errorf("free temporary WAL arena: %w", err)
+				if walWriteComplete {
+					// The transaction reached the WAL, but cleanup prevents the
+					// caller from syncing and publishing it. Recovery may still
+					// replay it, so fence this Engine and report ambiguity.
+					e.disableWrites()
+					cleanupErr = &ambiguousWriteError{n: walWriteBytes, err: cleanupErr}
+				}
+				retErr = errors.Join(retErr, cleanupErr)
 			}
 		}()
 	}
@@ -4591,6 +4600,8 @@ func (e *Engine) appendTransactionLocked(records []walRecord) (lsn uint64, retEr
 	if n != len(buf) {
 		return written, &ambiguousWriteError{n: n, err: fmt.Errorf("short write: wrote %d of %d bytes", n, len(buf))}
 	}
+	walWriteComplete = true
+	walWriteBytes = n
 	if err := e.stageChanges(records); err != nil {
 		e.disableWrites()
 		return written, err
@@ -4601,6 +4612,13 @@ func (e *Engine) appendTransactionLocked(records []walRecord) (lsn uint64, retEr
 	// file now ends where this instance has applied up to.
 	e.walAppliedOffset = offset + int64(written)
 	return written, nil
+}
+
+func (e *Engine) freeWALWriteArena(arena *memory.Arena) error {
+	if e.walArenaFreeFn != nil {
+		return e.walArenaFreeFn(arena)
+	}
+	return arena.Free()
 }
 
 func releaseWALFramePayloads(records []walRecord) {
