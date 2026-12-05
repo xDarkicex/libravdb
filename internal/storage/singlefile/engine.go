@@ -786,7 +786,7 @@ func New(path string, opts ...Option) (storage.Engine, error) {
 	// Not O_APPEND: the engine writes its fixed pages with WriteAt, which the
 	// runtime refuses on an append-mode file. The append stream is serialised
 	// by the commit lock instead, which also allocates the LSNs.
-	file, err := os.OpenFile(resolved, os.O_RDWR|os.O_CREATE|oNoFollow, 0644)
+	file, err := openDatabaseFile(resolved, os.O_RDWR|os.O_CREATE, 0644)
 	if err != nil {
 		return nil, fmt.Errorf("open database file: %w", err)
 	}

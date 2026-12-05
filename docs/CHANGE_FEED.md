@@ -108,12 +108,24 @@ sync does not observe a migration marker).
 The upgrade rejects existing hard links; callers must not create links, rename
 path components, or replace files concurrently with an upgrade. Advisory locks
 cannot prevent non-cooperating processes from doing so. Some older versions may
-lack inode-replacement checks; stop them before upgrading. Upgrade support is
-currently unavailable on Windows. The copy preserves ordinary mode bits and
-requires matching owner and group. It refuses a migration if extended
-attributes differ between source and copy, if macOS ACLs are present, or if
-metadata cannot be checked. Files requiring those attributes must be migrated
-through a metadata-preserving procedure.
+lack inode-replacement checks; stop them before upgrading. On Windows, the
+engine uses sentinel byte-range `LockFileEx` locks, opens database and marker
+handles with `FILE_SHARE_DELETE` and `FILE_FLAG_OPEN_REPARSE_POINT` (rejecting
+reparse points and directories), and replaces open cooperative files atomically
+on Windows 10 1809+ NTFS via `SetFileInformationByHandle(FileRenameInfoEx)`
+with POSIX semantics followed by `FlushFileBuffers` (falling back to
+write-through `MoveFileEx` only when `FileRenameInfoEx` itself is unsupported by
+the filesystem; because the engine keeps the original database handle open
+across publication, that fallback fails closed for open-handle upgrades and
+compactions on filesystems without `FileRenameInfoEx`). Windows upgrades fail
+closed on hard links (`NumberOfLinks != 1`), non-cooperating handles lacking
+`FILE_SHARE_DELETE`, differing owner/group/DACL security descriptors, special
+file attributes (read-only, hidden, system, compressed, encrypted, offline,
+reparse points), or non-default NTFS alternate data streams. On Unix, the copy
+preserves ordinary mode bits, requires matching owner and group, and refuses a
+migration if extended attributes differ between source and copy, if macOS ACLs
+are present, or if metadata cannot be checked. Files requiring those attributes
+must be migrated through a metadata-preserving procedure.
 
 References currently have indefinite retention and grow with committed history.
 Temporal payload compaction does not remove them. The feed is held in memory and

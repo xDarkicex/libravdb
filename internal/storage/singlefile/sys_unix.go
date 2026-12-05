@@ -13,7 +13,27 @@ const (
 	oNonBlock = syscall.O_NONBLOCK
 )
 
-func requireSingleLink(info os.FileInfo) error {
+func openDatabaseFile(path string, flag int, perm os.FileMode) (*os.File, error) {
+	return os.OpenFile(path, flag|oNoFollow, perm)
+}
+
+func createTempDatabaseFile(dir, prefix string) (*os.File, error) {
+	return os.CreateTemp(dir, prefix+"*")
+}
+
+func lockFileExclusive(file *os.File) error {
+	return syscall.Flock(int(file.Fd()), syscall.LOCK_EX)
+}
+
+func tryLockFileExclusive(file *os.File) error {
+	return syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+}
+
+func unlockFileHandle(file *os.File) error {
+	return syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
+}
+
+func requireSingleLink(_ *os.File, info os.FileInfo) error {
 	stat, ok := info.Sys().(*syscall.Stat_t)
 	if !ok || stat.Nlink != 1 {
 		return fmt.Errorf("database upgrade requires exactly one hard link")
@@ -21,7 +41,7 @@ func requireSingleLink(info os.FileInfo) error {
 	return nil
 }
 
-func verifyMarkerLinkCount(info os.FileInfo) error {
+func verifyMarkerLinkCount(_ string, info os.FileInfo) error {
 	stat, ok := info.Sys().(*syscall.Stat_t)
 	if !ok || stat.Nlink != 1 {
 		return fmt.Errorf("migration marker must have a single hard link")
@@ -30,10 +50,10 @@ func verifyMarkerLinkCount(info os.FileInfo) error {
 }
 
 func lockUpgradeCandidate(file *os.File) error {
-	return syscall.Flock(int(file.Fd()), syscall.LOCK_EX)
+	return lockFileExclusive(file)
 }
 
-func verifyUpgradeOwnership(original os.FileInfo, candidate *os.File) error {
+func verifyUpgradeOwnership(_ *os.File, original os.FileInfo, candidate *os.File) error {
 	info, err := candidate.Stat()
 	if err != nil {
 		return fmt.Errorf("inspect upgrade candidate: %w", err)
