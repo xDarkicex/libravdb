@@ -369,6 +369,9 @@ func validateReplacementMetadata(original, candidate *os.File, originalPath stri
 	if err := requirePlainFileMetadata(candidate); err != nil {
 		return err
 	}
+	if err := verifyReplacementCandidatePath(candidate); err != nil {
+		return err
+	}
 	return verifyUpgradePath(original, originalPath)
 }
 
