@@ -1438,7 +1438,7 @@ func (e *Executor) multiModalGraphCandidates(ctx context.Context, col *Collectio
 			matched := false
 			if err := g.BFSPattern(nodeID, edges, join.MaxHops, func(vertexID uint64, band int, step int) bool {
 				trackSQLGraphExpansion(ctx, 1)
-				if band == len(edges)-1 && !(vertexID == nodeID && step == 0 && edges[0].Min > 0) {
+				if band == len(edges)-1 && (vertexID != nodeID || step != 0 || edges[0].Min <= 0) {
 					if returnsSource {
 						matched = true
 					} else if _, recordID, resolveErr := e.db.ResolveNodeID(ctx, vertexID); resolveErr == nil {
@@ -2163,10 +2163,7 @@ func (e *Executor) executeGraph(ctx context.Context, plan *optimizer.PhysicalPla
 
 	// Determine whether to emit source rows (WHERE MATCH) or terminal
 	// vertices (GRAPH_TABLE / explicit seeds).
-	returnsSource := false
-	if len(plan.GraphJoins) > 0 && plan.GraphJoins[0].PredicateMatch {
-		returnsSource = true
-	}
+	returnsSource := len(plan.GraphJoins) > 0 && plan.GraphJoins[0].PredicateMatch
 
 	// BFS from each seed, tracking visited nodes (band-stateful traversal).
 	seen := make(map[uint64]bool)
@@ -2199,7 +2196,7 @@ func (e *Executor) executeGraph(ctx context.Context, plan *optimizer.PhysicalPla
 		if err := g.BFSPattern(seed, edges, plan.MaxHops, func(nodeID uint64, band int, step int) bool {
 			trackSQLGraphExpansion(ctx, 1)
 			if returnsSource {
-				if band == len(edges)-1 && !(nodeID == seed && step == 0 && edges[0].Min > 0) {
+				if band == len(edges)-1 && (nodeID != seed || step != 0 || edges[0].Min <= 0) {
 					// Validate terminal label if required.
 					if terminalLabelNodes != nil && !terminalLabelNodes[nodeID] {
 						return true
@@ -2757,7 +2754,7 @@ func distinctSearchResults(rows []*SearchResult, columns []string) []*SearchResu
 				} else if row.Metadata != nil {
 					value = row.Metadata[column]
 				}
-				key.WriteString(fmt.Sprintf("%T:%v\x00", value, value))
+				fmt.Fprintf(&key, "%T:%v\x00", value, value)
 			}
 		}
 		if _, ok := seen[key.String()]; ok {
@@ -7235,7 +7232,7 @@ func collectGraphJoinTerminalsAtLSN(ctx context.Context, g temporalGraphNeighbor
 		band := edges[current.band]
 		trackSQLGraphExpansion(ctx, 1)
 		if current.band == lastBand && current.step >= band.Min &&
-			!(current.node == start && current.band == 0 && current.step == 0 && band.Min > 0) {
+			(current.node != start || current.band != 0 || current.step != 0 || band.Min <= 0) {
 			if len(allowed) == 0 {
 				if _, seen := seenTerminals[current.node]; !seen {
 					seenTerminals[current.node] = struct{}{}
@@ -7674,7 +7671,7 @@ func collectEpochGraphJoinTerminalsForLabels(gtx *graph.Txn, g Graph, start uint
 		visited[key] = struct{}{}
 		band := edges[current.band]
 		if current.band == lastBand && current.step >= band.Min &&
-			!(current.node == start && current.band == 0 && current.step == 0 && band.Min > 0) {
+			(current.node != start || current.band != 0 || current.step != 0 || band.Min <= 0) {
 			if len(allowed) == 0 {
 				if _, seen := seenTerminals[current.node]; !seen {
 					seenTerminals[current.node] = struct{}{}
@@ -7944,7 +7941,7 @@ func (e *Executor) executeChainedGraphJoinEpoch(ctx context.Context, plan *optim
 				visited[key] = struct{}{}
 				band := edges[current.band]
 				if current.band == lastBand && current.step >= band.Min &&
-					!(current.node == anchorID && current.band == 0 && current.step == 0 && band.Min > 0) {
+					(current.node != anchorID || current.band != 0 || current.step != 0 || band.Min <= 0) {
 					if len(terminalLabels) == 0 {
 						if _, seen := seenTerminals[current.node]; !seen {
 							seenTerminals[current.node] = struct{}{}
@@ -8303,7 +8300,7 @@ func collectGraphJoinPaths(start uint64, edges []EdgePlan, maxHops int, neighbor
 		band := edges[current.band]
 
 		if current.band == lastBand && current.step >= band.Min &&
-			!(current.node == start && current.band == 0 && current.step == 0 && band.Min > 0) {
+			(current.node != start || current.band != 0 || current.step != 0 || band.Min <= 0) {
 			if _, exists := paths[current.node]; !exists {
 				paths[current.node] = current
 			}

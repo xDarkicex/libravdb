@@ -230,7 +230,7 @@ func edgePropertyNative(value apexjson.Value) (interface{}, bool) {
 		return value.Str(), true
 	case apexjson.TypeNumber:
 		text := value.Bytes()
-		if bytes.IndexAny(text, ".eE") >= 0 {
+		if bytes.ContainsAny(text, ".eE") {
 			f, err := strconv.ParseFloat(string(text), 64)
 			if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
 				return nil, false

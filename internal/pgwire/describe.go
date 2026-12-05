@@ -775,7 +775,7 @@ func asciiEqualFold(a []byte, b string) bool {
 // query: the aggregate function name and a type derived from the function and,
 // for MIN/MAX, the underlying column's catalog type.
 func aggregateColumns(doc *parser.QueryDoc, src []byte, cat *catalog.Catalog, stmt *parser.SelectStmt, byOID map[uint32]*catalog.TableDef) []ColumnMeta {
-	var aggFunc parser.AggregateFunc = parser.AggCount
+	var aggFunc = parser.AggCount
 	var aggRef parser.NodeRef
 	for i := int32(0); i < stmt.ProjectionsCount; i++ {
 		proj := &doc.Projections[stmt.ProjectionsStart+i]
@@ -927,7 +927,7 @@ func describeProjectionsLenient(db *libravdb.Database, doc *parser.QueryDoc, src
 	// columns (especially for HAVING subqueries routed through the virtual
 	// evaluator).
 	if hasAggregate(stmt, doc) && len(stmt.GroupBy) == 0 && !describeSelectHasWindow(doc, stmt) {
-		var aggFunc parser.AggregateFunc = parser.AggCount
+		var aggFunc = parser.AggCount
 		for i := int32(0); i < stmt.ProjectionsCount; i++ {
 			proj := &doc.Projections[stmt.ProjectionsStart+i]
 			if proj.Expr.Kind == parser.NodeKindAggregateExpr {
@@ -1022,9 +1022,10 @@ func describeProjectionsLenient(db *libravdb.Database, doc *parser.QueryDoc, src
 				name = aggregateName(ae.Func)
 			}
 			var oid uint32 = OIDFloat8
-			if ae.Func == parser.AggCount {
+			switch ae.Func {
+			case parser.AggCount:
 				oid = OIDInt8
-			} else if ae.Func == parser.AggVectorAvg {
+			case parser.AggVectorAvg:
 				oid = OIDFloat4Array
 			}
 			cols = append(cols, ColumnMeta{Name: name, TypeOID: oid})
@@ -1137,10 +1138,11 @@ func buildScope(cat *catalog.Catalog, src []byte, stmt *parser.SelectStmt, doc *
 			byOID[t.OID] = t
 		}
 	}
-	if stmt.FromTable.Kind == parser.NodeKindTableExpr {
+	switch stmt.FromTable.Kind {
+	case parser.NodeKindTableExpr:
 		te := &doc.TableExprs[stmt.FromTable.ID]
 		add(string(src[te.Start:te.End]))
-	} else if stmt.FromTable.Kind == parser.NodeKindGraphTable {
+	case parser.NodeKindGraphTable:
 		gt := &doc.GraphTables[stmt.FromTable.ID]
 		add(string(src[gt.TableStart:gt.TableEnd]))
 	}

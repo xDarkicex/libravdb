@@ -447,25 +447,27 @@ func (h *Index) readConfig(reader io.Reader) error {
 		return err
 	}
 
-	// Update parameters
-	h.config.M = int(m)
-	h.config.EfConstruction = int(efConstruction)
-	h.config.EfSearch = int(efSearch)
-	// MaxLevels is not stored in config, skip
-
 	// Read dimension
 	var dimension uint32
 	if err := binary.Read(reader, binary.LittleEndian, &dimension); err != nil {
 		return err
 	}
-	h.config.Dimension = int(dimension)
-
 	// Read metric type
 	var metric uint32
 	if err := binary.Read(reader, binary.LittleEndian, &metric); err != nil {
 		return err
 	}
-	h.config.Metric = util.DistanceMetric(metric)
+	if int(m) != h.config.M {
+		return fmt.Errorf("persisted M %d differs from configured M %d", m, h.config.M)
+	}
+	if int(dimension) != h.config.Dimension {
+		return fmt.Errorf("persisted dimension %d differs from configured dimension %d", dimension, h.config.Dimension)
+	}
+	if util.DistanceMetric(metric) != h.config.Metric {
+		return fmt.Errorf("persisted metric %d differs from configured metric %d", metric, h.config.Metric)
+	}
+	h.config.EfConstruction = int(efConstruction)
+	h.config.EfSearch = int(efSearch)
 
 	return nil
 }

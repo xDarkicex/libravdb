@@ -375,7 +375,7 @@ func (qb *QueryBuilder) Execute() (*SearchResults, error) {
 	optimizedFilters := qb.optimizeFilters()
 
 	// Wrap graph filter with threshold filter if threshold is set
-	var execFilter GraphFilter = qb.graphFilter
+	var execFilter = qb.graphFilter
 	if qb.thresholdSet {
 		execFilter = &thresholdGraphFilter{
 			base:      qb.graphFilter,

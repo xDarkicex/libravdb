@@ -13,18 +13,18 @@ import (
 
 func (db *Database) executeCypherPipe(ctx context.Context, src []byte, doc *parser.QueryDoc, stmt *parser.SelectStmt, params *optimizer.ParameterSet, legacy QueryParams) (*SearchResults, error) {
 	if stmt == nil || stmt.FromTable.Kind != parser.NodeKindGraphTable || stmt.FromTable.ID < 0 || int(stmt.FromTable.ID) >= len(doc.GraphTables) {
-		return nil, fmt.Errorf("Cypher WITH requires a native MATCH source")
+		return nil, fmt.Errorf("cypher WITH requires a native MATCH source")
 	}
 	path := doc.GraphTables[stmt.FromTable.ID].MatchPath
 	if path.Kind != parser.NodeKindMatchPath || path.ID < 0 || int(path.ID) >= len(doc.MatchPaths) {
-		return nil, fmt.Errorf("Cypher WITH requires a valid MATCH path")
+		return nil, fmt.Errorf("cypher WITH requires a valid MATCH path")
 	}
 	collection, err := db.cypherMatchGraphCollection(doc, src, &doc.MatchPaths[path.ID])
 	if err != nil {
 		return nil, err
 	}
 	if collection == nil {
-		return nil, fmt.Errorf("Cypher WITH requires a graph-backed collection")
+		return nil, fmt.Errorf("cypher WITH requires a graph-backed collection")
 	}
 	epoch := epochFromContext(ctx)
 	ownedEpoch := false

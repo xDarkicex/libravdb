@@ -722,7 +722,7 @@ type Option func(*Engine) error
 func WithReverseDirectoryLimit(limit int) Option {
 	return func(e *Engine) error {
 		if limit <= 0 {
-			return fmt.Errorf("Reverse directory limit must be positive")
+			return fmt.Errorf("reverse directory limit must be positive")
 		}
 		e.reverseDirectoryLimit = limit
 		return nil
@@ -1147,10 +1147,8 @@ func (e *Engine) loadIndexes(chosen *metaPage) error {
 	// Validate community registry staleness
 	// If the community snapshot of the index checksum doesn't match the current index checksum,
 	// the community registry is stale and should be ignored/rebuilt lazily.
-	communitiesStale := false
-	if chosen.Magic == metaMagicV3 && chosen.CommunityIndexChecksum != chosen.IndexChecksum {
-		communitiesStale = true
-	}
+	communitiesStale := chosen.Magic == metaMagicV3 && chosen.CommunityIndexChecksum != chosen.IndexChecksum
+
 	_ = communitiesStale // TODO: pass staleness down to collections if needed, or simply don't load communities
 
 	entries, err := decodeIndexBlock(indexBlock)

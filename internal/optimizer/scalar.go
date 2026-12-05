@@ -196,7 +196,7 @@ func scalarFromJSONValue(value apexjson.Value) (ScalarValue, error) {
 		return StringValue(value.Str()), nil
 	case apexjson.TypeNumber:
 		raw := value.Bytes()
-		if bytes.IndexAny(raw, ".eE") >= 0 {
+		if bytes.ContainsAny(raw, ".eE") {
 			parsed, err := strconv.ParseFloat(string(raw), 64)
 			if err != nil {
 				return ScalarValue{}, fmt.Errorf("IN list contains invalid number %q: %w", raw, err)

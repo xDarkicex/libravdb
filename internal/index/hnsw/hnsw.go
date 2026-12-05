@@ -1314,7 +1314,7 @@ func (c *Config) validate() error {
 		return fmt.Errorf("dimension must be positive")
 	}
 	if c.M <= 0 {
-		return fmt.Errorf("M must be positive")
+		return fmt.Errorf("m must be positive")
 	}
 	if c.EfConstruction <= 0 {
 		return fmt.Errorf("EfConstruction must be positive")

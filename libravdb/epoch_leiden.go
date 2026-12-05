@@ -34,7 +34,7 @@ type EpochLeidenOptions struct {
 
 func (o *EpochLeidenOptions) validate() error {
 	if o.Resolution <= 0 {
-		return fmt.Errorf("Resolution must be > 0, got %v", o.Resolution)
+		return fmt.Errorf("resolution must be > 0, got %v", o.Resolution)
 	}
 	if o.MaxVertices < 0 {
 		return fmt.Errorf("MaxVertices must be >= 0, got %d", o.MaxVertices)
@@ -838,7 +838,7 @@ func aggregateGraph(lg *leidenGraph) *leidenGraph {
 				allOrig[origID] = true
 			}
 		}
-		var minID uint64 = ^uint64(0)
+		var minID = ^uint64(0)
 		for id := range allOrig {
 			if id < minID {
 				minID = id

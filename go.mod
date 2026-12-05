@@ -17,8 +17,6 @@ require (
 	gorm.io/gorm v1.31.2
 )
 
-replace github.com/xDarkicex/lexer => ../lexer
-
 require (
 	github.com/beorn7/perks v1.0.1 // indirect
 	github.com/cespare/xxhash/v2 v2.2.0 // indirect
@@ -37,9 +35,3 @@ require (
 	golang.org/x/tools v0.47.0 // indirect
 	google.golang.org/protobuf v1.31.0 // indirect
 )
-
-// The module proxy resolves github.com/xDarkicex/apexJSON/v2 from the root
-// tag, with the module taken from the v2/ subdirectory. The require below
-// pins the release that fixes the Go 1.27 map encoder; this replace keeps the
-// sibling tree building against the working copy until the proxy catches up.
-replace github.com/xDarkicex/apexJSON/v2 => ../apexJSON/v2

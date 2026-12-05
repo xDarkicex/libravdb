@@ -499,7 +499,7 @@ func (t *Txn) NeighborsOverlay(nodeID uint64) ([]Edge, error) {
 		return nil, err
 	}
 	for _, op := range t.removes {
-		if op.Src != nodeID && !(t.store.isUndirectedKind(op.Kind) && op.Tgt == nodeID) {
+		if op.Src != nodeID && (!t.store.isUndirectedKind(op.Kind) || op.Tgt != nodeID) {
 			continue
 		}
 		target := op.Tgt
@@ -514,7 +514,7 @@ func (t *Txn) NeighborsOverlay(nodeID uint64) ([]Edge, error) {
 		}
 	}
 	for _, op := range t.adds {
-		if op.Src != nodeID && !(t.store.isUndirectedKind(op.Kind) && op.Tgt == nodeID) {
+		if op.Src != nodeID && (!t.store.isUndirectedKind(op.Kind) || op.Tgt != nodeID) {
 			continue
 		}
 		target := op.Tgt
@@ -544,7 +544,7 @@ func (t *Txn) NeighborsOverlayWithProperties(nodeID uint64) ([]EdgeView, error) 
 		return nil, err
 	}
 	for _, op := range t.removes {
-		if op.Src != nodeID && !(t.store.isUndirectedKind(op.Kind) && op.Tgt == nodeID) {
+		if op.Src != nodeID && (!t.store.isUndirectedKind(op.Kind) || op.Tgt != nodeID) {
 			continue
 		}
 		target := op.Tgt
@@ -559,7 +559,7 @@ func (t *Txn) NeighborsOverlayWithProperties(nodeID uint64) ([]EdgeView, error) 
 		}
 	}
 	for _, op := range t.adds {
-		if op.Src != nodeID && !(t.store.isUndirectedKind(op.Kind) && op.Tgt == nodeID) {
+		if op.Src != nodeID && (!t.store.isUndirectedKind(op.Kind) || op.Tgt != nodeID) {
 			continue
 		}
 		target := op.Tgt
@@ -650,7 +650,7 @@ func (t *Txn) InboundNeighborsOverlay(nodeID uint64) ([]Edge, error) {
 		return nil, err
 	}
 	for _, op := range t.removes {
-		if op.Tgt != nodeID && !(t.store.isUndirectedKind(op.Kind) && op.Src == nodeID) {
+		if op.Tgt != nodeID && (!t.store.isUndirectedKind(op.Kind) || op.Src != nodeID) {
 			continue
 		}
 		target := op.Src
@@ -691,7 +691,7 @@ func (t *Txn) InboundNeighborsOverlayWithProperties(nodeID uint64) ([]EdgeView, 
 		return nil, err
 	}
 	for _, op := range t.removes {
-		if op.Tgt != nodeID && !(t.store.isUndirectedKind(op.Kind) && op.Src == nodeID) {
+		if op.Tgt != nodeID && (!t.store.isUndirectedKind(op.Kind) || op.Src != nodeID) {
 			continue
 		}
 		target := op.Src
@@ -706,7 +706,7 @@ func (t *Txn) InboundNeighborsOverlayWithProperties(nodeID uint64) ([]EdgeView, 
 		}
 	}
 	for _, op := range t.adds {
-		if op.Tgt != nodeID && !(t.store.isUndirectedKind(op.Kind) && op.Src == nodeID) {
+		if op.Tgt != nodeID && (!t.store.isUndirectedKind(op.Kind) || op.Src != nodeID) {
 			continue
 		}
 		target := op.Src
@@ -1127,7 +1127,7 @@ func (g *graphStore) removeEdgeFromTable(nodeID uint64, targetToRemove uint64, k
 		var targetEdgePtr *Edge
 		var lastEdgePtr *Edge
 		var prevToLastPage *EdgeTablePage
-		var lastPage *EdgeTablePage = page
+		var lastPage = page
 
 		currPage := page
 		remaining := totalCount

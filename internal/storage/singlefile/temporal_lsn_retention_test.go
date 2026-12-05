@@ -48,7 +48,7 @@ func TestResolveLSNClassifiesCompactedAndAbsentLSNs(t *testing.T) {
 	first := commitPut("r1", 1)
 	retained := commitPut("r2", 2)
 	later := commitPut("r3", 3)
-	if !(first.CommitLSN < retained.CommitLSN && retained.CommitLSN < later.CommitLSN) {
+	if first.CommitLSN >= retained.CommitLSN || retained.CommitLSN >= later.CommitLSN {
 		t.Fatalf("commit LSNs are not ordered: first=%d retained=%d later=%d", first.CommitLSN, retained.CommitLSN, later.CommitLSN)
 	}
 

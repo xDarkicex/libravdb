@@ -140,7 +140,7 @@ func (db *Database) queryWithBoundParamsAndConfigInternal(ctx context.Context, s
 	for i := range doc.DeleteStmts {
 		if doc.DeleteStmts[i].Cypher {
 			if i != 0 || len(doc.DeleteStmts) != 1 {
-				return nil, fmt.Errorf("Cypher DELETE currently requires exactly one graph pattern")
+				return nil, fmt.Errorf("cypher DELETE currently requires exactly one graph pattern")
 			}
 			return db.executeSQLCypherDelete(ctx, src, doc, boundParams, legacyParams)
 		}
