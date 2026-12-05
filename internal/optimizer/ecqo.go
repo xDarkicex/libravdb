@@ -824,9 +824,6 @@ func (o *Optimizer) optimize(doc *parser.QueryDoc, src []byte, legacyParams map[
 					}
 					if n == 0 {
 						gjp.SeedLabels = labels
-						if len(labels) > 0 {
-							gjp.LeftAlias = gjp.LeftAlias
-						}
 					} else if n == mp.PathNodesCount-1 {
 						gjp.TerminalLabels = labels
 						if len(labels) > 0 {

@@ -2368,6 +2368,11 @@ func (e *Executor) executeRelational(ctx context.Context, plan *optimizer.Physic
 	if len(plan.PredicateAlternatives) > 0 {
 		return e.executeRelationalFullScan(ctx, col, plan)
 	}
+	if transactionFromContext(ctx) == nil {
+		if id, ok := exactIDPredicate(plan.Predicates); ok {
+			return e.executeIDCandidate(ctx, col, plan, id)
+		}
+	}
 
 	idx := col.GetIndex()
 	if idx == nil {
@@ -2494,6 +2499,49 @@ func (e *Executor) executeRelational(ctx context.Context, plan *optimizer.Physic
 	}
 
 	return e.buildSelectResults(ctx, col, results, plan), nil
+}
+
+// exactIDPredicate identifies a single ID equality that can constrain a
+// conjunction. Other predicates must still be evaluated on the fetched row.
+func exactIDPredicate(predicates []optimizer.RelationalPredicate) (string, bool) {
+	if len(predicates) < 2 {
+		return "", false
+	}
+	for _, pred := range predicates {
+		if !isExactIDPredicate(pred) {
+			continue
+		}
+		value := pred.PredicateValue()
+		// Numeric comparisons can match noncanonical IDs such as "01".
+		if value.Kind == optimizer.ScalarString || value.Kind == optimizer.ScalarBytes {
+			return string(value.Bytes()), true
+		}
+	}
+	return "", false
+}
+
+func isExactIDPredicate(pred optimizer.RelationalPredicate) bool {
+	if !strings.EqualFold(pred.Column, "id") || pred.Operator != 12 || pred.Not {
+		return false
+	}
+	return !pred.ValueIsNull && pred.NullTest == optimizer.NullTestNone && !pred.InList && len(pred.InValues) == 0 && !pred.Like && !pred.ILike
+}
+
+func (e *Executor) executeIDCandidate(ctx context.Context, col *Collection, plan *optimizer.PhysicalPlan, id string) (*SearchResults, error) {
+	trackSQLIndexHit(ctx, 1)
+	trackSQLRowsExamined(ctx, 1)
+	record, err := col.Get(ctx, id)
+	if errors.Is(err, ErrRecordNotFound) {
+		return e.buildSelectResults(ctx, col, nil, plan), nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !planMatchesRecord(plan, record) {
+		return e.buildSelectResults(ctx, col, nil, plan), nil
+	}
+	result := &SearchResult{ID: record.ID, Score: 1, Metadata: record.Metadata, Ordinal: record.Ordinal}
+	return e.buildSelectResults(ctx, col, []*SearchResult{result}, plan), nil
 }
 
 // vectorOperatorMetric maps PostgreSQL/pgvector operator semantics to the
@@ -5798,6 +5846,16 @@ func (e *Executor) graphEdgeKindNames() map[uint8][]string {
 	return names
 }
 
+// graphPathEdgeName prefers the database's durable edge definitions over the
+// process-wide registry, where another database may use the same kind number.
+func graphPathEdgeName(names map[uint8][]string, kind uint8) string {
+	if local := names[kind]; len(local) > 0 {
+		sort.Strings(local)
+		return local[0]
+	}
+	return graph.EdgeKindName(kind)
+}
+
 func graphEdgeMatchesPredicates(sourceID, targetID string, edge graph.Edge, predicates []optimizer.RelationalPredicate, edgeKindNames map[uint8][]string) bool {
 	for _, predicate := range predicates {
 		if strings.EqualFold(predicate.Column, "type") || strings.EqualFold(predicate.Column, "kind") || strings.EqualFold(predicate.Column, "edge_kind") {
@@ -6821,6 +6879,7 @@ func (e *Executor) executeGraphPatternComprehension(ctx context.Context, plan *o
 
 func (e *Executor) graphPatternValue(ctx context.Context, pattern optimizer.GraphPatternProjection, source, terminal Record, state graphPathTraversalState) interface{} {
 	if pattern.ProjectionName == "" {
+		names := e.graphEdgeKindNames()
 		path := GraphPath{Nodes: make([]string, 0, len(state.nodes)), EdgeTypes: make([]string, 0, len(state.edges)), EdgeWeights: make([]float32, 0, len(state.edges))}
 		for _, node := range state.nodes {
 			if _, id, err := e.db.ResolveNodeID(ctx, node); err == nil {
@@ -6828,7 +6887,7 @@ func (e *Executor) graphPatternValue(ctx context.Context, pattern optimizer.Grap
 			}
 		}
 		for _, edge := range state.edges {
-			path.EdgeTypes = append(path.EdgeTypes, graph.EdgeKindName(edge.Edge.GetKind()))
+			path.EdgeTypes = append(path.EdgeTypes, graphPathEdgeName(names, edge.Edge.GetKind()))
 			path.EdgeWeights = append(path.EdgeWeights, edge.Edge.Weight)
 		}
 		return path
@@ -8293,6 +8352,7 @@ func collectGraphJoinPaths(start uint64, edges []EdgePlan, maxHops int, neighbor
 }
 
 func graphPathToPublic(ctx context.Context, db *Database, state graphPathTraversalState) (GraphPath, error) {
+	names := (&Executor{db: db}).graphEdgeKindNames()
 	path := GraphPath{
 		Nodes:       make([]string, 0, len(state.nodes)),
 		EdgeTypes:   make([]string, 0, len(state.edges)),
@@ -8306,7 +8366,7 @@ func graphPathToPublic(ctx context.Context, db *Database, state graphPathTravers
 		path.Nodes = append(path.Nodes, recordID)
 	}
 	for _, view := range state.edges {
-		path.EdgeTypes = append(path.EdgeTypes, graph.EdgeKindName(view.Edge.GetKind()))
+		path.EdgeTypes = append(path.EdgeTypes, graphPathEdgeName(names, view.Edge.GetKind()))
 		path.EdgeWeights = append(path.EdgeWeights, view.Edge.Weight)
 	}
 	return path, nil
@@ -8515,8 +8575,9 @@ func (e *Executor) executePathGraphJoinEpoch(ctx context.Context, plan *optimize
 				}
 				publicPath.Nodes = append(publicPath.Nodes, recordID)
 			}
+			names := e.graphEdgeKindNames()
 			for _, view := range state.edges {
-				publicPath.EdgeTypes = append(publicPath.EdgeTypes, graph.EdgeKindName(view.Edge.GetKind()))
+				publicPath.EdgeTypes = append(publicPath.EdgeTypes, graphPathEdgeName(names, view.Edge.GetKind()))
 				publicPath.EdgeWeights = append(publicPath.EdgeWeights, view.Edge.Weight)
 			}
 			resultID := source.ID + "|" + terminal.ID

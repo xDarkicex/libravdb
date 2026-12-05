@@ -891,6 +891,7 @@ func newCollection(ctx context.Context, name string, storageEngine storage.Engin
 			c.storage.Close()
 			return nil, fmt.Errorf("failed to create index: %w", err)
 		}
+		c.setIndex(c.index)
 
 		// Register the index as a memory-mappable component if supported
 		if memManager != nil {

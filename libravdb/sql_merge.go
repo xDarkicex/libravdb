@@ -986,11 +986,10 @@ func mergeResults(states []*mergeVertexState, stmt *parser.MergeStmt, doc *parse
 			metadata["id"] = state.id
 		} else if len(stmt.ReturningProjections) > 0 {
 			row := projectionRow
-			for i, projection := range stmt.ReturningProjections {
-				name := result.Columns[i]
+			for _, projection := range stmt.ReturningProjections {
 				if projection.Expr.Kind == parser.NodeKindIdentifier && projection.Expr.ID >= 0 && int(projection.Expr.ID) < len(doc.Identifiers) {
 					id := &doc.Identifiers[projection.Expr.ID]
-					name = sourceSpan(src, id.Start, id.End)
+					name := sourceSpan(src, id.Start, id.End)
 					if projection.AliasEnd > projection.Alias {
 						name = sourceSpan(src, projection.Alias, projection.AliasEnd)
 					}

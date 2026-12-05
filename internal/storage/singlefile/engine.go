@@ -2149,8 +2149,7 @@ func (e *Engine) applyCommittedFrames(
 				return fmt.Errorf("invalid ordinal reservation")
 			}
 			next := binary.LittleEndian.Uint32(record.Payload[:4])
-			name := string(record.Payload[4:])
-			if col := e.state.Collections[name]; col != nil && next > col.NextOrdinal {
+			if col := e.state.Collections[string(record.Payload[4:])]; col != nil && next > col.NextOrdinal {
 				col.NextOrdinal = next
 				if next > 0 {
 					advanceReservedOrdinal(col, next-1)
@@ -3409,6 +3408,9 @@ func (e *Engine) CreateEdgeKindDefinition(name string, kind uint8, undirected bo
 		}
 		return fmt.Errorf("edge type %q already uses kind %d", name, existing)
 	}
+	if err := checkEdgeKindAvailable(e.state.EdgeKinds, name, kind); err != nil {
+		return err
+	}
 
 	txID := e.nextTxID()
 	beginLSN := e.nextLSN()
@@ -3436,6 +3438,17 @@ func (e *Engine) CreateEdgeKindDefinition(name string, kind uint8, undirected bo
 	e.applyEdgeKindCreate(name, kind, undirected)
 	e.markDirtyLocked(written, 1)
 	return e.maybeCheckpointLocked()
+}
+
+// A graph stores only the numeric kind, so two names in one database cannot
+// share a kind without making typed traversals indistinguishable.
+func checkEdgeKindAvailable(kinds map[string]uint8, name string, kind uint8) error {
+	for existingName, existingKind := range kinds {
+		if existingKind == kind {
+			return fmt.Errorf("edge type %q cannot use kind %d: already used by %q", name, kind, existingName)
+		}
+	}
+	return nil
 }
 
 // AppendGraphEdges submits graph edge operations into the unified batch
