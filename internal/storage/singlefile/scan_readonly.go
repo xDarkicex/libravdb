@@ -17,7 +17,9 @@ func (c *Collection) ScanReadOnly(ctx context.Context, fn func(string, uint32, u
 	if err != nil {
 		return err
 	}
-	const windowSize uint32 = 1024
+	// Keep predicate work in short batches so waiting writers can acquire the
+	// engine lock between batches, even when most rows are filtered out.
+	const windowSize uint32 = 16
 	for start := uint32(0); start < limit; {
 		end := start + min(windowSize, limit-start)
 		if err := c.scanReadOnlyWindow(ctx, start, end, fn); err != nil {
