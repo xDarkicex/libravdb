@@ -94,6 +94,73 @@ func containsSimpleFTSTerm(text, term string) bool {
 			return true
 		}
 		start = -1
+		if i >= 64 {
+			return containsSimpleFTSTermTail(text[i:], term)
+		}
+	}
+	return start >= 0 && equalSimpleFTSLexeme(text[start:], term)
+}
+
+func containsSimpleFTSTermTail(text, term string) bool {
+	start := -1
+	for i := 0; i < len(text); i++ {
+		c := text[i]
+		if c >= utf8.RuneSelf {
+			if start >= 0 {
+				return containsSimpleFTSTermLinear(text[start:], term)
+			}
+			return containsSimpleFTSTermLinear(text[i:], term)
+		}
+		if asciiFTSLexeme(c) {
+			if start < 0 {
+				start = i
+			}
+			continue
+		}
+		if start >= 0 && equalASCIIFTSLexeme(text[start:i], term) {
+			return true
+		}
+		start = -1
+	}
+	return start >= 0 && equalASCIIFTSLexeme(text[start:], term)
+}
+
+func asciiFTSLexeme(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_'
+}
+
+func equalASCIIFTSLexeme(word, term string) bool {
+	if word == term {
+		return true
+	}
+	if len(word) != len(term) {
+		return false
+	}
+	for i := 0; i < len(word); i++ {
+		c := word[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != term[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func containsSimpleFTSTermLinear(text, term string) bool {
+	start := -1
+	for i, r := range text {
+		if ftsLexemeRune(r) {
+			if start < 0 {
+				start = i
+			}
+			continue
+		}
+		if start >= 0 && equalSimpleFTSLexeme(text[start:i], term) {
+			return true
+		}
+		start = -1
 	}
 	return start >= 0 && equalSimpleFTSLexeme(text[start:], term)
 }
