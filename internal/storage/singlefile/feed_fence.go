@@ -8,6 +8,12 @@ import (
 	"path/filepath"
 )
 
+var removeMigrationMarkerFile = os.Remove
+
+func migrationMarkerPath(dbPath string) string {
+	return dbPath + ".upgrade.pending"
+}
+
 // openExistingFenced upgrades legacy files on a separate inode while New holds
 // the original inode's commit lock. Recovery is performed before publication.
 func (e *Engine) openExistingFenced() error {
@@ -22,12 +28,7 @@ func (e *Engine) openExistingFenced() error {
 		if err := e.writesAvailable(); err != nil {
 			return err
 		}
-		// A previous opener may have renamed this file and failed to sync the
-		// directory. Do not acknowledge writes until that rename is durable.
-		if err := syncDatabaseParent(e.path); err != nil {
-			return fmt.Errorf("sync database directory on open: %w", err)
-		}
-		return nil
+		return recoverPendingMigration(e.path)
 	}
 	return e.upgradeLegacyFile(header)
 }
@@ -116,8 +117,12 @@ func (e *Engine) publishUpgradeCandidate(original *os.File, originalPath, candid
 	if err := e.file.Sync(); err != nil {
 		return false, fmt.Errorf("sync upgrade candidate: %w", err)
 	}
+	if err := armMigrationMarker(originalPath); err != nil {
+		return false, err
+	}
 	if err := replaceDatabaseFile(candidatePath, originalPath); err != nil {
-		return false, fmt.Errorf("publish upgrade candidate: %w", err)
+		cleanupErr := cleanupUnpublishedMigrationMarker(original, originalPath)
+		return false, errors.Join(fmt.Errorf("publish upgrade candidate: %w", err), cleanupErr)
 	}
 	e.path = originalPath
 	if err := original.Close(); err != nil {
@@ -126,7 +131,104 @@ func (e *Engine) publishUpgradeCandidate(original *os.File, originalPath, candid
 	if err := syncDatabaseParent(originalPath); err != nil {
 		return true, fmt.Errorf("sync upgrade directory: %w", err)
 	}
+	if err := removeMigrationMarker(migrationMarkerPath(originalPath)); err != nil {
+		return true, err
+	}
 	return true, nil
+}
+
+func armMigrationMarker(dbPath string) error {
+	markerPath := migrationMarkerPath(dbPath)
+	marker, err := os.OpenFile(markerPath, os.O_RDWR|os.O_CREATE|oNoFollow, 0600)
+	if err != nil {
+		return fmt.Errorf("create migration marker: %w", err)
+	}
+	if err := verifyMigrationMarkerOpen(marker, markerPath); err != nil {
+		return errors.Join(err, marker.Close())
+	}
+	syncErr := marker.Sync()
+	closeErr := marker.Close()
+	if err := errors.Join(syncErr, closeErr); err != nil {
+		return errors.Join(fmt.Errorf("sync migration marker: %w", err), removeMigrationMarker(markerPath))
+	}
+	if err := syncDatabaseParent(markerPath); err != nil {
+		return errors.Join(fmt.Errorf("sync migration marker directory: %w", err), removeMigrationMarker(markerPath))
+	}
+	return nil
+}
+
+func verifyMigrationMarkerOpen(marker *os.File, markerPath string) error {
+	info, err := marker.Stat()
+	if err != nil {
+		return fmt.Errorf("inspect migration marker: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("migration marker is not a regular file")
+	}
+	if err := verifyMarkerLinkCount(info); err != nil {
+		return err
+	}
+	pathInfo, err := os.Lstat(markerPath)
+	if err != nil {
+		return fmt.Errorf("inspect migration marker path: %w", err)
+	}
+	if !os.SameFile(info, pathInfo) {
+		return fmt.Errorf("migration marker path changed during upgrade")
+	}
+	return nil
+}
+
+func recoverPendingMigration(dbPath string) error {
+	markerPath := migrationMarkerPath(dbPath)
+	info, err := os.Lstat(markerPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("inspect migration marker: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("migration marker is not a regular file")
+	}
+	if err := verifyMarkerLinkCount(info); err != nil {
+		return err
+	}
+	if err := syncDatabaseParent(dbPath); err != nil {
+		return fmt.Errorf("sync database directory on open: %w", err)
+	}
+	return removeMigrationMarker(markerPath)
+}
+
+func removeMigrationMarker(markerPath string) error {
+	info, err := os.Lstat(markerPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("inspect migration marker before removal: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("migration marker is not a regular file")
+	}
+	if err := verifyMarkerLinkCount(info); err != nil {
+		return err
+	}
+	if err := removeMigrationMarkerFile(markerPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove migration marker: %w", err)
+	}
+	return nil
+}
+
+func cleanupUnpublishedMigrationMarker(original *os.File, originalPath string) error {
+	origInfo, err := original.Stat()
+	if err != nil {
+		return nil
+	}
+	curInfo, err := os.Lstat(originalPath)
+	if err != nil || !os.SameFile(origInfo, curInfo) {
+		return nil
+	}
+	return removeMigrationMarker(migrationMarkerPath(originalPath))
 }
 
 func validateReplacementMetadata(original, candidate *os.File, originalPath string) error {

@@ -85,15 +85,30 @@ following the normal inode-replacement protocol fail when they try to write.
 Downgrading or mixing old and new writers is unsupported.
 
 Upgrades require all writers to use the same stable database path and the
-engine's cooperative inode locking protocol. The upgrade rejects existing hard
-links; callers must not create links, rename path components, or replace files
-concurrently with an upgrade. Advisory locks cannot prevent non-cooperating
-processes from doing so. Some older versions may lack inode-replacement checks;
-stop them before upgrading. Upgrade support is currently unavailable on Windows.
-The copy preserves ordinary mode bits and requires matching owner and group.
-It refuses a migration if extended attributes differ between source and copy,
-if macOS ACLs are present, or if metadata cannot be checked. Files requiring
-those attributes must be migrated through a metadata-preserving procedure.
+engine's cooperative inode locking protocol. Before renaming the recovered
+replacement into place, the upgrader creates and fsyncs a per-database
+migration marker (`<path>.upgrade.pending`) and syncs the parent directory.
+After publication, it syncs the parent directory again and removes the marker.
+Ordinary opens of an already-upgraded database check for that marker under the
+commit lock and skip the parent directory sync when no marker is present; if a
+marker remains from an interrupted or failed post-rename sync, the next opener
+syncs the parent directory and removes the marker before acknowledging the open
+(failing closed if the marker is non-regular or hard-linked, the directory sync
+fails, or marker removal fails). This marker covers legacy-to-feed migration
+only; it does not alter pre-existing compaction parent-sync reopen semantics
+(compaction disables writes on the failing handle and already-open handles
+sync the parent directory on inode replacement, while a brand-new opener after
+a failed compaction directory sync does not observe a migration marker).
+
+The upgrade rejects existing hard links; callers must not create links, rename
+path components, or replace files concurrently with an upgrade. Advisory locks
+cannot prevent non-cooperating processes from doing so. Some older versions may
+lack inode-replacement checks; stop them before upgrading. Upgrade support is
+currently unavailable on Windows. The copy preserves ordinary mode bits and
+requires matching owner and group. It refuses a migration if extended
+attributes differ between source and copy, if macOS ACLs are present, or if
+metadata cannot be checked. Files requiring those attributes must be migrated
+through a metadata-preserving procedure.
 
 References currently have indefinite retention and grow with committed history.
 Temporal payload compaction does not remove them. The feed is held in memory and

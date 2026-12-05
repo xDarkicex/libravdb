@@ -18,6 +18,14 @@ func requireSingleLink(info os.FileInfo) error {
 	return nil
 }
 
+func verifyMarkerLinkCount(info os.FileInfo) error {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || stat.Nlink != 1 {
+		return fmt.Errorf("migration marker must have a single hard link")
+	}
+	return nil
+}
+
 func lockUpgradeCandidate(file *os.File) error {
 	return syscall.Flock(int(file.Fd()), syscall.LOCK_EX)
 }
