@@ -4310,11 +4310,11 @@ func (e *Engine) compactFileLocked() error {
 		return fmt.Errorf("compact: preserve graph WAL: %w", err)
 	}
 
-	tmpPath := e.path + ".compact"
-	tmpFile, err := os.OpenFile(tmpPath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0644)
+	tmpFile, err := createCompactionFile(e.file, e.path)
 	if err != nil {
 		return fmt.Errorf("compact: create temp file: %w", err)
 	}
+	tmpPath := tmpFile.Name()
 	ok := false
 	defer func() {
 		if !ok {
@@ -4445,6 +4445,9 @@ func (e *Engine) compactFileLocked() error {
 	}
 
 	// ── Fsync before rename ───────────────────────────────────────────────
+	if err := validateReplacementMetadata(e.file, tmpFile, e.path); err != nil {
+		return fmt.Errorf("compact: validate replacement: %w", err)
+	}
 	if err := tmpFile.Sync(); err != nil {
 		return fmt.Errorf("compact: sync: %w", err)
 	}
