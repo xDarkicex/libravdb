@@ -1721,6 +1721,10 @@ func (c *Collection) Update(ctx context.Context, id string, vector []float32, me
 		}
 	}()
 
+	// The storage batch may adopt this partial image; detach mutable values
+	// before it merges them with the latest record under the mutation lock.
+	metadata = cloneMetadata(metadata)
+
 	// Fetch existing record early for ON UPDATE cascade check.
 	release, err := c.acquireWrite(ctx)
 	if err != nil {
