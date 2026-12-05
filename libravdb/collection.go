@@ -1317,6 +1317,8 @@ func (c *Collection) Insert(ctx context.Context, id string, vector []float32, me
 					return fmt.Errorf("insert hook failed: %w", err)
 				}
 			}
+			// Hooks may retain their argument; publish a separate owned image.
+			storageEntry.Metadata = cloneMetadata(storageEntry.Metadata)
 			if c.graph != nil && txn.ID != 0 {
 				if err := txn.Commit(ctx); err != nil {
 					return fmt.Errorf("failed to commit graph transaction: %w", err)
@@ -1390,6 +1392,8 @@ func (c *Collection) Insert(ctx context.Context, id string, vector []float32, me
 				return fmt.Errorf("insert hook failed: %w", err)
 			}
 		}
+		// Hooks may retain their argument; publish a separate owned image.
+		storageEntry.Metadata = cloneMetadata(storageEntry.Metadata)
 		if c.graph != nil && txn.ID != 0 {
 			if err := txn.Commit(ctx); err != nil {
 				return fmt.Errorf("failed to commit graph transaction: %w", err)
