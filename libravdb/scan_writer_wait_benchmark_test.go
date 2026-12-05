@@ -27,6 +27,36 @@ func BenchmarkScanWriterWait(b *testing.B) {
 
 func benchmarkScanWriterWait(b *testing.B, concurrentScan bool) {
 	ctx := context.Background()
+	col, text := setupScanWriterWait(b, ctx)
+	var total time.Duration
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		var ready, proceed chan struct{}
+		var done chan error
+		if concurrentScan {
+			ready, proceed, done = startWriterWaitScan(ctx, col)
+			<-ready
+		}
+		start := time.Now()
+		if concurrentScan {
+			close(proceed)
+		}
+		err := col.Update(ctx, "doc-0000", nil, map[string]interface{}{"content": text})
+		total += time.Since(start)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if concurrentScan {
+			if err := <-done; err != nil {
+				b.Fatal(err)
+			}
+		}
+	}
+	b.ReportMetric(float64(total.Nanoseconds())/float64(b.N), "writer-ns/op")
+}
+
+func setupScanWriterWait(b *testing.B, ctx context.Context) (*Collection, string) {
+	b.Helper()
 	db, err := Open(WithStoragePath(b.TempDir()+"/writer-wait.libravdb"), WithMetrics(false))
 	if err != nil {
 		b.Fatal(err)
@@ -53,31 +83,7 @@ func benchmarkScanWriterWait(b *testing.B, concurrentScan bool) {
 	if err := tx.Commit(ctx); err != nil {
 		b.Fatal(err)
 	}
-	var total time.Duration
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		var ready, proceed chan struct{}
-		var done chan error
-		if concurrentScan {
-			ready, proceed, done = startWriterWaitScan(ctx, col)
-			<-ready
-		}
-		start := time.Now()
-		if concurrentScan {
-			close(proceed)
-		}
-		err := col.Update(ctx, "doc-0000", nil, map[string]interface{}{"content": text})
-		total += time.Since(start)
-		if err != nil {
-			b.Fatal(err)
-		}
-		if concurrentScan {
-			if err := <-done; err != nil {
-				b.Fatal(err)
-			}
-		}
-	}
-	b.ReportMetric(float64(total.Nanoseconds())/float64(b.N), "writer-ns/op")
+	return col, text
 }
 
 func startWriterWaitScan(ctx context.Context, col *Collection) (chan struct{}, chan struct{}, chan error) {
