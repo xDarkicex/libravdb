@@ -117,6 +117,12 @@ func (db *Database) queryWithBoundParamsAndConfigInternal(ctx context.Context, s
 	sql = rewriteNativePgCatalogPrefix(sql)
 	src := []byte(sql)
 
+	// Probe the plan cache before lexing and parsing. A cache hit used to pay a
+	// full parse only to discard the AST and reuse the stored plan.
+	if cached, ok := db.probeSQLPlanCache(sql, src, boundParams, tracker); ok {
+		return newExecutor(db).Execute(ctx, cached)
+	}
+
 	// 1 & 2. Lex & Parse
 	doc := &parser.QueryDoc{}
 	if err := parser.Parse(src, doc); err != nil {
@@ -284,7 +290,8 @@ func (db *Database) queryWithBoundParamsAndConfigInternal(ctx context.Context, s
 	}
 
 	cacheable, parameterSlots := sqlPlanCacheEligible(src, doc)
-	cacheKey := normalizeSQLPlanKey(sql)
+	// Cache slots refer to byte offsets in this exact rewritten SQL string.
+	cacheKey := sql
 	if cacheable && db.sqlPlanCache != nil {
 		if cached, ok := db.sqlPlanCache.get(cacheKey, generation, cat, boundParams, src); ok {
 			if tracker != nil {
@@ -320,6 +327,37 @@ func (db *Database) queryWithBoundParamsAndConfigInternal(ctx context.Context, s
 
 	// 5. Execute Physical Plan
 	return newExecutor(db).Execute(ctx, plan)
+}
+
+// probeSQLPlanCache returns a rebound cached plan when one is valid for this
+// exact SQL text, catalog snapshot, and parameter set.
+//
+// An entry can only exist if an earlier execution parsed this same text, fell
+// through every special-form route in queryWithBoundParamsAndConfigInternal,
+// and found sqlPlanCacheEligible true — put is reached only after all of those.
+// Those routing decisions are pure functions of src, and get revalidates
+// catalog identity and generation, so a hit here returns exactly what the full
+// parse path would have returned. Probing first keeps lex+parse off the
+// cache-hit path.
+//
+// Misses are not counted here: the caller falls through to the ordinary
+// post-parse probe, which owns the miss accounting.
+func (db *Database) probeSQLPlanCache(sql string, src []byte, params *optimizer.ParameterSet, tracker *sqlQueryTracker) (*optimizer.PhysicalPlan, bool) {
+	if db.sqlPlanCache == nil {
+		return nil, false
+	}
+	db.mu.RLock()
+	cat := db.catalog
+	generation := db.catalogGeneration.Load()
+	db.mu.RUnlock()
+	if cat == nil {
+		return nil, false
+	}
+	cached, ok := db.sqlPlanCache.get(sql, generation, cat, params, src)
+	if ok && tracker != nil {
+		tracker.planCacheHits++
+	}
+	return cached, ok
 }
 
 func rewriteNativePgCatalogPrefix(query string) string {
