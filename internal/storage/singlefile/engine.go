@@ -3351,6 +3351,9 @@ func (e *Engine) AppendGraphLabel(ctx context.Context, nodeID uint64, label stri
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
+	if err := e.writesAvailable(); err != nil {
+		return err
+	}
 	if err := e.beginCommit(); err != nil {
 		return err
 	}
@@ -3358,9 +3361,6 @@ func (e *Engine) AppendGraphLabel(ctx context.Context, nodeID uint64, label stri
 
 	if label == "" {
 		return fmt.Errorf("graph label must not be empty")
-	}
-	if err := e.writesAvailable(); err != nil {
-		return err
 	}
 	txID, beginLSN := e.nextTxID(), e.nextLSN()
 	opLSN, commitLSN := e.nextLSN(), e.nextLSN()
@@ -3423,6 +3423,9 @@ func (e *Engine) CreateEdgeKindDefinition(name string, kind uint8, undirected bo
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
+	if err := e.writesAvailable(); err != nil {
+		return err
+	}
 	if err := e.beginCommit(); err != nil {
 		return err
 	}
@@ -3433,9 +3436,6 @@ func (e *Engine) CreateEdgeKindDefinition(name string, kind uint8, undirected bo
 	}
 	if kind == 0 {
 		return fmt.Errorf("edge type kind 0 is reserved")
-	}
-	if err := e.writesAvailable(); err != nil {
-		return err
 	}
 	if existing, ok := e.state.EdgeKinds[name]; ok {
 		if existing == kind {
@@ -4958,14 +4958,14 @@ func (e *Engine) createCollection(name string, config storage.CollectionConfig) 
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
+	if err := e.writesAvailable(); err != nil {
+		return err
+	}
 	if err := e.beginCommit(); err != nil {
 		return err
 	}
 	defer e.endCommit()
 
-	if err := e.writesAvailable(); err != nil {
-		return err
-	}
 	if e.closed.Load() {
 		return fmt.Errorf("database is closed")
 	}

@@ -1,17 +1,53 @@
 package singlefile
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"os"
 	"path/filepath"
+)
+
+const (
+	migrationMarkerMagic   = "LVDBMGR1"
+	migrationMarkerVersion = uint32(1)
+	migrationMarkerSize    = 24 // 8 magic + 4 version + 8 fileID + 4 crc32c
 )
 
 var removeMigrationMarkerFile = os.Remove
 
 func migrationMarkerPath(dbPath string) string {
 	return dbPath + ".upgrade.pending"
+}
+
+func encodeMigrationMarker(fileID uint64) [migrationMarkerSize]byte {
+	var buf [migrationMarkerSize]byte
+	copy(buf[0:8], migrationMarkerMagic)
+	binary.LittleEndian.PutUint32(buf[8:12], migrationMarkerVersion)
+	binary.LittleEndian.PutUint64(buf[12:20], fileID)
+	binary.LittleEndian.PutUint32(buf[20:24], crc32.Checksum(buf[:20], castagnoli))
+	return buf
+}
+
+func validateMigrationMarkerPayload(data []byte, expectedFileID uint64) error {
+	if len(data) != migrationMarkerSize {
+		return fmt.Errorf("migration marker has unexpected size %d", len(data))
+	}
+	if string(data[0:8]) != migrationMarkerMagic {
+		return fmt.Errorf("migration marker has invalid magic")
+	}
+	if version := binary.LittleEndian.Uint32(data[8:12]); version != migrationMarkerVersion {
+		return fmt.Errorf("migration marker has unsupported version %d", version)
+	}
+	if got := binary.LittleEndian.Uint32(data[20:24]); got != crc32.Checksum(data[:20], castagnoli) {
+		return fmt.Errorf("migration marker has invalid checksum")
+	}
+	if got := binary.LittleEndian.Uint64(data[12:20]); got != expectedFileID {
+		return fmt.Errorf("migration marker belongs to a different database")
+	}
+	return nil
 }
 
 // openExistingFenced upgrades legacy files on a separate inode while New holds
@@ -28,13 +64,14 @@ func (e *Engine) openExistingFenced() error {
 		if err := e.writesAvailable(); err != nil {
 			return err
 		}
-		return recoverPendingMigration(e.path)
+		return recoverPendingMigration(e.path, e.fileID)
 	}
 	return e.upgradeLegacyFile(header)
 }
 
 func (e *Engine) upgradeLegacyFile(header *fileHeader) (result error) {
 	original, originalPath := e.file, e.path
+	fileID := header.FileID
 	info, err := inspectLegacyUpgradeSource(original)
 	if err != nil {
 		return err
@@ -69,7 +106,7 @@ func (e *Engine) upgradeLegacyFile(header *fileHeader) (result error) {
 	if err := e.writesAvailable(); err != nil {
 		return fmt.Errorf("recover upgrade candidate: %w", err)
 	}
-	published, err = e.publishUpgradeCandidate(original, originalPath, candidatePath)
+	published, err = e.publishUpgradeCandidate(original, originalPath, candidatePath, fileID)
 	return err
 }
 
@@ -110,18 +147,18 @@ func createCompactionFile(original *os.File, path string) (_ *os.File, result er
 	return candidate, nil
 }
 
-func (e *Engine) publishUpgradeCandidate(original *os.File, originalPath, candidatePath string) (bool, error) {
+func (e *Engine) publishUpgradeCandidate(original *os.File, originalPath, candidatePath string, fileID uint64) (bool, error) {
 	if err := validateReplacementMetadata(original, e.file, originalPath); err != nil {
 		return false, err
 	}
 	if err := e.file.Sync(); err != nil {
 		return false, fmt.Errorf("sync upgrade candidate: %w", err)
 	}
-	if err := armMigrationMarker(originalPath); err != nil {
+	if err := armMigrationMarker(originalPath, fileID); err != nil {
 		return false, err
 	}
 	if err := replaceDatabaseFile(candidatePath, originalPath); err != nil {
-		cleanupErr := cleanupUnpublishedMigrationMarker(original, originalPath)
+		cleanupErr := cleanupUnpublishedMigrationMarker(original, originalPath, fileID)
 		return false, errors.Join(fmt.Errorf("publish upgrade candidate: %w", err), cleanupErr)
 	}
 	e.path = originalPath
@@ -131,75 +168,159 @@ func (e *Engine) publishUpgradeCandidate(original *os.File, originalPath, candid
 	if err := syncDatabaseParent(originalPath); err != nil {
 		return true, fmt.Errorf("sync upgrade directory: %w", err)
 	}
-	if err := removeMigrationMarker(migrationMarkerPath(originalPath)); err != nil {
+	if err := removeValidatedMigrationMarker(migrationMarkerPath(originalPath), fileID); err != nil {
 		return true, err
 	}
 	return true, nil
 }
 
-func armMigrationMarker(dbPath string) error {
+func armMigrationMarker(dbPath string, fileID uint64) error {
 	markerPath := migrationMarkerPath(dbPath)
-	marker, err := os.OpenFile(markerPath, os.O_RDWR|os.O_CREATE|oNoFollow, 0600)
+	marker, err := os.OpenFile(markerPath, os.O_RDWR|os.O_CREATE|os.O_EXCL|oNoFollow, 0600)
+	if errors.Is(err, os.ErrExist) {
+		return reuseValidatedMigrationMarker(markerPath, fileID)
+	}
 	if err != nil {
 		return fmt.Errorf("create migration marker: %w", err)
 	}
-	if err := verifyMigrationMarkerOpen(marker, markerPath); err != nil {
+	return finalizeCreatedMigrationMarker(marker, markerPath, fileID)
+}
+
+func finalizeCreatedMigrationMarker(marker *os.File, markerPath string, fileID uint64) error {
+	info, err := verifyMigrationMarkerOpen(marker, markerPath)
+	if err != nil {
 		return errors.Join(err, marker.Close())
 	}
-	syncErr := marker.Sync()
+	payload := encodeMigrationMarker(fileID)
+	_, writeErr := marker.Write(payload[:])
+	var syncErr error
+	if writeErr == nil {
+		syncErr = marker.Sync()
+	}
 	closeErr := marker.Close()
-	if err := errors.Join(syncErr, closeErr); err != nil {
-		return errors.Join(fmt.Errorf("sync migration marker: %w", err), removeMigrationMarker(markerPath))
+	if err := errors.Join(writeErr, syncErr, closeErr); err != nil {
+		return errors.Join(fmt.Errorf("sync migration marker: %w", err), removeMarkerIfSameFile(markerPath, info))
 	}
 	if err := syncDatabaseParent(markerPath); err != nil {
-		return errors.Join(fmt.Errorf("sync migration marker directory: %w", err), removeMigrationMarker(markerPath))
+		return errors.Join(fmt.Errorf("sync migration marker directory: %w", err), removeMarkerIfSameFile(markerPath, info))
 	}
 	return nil
 }
 
-func verifyMigrationMarkerOpen(marker *os.File, markerPath string) error {
-	info, err := marker.Stat()
+func reuseValidatedMigrationMarker(markerPath string, fileID uint64) error {
+	if _, err := openValidatedMigrationMarker(markerPath, fileID, true); err != nil {
+		return fmt.Errorf("existing migration marker is invalid: %w", err)
+	}
+	if err := syncDatabaseParent(markerPath); err != nil {
+		return fmt.Errorf("sync migration marker directory: %w", err)
+	}
+	return nil
+}
+
+func precheckMigrationMarkerPath(markerPath string) (os.FileInfo, error) {
+	info, err := os.Lstat(markerPath)
 	if err != nil {
-		return fmt.Errorf("inspect migration marker: %w", err)
+		return nil, fmt.Errorf("inspect migration marker: %w", err)
 	}
 	if !info.Mode().IsRegular() {
-		return fmt.Errorf("migration marker is not a regular file")
+		return nil, fmt.Errorf("migration marker is not a regular file")
 	}
 	if err := verifyMarkerLinkCount(info); err != nil {
-		return err
+		return nil, err
+	}
+	return info, nil
+}
+
+func openValidatedMigrationMarker(markerPath string, fileID uint64, syncFile bool) (os.FileInfo, error) {
+	if _, err := precheckMigrationMarkerPath(markerPath); err != nil {
+		return nil, err
+	}
+	marker, err := os.OpenFile(markerPath, os.O_RDONLY|oNoFollow|oNonBlock, 0)
+	if err != nil {
+		return nil, fmt.Errorf("open migration marker: %w", err)
+	}
+	info, err := verifyMigrationMarkerOpen(marker, markerPath)
+	if err != nil {
+		return nil, errors.Join(err, marker.Close())
+	}
+	data, readErr := readMigrationMarkerBytes(marker)
+	if readErr != nil {
+		return nil, errors.Join(readErr, marker.Close())
+	}
+	if err := validateMigrationMarkerPayload(data, fileID); err != nil {
+		return nil, errors.Join(err, marker.Close())
+	}
+	var syncErr error
+	if syncFile {
+		syncErr = marker.Sync()
+	}
+	if err := errors.Join(syncErr, marker.Close()); err != nil {
+		return nil, fmt.Errorf("sync migration marker: %w", err)
+	}
+	return info, nil
+}
+
+func readMigrationMarkerBytes(marker *os.File) ([]byte, error) {
+	var buf [migrationMarkerSize + 1]byte
+	n, err := io.ReadFull(marker, buf[:])
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return nil, fmt.Errorf("read migration marker: %w", err)
+	}
+	return buf[:n], nil
+}
+
+func verifyMigrationMarkerOpen(marker *os.File, markerPath string) (os.FileInfo, error) {
+	info, err := marker.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("inspect migration marker: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("migration marker is not a regular file")
+	}
+	if err := verifyMarkerLinkCount(info); err != nil {
+		return nil, err
 	}
 	pathInfo, err := os.Lstat(markerPath)
 	if err != nil {
-		return fmt.Errorf("inspect migration marker path: %w", err)
+		return nil, fmt.Errorf("inspect migration marker path: %w", err)
 	}
 	if !os.SameFile(info, pathInfo) {
-		return fmt.Errorf("migration marker path changed during upgrade")
+		return nil, fmt.Errorf("migration marker path changed during upgrade")
 	}
-	return nil
+	return info, nil
 }
 
-func recoverPendingMigration(dbPath string) error {
+func recoverPendingMigration(dbPath string, fileID uint64) error {
 	markerPath := migrationMarkerPath(dbPath)
-	info, err := os.Lstat(markerPath)
-	if errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Lstat(markerPath); errors.Is(err, os.ErrNotExist) {
 		return nil
-	}
-	if err != nil {
+	} else if err != nil {
 		return fmt.Errorf("inspect migration marker: %w", err)
 	}
-	if !info.Mode().IsRegular() {
-		return fmt.Errorf("migration marker is not a regular file")
-	}
-	if err := verifyMarkerLinkCount(info); err != nil {
+	info, err := openValidatedMigrationMarker(markerPath, fileID, false)
+	if err != nil {
 		return err
 	}
 	if err := syncDatabaseParent(dbPath); err != nil {
 		return fmt.Errorf("sync database directory on open: %w", err)
 	}
-	return removeMigrationMarker(markerPath)
+	return removeMarkerIfSameFile(markerPath, info)
 }
 
-func removeMigrationMarker(markerPath string) error {
+func removeValidatedMigrationMarker(markerPath string, fileID uint64) error {
+	if _, err := os.Lstat(markerPath); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return fmt.Errorf("inspect migration marker before removal: %w", err)
+	}
+	info, err := openValidatedMigrationMarker(markerPath, fileID, false)
+	if err != nil {
+		return err
+	}
+	return removeMarkerIfSameFile(markerPath, info)
+}
+
+func removeMarkerIfSameFile(markerPath string, expected os.FileInfo) error {
 	info, err := os.Lstat(markerPath)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -213,13 +334,16 @@ func removeMigrationMarker(markerPath string) error {
 	if err := verifyMarkerLinkCount(info); err != nil {
 		return err
 	}
+	if !os.SameFile(expected, info) {
+		return fmt.Errorf("migration marker changed before removal")
+	}
 	if err := removeMigrationMarkerFile(markerPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("remove migration marker: %w", err)
 	}
 	return nil
 }
 
-func cleanupUnpublishedMigrationMarker(original *os.File, originalPath string) error {
+func cleanupUnpublishedMigrationMarker(original *os.File, originalPath string, fileID uint64) error {
 	origInfo, err := original.Stat()
 	if err != nil {
 		return nil
@@ -228,7 +352,7 @@ func cleanupUnpublishedMigrationMarker(original *os.File, originalPath string) e
 	if err != nil || !os.SameFile(origInfo, curInfo) {
 		return nil
 	}
-	return removeMigrationMarker(migrationMarkerPath(originalPath))
+	return removeValidatedMigrationMarker(migrationMarkerPath(originalPath), fileID)
 }
 
 func validateReplacementMetadata(original, candidate *os.File, originalPath string) error {

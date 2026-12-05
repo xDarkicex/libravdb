@@ -86,19 +86,24 @@ Downgrading or mixing old and new writers is unsupported.
 
 Upgrades require all writers to use the same stable database path and the
 engine's cooperative inode locking protocol. Before renaming the recovered
-replacement into place, the upgrader creates and fsyncs a per-database
-migration marker (`<path>.upgrade.pending`) and syncs the parent directory.
-After publication, it syncs the parent directory again and removes the marker.
-Ordinary opens of an already-upgraded database check for that marker under the
-commit lock and skip the parent directory sync when no marker is present; if a
-marker remains from an interrupted or failed post-rename sync, the next opener
-syncs the parent directory and removes the marker before acknowledging the open
-(failing closed if the marker is non-regular or hard-linked, the directory sync
-fails, or marker removal fails). This marker covers legacy-to-feed migration
-only; it does not alter pre-existing compaction parent-sync reopen semantics
-(compaction disables writes on the failing handle and already-open handles
-sync the parent directory on inode replacement, while a brand-new opener after
-a failed compaction directory sync does not observe a migration marker).
+replacement into place, the upgrader exclusively creates (`O_CREAT|O_EXCL`)
+and fsyncs a per-database migration marker (`<path>.upgrade.pending`) carrying
+a checksummed header bound to the database `FileID`, and syncs the parent
+directory. After publication, it syncs the parent directory again and removes
+the validated marker. Ordinary opens of an already-upgraded database check for
+that marker under the commit lock and skip the parent directory sync when no
+marker is present; if a validated marker for the same `FileID` remains from an
+interrupted or failed post-rename sync, the next opener syncs the parent
+directory and removes the marker before acknowledging the open. Pre-existing
+unrelated files, partial or corrupt markers, stale markers belonging to a
+different `FileID`, symlinks, directories, and hard links at
+`<path>.upgrade.pending` always fail closed without modifying or deleting the
+file; failed directory syncs or marker removals also fail closed. This marker
+covers legacy-to-feed migration only; it does not alter pre-existing compaction
+parent-sync reopen semantics (compaction disables writes on the failing handle
+and already-open handles sync the parent directory before reloading a
+replacement inode, while a brand-new opener after a failed compaction directory
+sync does not observe a migration marker).
 
 The upgrade rejects existing hard links; callers must not create links, rename
 path components, or replace files concurrently with an upgrade. Advisory locks

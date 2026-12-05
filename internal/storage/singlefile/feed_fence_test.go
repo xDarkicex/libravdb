@@ -15,8 +15,29 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/xDarkicex/libravdb/internal/index"
 	"github.com/xDarkicex/libravdb/internal/storage"
 )
+
+func readTestFileID(t *testing.T, path string) uint64 {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) < 24 {
+		t.Fatalf("database header too short: %d bytes", len(data))
+	}
+	return binary.LittleEndian.Uint64(data[16:24])
+}
+
+func writeValidTestMarker(t *testing.T, dbPath string, fileID uint64) {
+	t.Helper()
+	payload := encodeMigrationMarker(fileID)
+	if err := os.WriteFile(migrationMarkerPath(dbPath), payload[:], 0600); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func makeLegacyFeed(t *testing.T) (string, string) {
 	t.Helper()
@@ -179,14 +200,12 @@ func TestFeedFencePreRenameMarkerSyncFailureLeavesLegacy(t *testing.T) {
 
 func TestFeedFenceCrashBeforeRenameStaleMarkerRetry(t *testing.T) {
 	path, cursor := makeLegacyFeed(t)
-	if err := os.WriteFile(migrationMarkerPath(path), nil, 0600); err != nil {
-		t.Fatal(err)
-	}
+	writeValidTestMarker(t, path, readTestFileID(t, path))
 	e := coordinationEngine(t, path)
 	assertMarkerAbsent(t, path)
 	assertFileMagic(t, path, fileMagic)
 	if got := len(feedRead(t, e, cursor, 10).Rows.Operations); got != 2 {
-		t.Fatalf("got %d changes after stale-marker upgrade, want 2", got)
+		t.Fatalf("got %d changes after valid-marker upgrade retry, want 2", got)
 	}
 }
 
@@ -196,9 +215,7 @@ func TestFeedFenceStaleMarkerOnUpgradedDBRecoversOnce(t *testing.T) {
 	if err := e.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(migrationMarkerPath(path), nil, 0600); err != nil {
-		t.Fatal(err)
-	}
+	writeValidTestMarker(t, path, readTestFileID(t, path))
 	original := syncDatabaseParent
 	t.Cleanup(func() { syncDatabaseParent = original })
 	var syncCalls int
@@ -282,6 +299,8 @@ func TestFeedFenceRejectsUnsafeMarkerPaths(t *testing.T) {
 	t.Run("symlink_on_upgraded_open", testRejectsSymlinkMarkerOnUpgradedOpen)
 	t.Run("directory_marker", testRejectsDirectoryMarker)
 	t.Run("hardlink_marker", testRejectsHardLinkMarker)
+	t.Run("fifo_on_upgrade", testRejectsFIFOMarkerOnUpgrade)
+	t.Run("fifo_on_upgraded_open", testRejectsFIFOMarkerOnUpgradedOpen)
 }
 
 func testRejectsSymlinkMarkerOnUpgrade(t *testing.T) {
@@ -341,6 +360,40 @@ func testRejectsHardLinkMarker(t *testing.T) {
 		t.Fatal("upgrade accepted hard-linked migration marker")
 	}
 	assertFileBytes(t, alias, []byte("keep"))
+}
+
+func testRejectsFIFOMarkerOnUpgrade(t *testing.T) {
+	path, _ := makeLegacyFeed(t)
+	marker := migrationMarkerPath(path)
+	if err := syscall.Mkfifo(marker, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := New(path); err == nil {
+		t.Fatal("upgrade accepted FIFO at migration marker path")
+	}
+	info, err := os.Lstat(marker)
+	if err != nil || info.Mode()&os.ModeNamedPipe == 0 {
+		t.Fatalf("FIFO marker missing or altered: info=%v err=%v", info, err)
+	}
+}
+
+func testRejectsFIFOMarkerOnUpgradedOpen(t *testing.T) {
+	path, _ := makeLegacyFeed(t)
+	e := coordinationEngine(t, path)
+	if err := e.Close(); err != nil {
+		t.Fatal(err)
+	}
+	marker := migrationMarkerPath(path)
+	if err := syscall.Mkfifo(marker, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := New(path); err == nil {
+		t.Fatal("open accepted FIFO at migration marker path")
+	}
+	info, err := os.Lstat(marker)
+	if err != nil || info.Mode()&os.ModeNamedPipe == 0 {
+		t.Fatalf("FIFO marker missing or altered: info=%v err=%v", info, err)
+	}
 }
 
 func TestFeedFenceConcurrentOpenersSerializeAcrossSyncFailure(t *testing.T) {
@@ -630,5 +683,183 @@ func assertFailedOpenReleased(t *testing.T, e *Engine, rd *reverseDirectory, col
 	}
 	if collection.vectorSFLs != nil || collection.vectorSlots != nil || collection.vectorSlotSegments != nil {
 		t.Fatal("failed open retained vector slabs")
+	}
+}
+
+func TestFeedFencePreservesPreexistingMarkerFiles(t *testing.T) {
+	cases := []struct {
+		name      string
+		upgraded  bool
+		makeBytes func(fileID uint64) []byte
+	}{
+		{
+			name:      "unrelated_file_on_upgrade",
+			upgraded:  false,
+			makeBytes: func(uint64) []byte { return []byte("user data") },
+		},
+		{
+			name:      "unrelated_file_on_upgraded_open",
+			upgraded:  true,
+			makeBytes: func(uint64) []byte { return []byte("user data") },
+		},
+		{
+			name:      "empty_partial_marker_on_upgrade",
+			upgraded:  false,
+			makeBytes: func(uint64) []byte { return nil },
+		},
+		{
+			name:      "truncated_marker_on_upgraded_open",
+			upgraded:  true,
+			makeBytes: func(id uint64) []byte { b := encodeMigrationMarker(id); return b[:10] },
+		},
+		{
+			name:      "foreign_fileid_marker_on_upgrade",
+			upgraded:  false,
+			makeBytes: func(id uint64) []byte { b := encodeMigrationMarker(id ^ 1); return b[:] },
+		},
+		{
+			name:      "foreign_fileid_marker_on_upgraded_open",
+			upgraded:  true,
+			makeBytes: func(id uint64) []byte { b := encodeMigrationMarker(id ^ 1); return b[:] },
+		},
+		{
+			name:     "corrupt_checksum_marker_on_upgraded_open",
+			upgraded: true,
+			makeBytes: func(id uint64) []byte {
+				b := encodeMigrationMarker(id)
+				b[migrationMarkerSize-1] ^= 0xff
+				return b[:]
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assertPreexistingMarkerFailClosed(t, tc.upgraded, tc.makeBytes)
+		})
+	}
+}
+
+func assertPreexistingMarkerFailClosed(t *testing.T, upgraded bool, makeBytes func(uint64) []byte) {
+	t.Helper()
+	path, cursor := makeLegacyFeed(t)
+	if upgraded {
+		e := coordinationEngine(t, path)
+		if err := e.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := makeBytes(readTestFileID(t, path))
+	marker := migrationMarkerPath(path)
+	if err := os.WriteFile(marker, want, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := New(path); err == nil {
+		t.Fatalf("open succeeded despite invalid preexisting marker %s", marker)
+	}
+	assertFileBytes(t, marker, want)
+	if !upgraded {
+		assertFileMagic(t, path, legacyFileMagic)
+	}
+	if err := os.Remove(marker); err != nil {
+		t.Fatal(err)
+	}
+	e := coordinationEngine(t, path)
+	if got := len(feedRead(t, e, cursor, 10).Rows.Operations); got != 2 {
+		t.Fatalf("got %d changes after moving unrelated file aside, want 2", got)
+	}
+}
+
+func setupReplacementFixture(t *testing.T) (*Engine, *Engine, *persistedCollection) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "db")
+	writer := coordinationEngine(t, path)
+	if err := writer.createCollection("rows", storage.CollectionConfig{Dimension: 1}); err != nil {
+		t.Fatal(err)
+	}
+	col, err := writer.GetCollection("rows")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := col.Insert(context.Background(), &index.VectorEntry{ID: "a", Vector: []float32{1}}); err != nil {
+		t.Fatal(err)
+	}
+	other := coordinationEngine(t, path)
+	old := other.state.Collections["rows"]
+	if len(old.vectorSFLs) == 0 {
+		t.Fatal("fixture has no vector slab")
+	}
+	return writer, other, old
+}
+
+func TestFeedReplacementSyncFailureKeepsOldStateAndStopsRepeatedReload(t *testing.T) {
+	writer, other, old := setupReplacementFixture(t)
+	original := syncDatabaseParent
+	t.Cleanup(func() { syncDatabaseParent = original })
+	syncDatabaseParent = func(string) error { return errors.New("injected") }
+	if err := writer.Compact(); err == nil {
+		t.Fatal("expected compaction failure")
+	}
+	if err := other.createCollection("first", storage.CollectionConfig{Dimension: 1}); err == nil {
+		t.Fatal("expected replacement reload failure")
+	}
+	if other.state.Collections["rows"] != old {
+		t.Fatal("failed directory sync replaced engine state before durability")
+	}
+	if err := other.createCollection("second", storage.CollectionConfig{Dimension: 1}); err == nil {
+		t.Fatal("expected second write on write-disabled engine to fail")
+	}
+	if err := other.refreshIfBehind(); err == nil {
+		t.Fatal("expected refreshIfBehind on write-disabled replaced handle to fail")
+	}
+	if other.state.Collections["rows"] != old {
+		t.Fatal("write-disabled engine reloaded and replaced its state again")
+	}
+	syncDatabaseParent = original
+	if err := other.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if len(old.vectorSFLs) != 0 {
+		t.Fatalf("Close did not release vector slabs: %d remaining", len(old.vectorSFLs))
+	}
+}
+
+type failingDeltaIndexProvider struct{}
+
+func (failingDeltaIndexProvider) SerializeIndex(string) ([]byte, error) { return nil, nil }
+func (failingDeltaIndexProvider) DeserializeIndex(string, []byte, *storage.CollectionConfig) error {
+	return nil
+}
+func (failingDeltaIndexProvider) RebuildIndex(string, *storage.CollectionConfig) error { return nil }
+func (failingDeltaIndexProvider) IndexTypeVersion(string) (uint8, uint16)              { return 0, 0 }
+func (failingDeltaIndexProvider) SnapshotVectors(context.Context) error                { return nil }
+
+func TestFeedReplacementIndexRefreshFailureFreesDetachedOldSlabs(t *testing.T) {
+	writer, other, old := setupReplacementFixture(t)
+	other.mu.Lock()
+	other.indexProvider = failingDeltaIndexProvider{}
+	other.mu.Unlock()
+	col, err := writer.GetCollection("rows")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := col.Insert(context.Background(), &index.VectorEntry{ID: "b", Vector: []float32{2}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Compact(); err != nil {
+		t.Fatalf("compact: %v", err)
+	}
+	if err := other.createCollection("next", storage.CollectionConfig{Dimension: 1}); err == nil {
+		t.Fatal("expected index refresh failure after replacement")
+	}
+	if other.state.Collections["rows"] == old || len(old.vectorSFLs) != 0 {
+		t.Fatalf("expected new state and freed old slabs, same=%v slabs=%d", other.state.Collections["rows"] == old, len(old.vectorSFLs))
+	}
+	installed := other.state.Collections["rows"]
+	if err := other.createCollection("again", storage.CollectionConfig{Dimension: 1}); err == nil {
+		t.Fatal("expected write-disabled engine to reject subsequent write")
+	}
+	if other.state.Collections["rows"] != installed {
+		t.Fatal("write-disabled engine reloaded and replaced state again")
 	}
 }
