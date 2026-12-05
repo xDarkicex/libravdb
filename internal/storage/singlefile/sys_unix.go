@@ -8,12 +8,23 @@ import (
 	"syscall"
 )
 
-const oNoFollow = syscall.O_NOFOLLOW
+const (
+	oNoFollow = syscall.O_NOFOLLOW
+	oNonBlock = syscall.O_NONBLOCK
+)
 
 func requireSingleLink(info os.FileInfo) error {
 	stat, ok := info.Sys().(*syscall.Stat_t)
 	if !ok || stat.Nlink != 1 {
 		return fmt.Errorf("database upgrade requires exactly one hard link")
+	}
+	return nil
+}
+
+func verifyMarkerLinkCount(info os.FileInfo) error {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || stat.Nlink != 1 {
+		return fmt.Errorf("migration marker must have a single hard link")
 	}
 	return nil
 }
