@@ -82,7 +82,7 @@ func decodeChangeCatalog(frame walRecord) (changeMutation, error) {
 	}
 }
 func appendChange(rows *storage.ChangeRows, slab changeColumns, commit changeCommit, offset uint32) {
-	m := slab.at(commit.RowStart + offset)
+	m := slab.at(commit.RowStart + uint64(offset))
 	rows.BeforeLSNs = append(rows.BeforeLSNs, commit.BeforeLSN)
 	rows.CommitLSNs = append(rows.CommitLSNs, commit.LSN)
 	rows.MutationLSNs = append(rows.MutationLSNs, m.LSN)
@@ -119,21 +119,26 @@ func (rows *changeColumns) appendMutations(mutations []changeMutation) {
 	}
 }
 
-func (rows changeColumns) clone() changeColumns {
-	if len(rows.Operations) == 0 {
+// snapshot returns a capacity-capped view of the immutable [0:n] prefix of
+// rows. Callers holding e.mu.Lock() assign this view to both e.state.ChangeRows
+// and the captured snapshot so subsequent appends allocate fresh backing arrays
+// without copying retained columns or racing with concurrent snapshot encoding.
+func (rows changeColumns) snapshot() changeColumns {
+	n := len(rows.Operations)
+	if n == 0 {
 		return changeColumns{}
 	}
 	return changeColumns{
-		LSNs:        append([]uint64(nil), rows.LSNs...),
-		Sources:     append([]uint64(nil), rows.Sources...),
-		Targets:     append([]uint64(nil), rows.Targets...),
-		Collections: append([]string(nil), rows.Collections...),
-		IDs:         append([]string(nil), rows.IDs...),
-		Operations:  append([]string(nil), rows.Operations...),
-		Kinds:       append([]uint8(nil), rows.Kinds...),
+		LSNs:        rows.LSNs[:n:n],
+		Sources:     rows.Sources[:n:n],
+		Targets:     rows.Targets[:n:n],
+		Collections: rows.Collections[:n:n],
+		IDs:         rows.IDs[:n:n],
+		Operations:  rows.Operations[:n:n],
+		Kinds:       rows.Kinds[:n:n],
 	}
 }
-func (rows changeColumns) at(i uint32) changeMutation {
+func (rows changeColumns) at(i uint64) changeMutation {
 	return changeMutation{LSN: rows.LSNs[i], Source: rows.Sources[i], Target: rows.Targets[i], Collection: rows.Collections[i], ID: rows.IDs[i], Operation: rows.Operations[i], Kind: rows.Kinds[i]}
 }
 

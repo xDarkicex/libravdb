@@ -3907,11 +3907,13 @@ func (e *Engine) checkpointLocked() error {
 }
 
 func captureState(e *Engine) *persistedState {
+	frozenRows := e.state.ChangeRows.snapshot()
+	e.state.ChangeRows = frozenRows
 	cloned := &persistedState{
 		ChangeFeedVersion:      e.state.ChangeFeedVersion,
 		ChangeStartLSN:         e.state.ChangeStartLSN,
 		ChangeCommits:          append([]changeCommit(nil), e.state.ChangeCommits...),
-		ChangeRows:             e.state.ChangeRows.clone(),
+		ChangeRows:             frozenRows,
 		NextCollectionID:       e.state.NextCollectionID,
 		NextGraphNodeID:        e.state.NextGraphNodeID,
 		TombstonedGraphNodeIDs: append([]uint64(nil), e.state.TombstonedGraphNodeIDs...),

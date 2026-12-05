@@ -28,7 +28,7 @@ type changeCommit struct {
 	Timestamp int64
 	LSN       uint64
 	Nonce     [16]byte
-	RowStart  uint32
+	RowStart  uint64
 	RowCount  uint32
 }
 
@@ -105,7 +105,7 @@ func (e *Engine) publishChanges(staged stagedChangeCommit) {
 		Timestamp: staged.Timestamp,
 		LSN:       staged.LSN,
 		Nonce:     staged.Nonce,
-		RowStart:  uint32(len(e.state.ChangeRows.Operations)),
+		RowStart:  uint64(len(e.state.ChangeRows.Operations)),
 		RowCount:  uint32(len(staged.Rows)),
 	}
 	if len(commits) > 0 {

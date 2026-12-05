@@ -24,14 +24,15 @@ func encodeChanges(state *persistedState, enc *util.BinaryEncoder) error {
 }
 
 func encodeChangeCommit(commit changeCommit, slab changeColumns, enc *util.BinaryEncoder) error {
-	if uint64(commit.RowStart)+uint64(commit.RowCount) > uint64(len(slab.Operations)) {
+	slabLen := uint64(len(slab.Operations))
+	if commit.RowStart > slabLen || uint64(commit.RowCount) > slabLen-commit.RowStart {
 		return fmt.Errorf("invalid change row bounds")
 	}
 	enc.WriteUint64(commit.LSN)
 	enc.WriteBytes(commit.Nonce[:])
 	enc.WriteUint32(commit.RowCount)
 	for i := uint32(0); i < commit.RowCount; i++ {
-		encodeChangeReference(enc, slab.at(commit.RowStart+i))
+		encodeChangeReference(enc, slab.at(commit.RowStart+uint64(i)))
 	}
 	return nil
 }
@@ -113,7 +114,7 @@ func readChangeRowCount(dec *util.BinaryDecoder, totalRows uint64) (uint32, erro
 	if uint64(rowCount) > uint64(len(dec.Data)-dec.Off)/18 {
 		return 0, fmt.Errorf("invalid mutation count")
 	}
-	if totalRows+uint64(rowCount) > math.MaxUint32 {
+	if totalRows > uint64(math.MaxInt)-uint64(rowCount) {
 		return 0, fmt.Errorf("too many change mutations")
 	}
 	return rowCount, nil
@@ -204,7 +205,7 @@ func decodeChangeCommitInto(dec *util.BinaryDecoder, rows *changeColumns, intern
 	if err != nil {
 		return commit, idOff, err
 	}
-	commit.RowStart = uint32(len(rows.Operations))
+	commit.RowStart = uint64(len(rows.Operations))
 	commit.RowCount = rowCount
 	for i := uint32(0); i < rowCount; i++ {
 		var m changeMutation

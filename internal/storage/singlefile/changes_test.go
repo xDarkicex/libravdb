@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
+	"sync"
 	"testing"
 	"testing/quick"
 
@@ -581,5 +583,71 @@ func TestChangesSnapshotCodecRejectsCorruptFeedInputs(t *testing.T) {
 	}
 	if err := encodeChanges(badState, &util.BinaryEncoder{}); err == nil {
 		t.Fatal("expected error for out-of-bounds change row slice")
+	}
+	wrapState := &persistedState{
+		ChangeCommits: []changeCommit{{LSN: 1, Nonce: testNonce(1), RowStart: math.MaxUint64, RowCount: 1}},
+		ChangeRows:    allocateChangeColumns(2),
+	}
+	wrapState.ChangeRows.append(changeMutation{LSN: 1, Operation: "record_put"})
+	if err := encodeChanges(wrapState, &util.BinaryEncoder{}); err == nil {
+		t.Fatal("expected error for uint64 RowStart+RowCount wraparound")
+	}
+	overflowEnc := &util.BinaryEncoder{}
+	overflowEnc.WriteUint32(1)
+	overflowEnc.Buf = append(overflowEnc.Buf, make([]byte, 32)...)
+	if _, err := readChangeRowCount(&util.BinaryDecoder{Data: overflowEnc.Buf}, uint64(math.MaxInt)); err == nil {
+		t.Fatal("expected error for totalRows overflow beyond math.MaxInt")
+	}
+}
+
+func TestChangesCaptureStateZeroCopyConcurrentPublishRace(t *testing.T) {
+	e := feedEngine(t)
+	feedWrite(t, e, 4)
+
+	e.mu.Lock()
+	snap := captureState(e)
+	baseline, err := encodeStateBinary(snap)
+	e.mu.Unlock()
+	if err != nil {
+		t.Fatalf("encode baseline snapshot: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 8)
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 20; i++ {
+				got, encErr := encodeStateBinary(snap)
+				if encErr != nil {
+					errCh <- encErr
+					return
+				}
+				if !bytes.Equal(baseline, got) {
+					errCh <- errors.New("concurrent snapshot encoding diverged")
+					return
+				}
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 40; i++ {
+			e.mu.Lock()
+			lsn := e.lastLSN.Add(1)
+			e.publishChanges(stagedChangeCommit{
+				LSN:   lsn,
+				Nonce: testNonce(byte(i + 1)),
+				Rows:  []changeMutation{{LSN: lsn, Collection: "rows", ID: "concurrent", Operation: "record_put"}},
+			})
+			e.mu.Unlock()
+		}
+	}()
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
 	}
 }
