@@ -233,6 +233,7 @@ type persistedState struct {
 	ChangeFeedVersion      uint32                          `json:"change_feed_version,omitempty"`
 	ChangeStartLSN         uint64                          `json:"change_start_lsn,omitempty"`
 	ChangeCommits          []changeCommit                  `json:"change_commits,omitempty"`
+	ChangeRows             changeColumns                   `json:"change_rows,omitempty"`
 	Collections            map[string]*persistedCollection `json:"collections"`
 	NextCollectionID       uint64                          `json:"next_collection_id"`
 	NextGraphNodeID        uint64                          `json:"next_graph_node_id"`
@@ -495,7 +496,7 @@ type Engine struct {
 
 	// Pending commit timestamp buffers set by makeTxCommitFrame and consumed
 	// by recordPendingCommitLocked after WAL sync succeeds.
-	pendingChanges   []changeCommit
+	pendingChanges   []stagedChangeCommit
 	pendingCommitLSN uint64
 	pendingCommitTS  int64
 
@@ -976,6 +977,11 @@ func (e *Engine) openExisting() error {
 		e.fail(fmt.Errorf("read header: %w", err))
 		return err
 	}
+	return e.openExistingWithHeader(header)
+}
+
+func (e *Engine) openExistingWithHeader(header *fileHeader) error {
+	e.status.Store(int32(storage.StatusStarting))
 	e.fileID = header.FileID
 
 	chosen, err := e.selectRecoveryCandidate()
@@ -3901,10 +3907,13 @@ func (e *Engine) checkpointLocked() error {
 }
 
 func captureState(e *Engine) *persistedState {
+	frozenRows := e.state.ChangeRows.snapshot()
+	e.state.ChangeRows = frozenRows
 	cloned := &persistedState{
 		ChangeFeedVersion:      e.state.ChangeFeedVersion,
 		ChangeStartLSN:         e.state.ChangeStartLSN,
 		ChangeCommits:          append([]changeCommit(nil), e.state.ChangeCommits...),
+		ChangeRows:             frozenRows,
 		NextCollectionID:       e.state.NextCollectionID,
 		NextGraphNodeID:        e.state.NextGraphNodeID,
 		TombstonedGraphNodeIDs: append([]uint64(nil), e.state.TombstonedGraphNodeIDs...),
@@ -4813,7 +4822,8 @@ func (e *Engine) recordPendingCommitLocked() {
 		e.publishChanges(commit)
 		e.recordCommitLocked(commit.LSN, commit.Timestamp)
 	}
-	e.pendingChanges = nil
+	clear(e.pendingChanges)
+	e.pendingChanges = e.pendingChanges[:0]
 	if e.pendingCommitLSN != 0 {
 		e.recordCommitLocked(e.pendingCommitLSN, e.pendingCommitTS)
 		e.pendingCommitLSN = 0

@@ -894,6 +894,7 @@ func writeCollection(enc *util.BinaryEncoder, collection *persistedCollection) e
 
 func estimateStateSize(state *persistedState) int {
 	size := 1 + 8 + 8 + 4 + len(state.TombstonedGraphNodeIDs)*8 + 4 + len(state.CommitCatalog)*16 + 8 // version + IDs + tombstones + catalog + collection count
+	size += 12 + len(state.ChangeCommits)*32 + len(state.ChangeRows.Operations)*32
 	for name, collection := range state.Collections {
 		size += 4 + len(name)
 		size += estimateCollectionSize(collection)

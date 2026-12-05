@@ -21,18 +21,28 @@ type changeMutation struct {
 	Kind       uint8
 }
 
+// changeCommit indexes a contiguous slice [RowStart : RowStart+RowCount] in
+// persistedState.ChangeRows.
 type changeCommit struct {
 	BeforeLSN uint64
 	Timestamp int64
 	LSN       uint64
 	Nonce     [16]byte
-	Rows      changeColumns
+	RowStart  uint64
+	RowCount  uint32
+}
+
+type stagedChangeCommit struct {
+	Timestamp int64
+	LSN       uint64
+	Nonce     [16]byte
+	Rows      []changeMutation
 }
 
 // prepareChanges runs before append releases pooled WAL payloads. Only small
 // identifiers are retained; vectors and metadata never enter the feed.
-func prepareChanges(frames []walRecord) (changeCommit, error) {
-	var result changeCommit
+func prepareChanges(frames []walRecord) (stagedChangeCommit, error) {
+	var result stagedChangeCommit
 	for _, frame := range frames {
 		if frame.Header.RecordType == recordTypeTxCommit {
 			result.LSN = frame.Header.LSN
@@ -49,10 +59,10 @@ func prepareChanges(frames []walRecord) (changeCommit, error) {
 			return result, err
 		}
 		if mutation.Operation != "" {
-			if result.Rows.Operations == nil {
-				result.Rows = allocateChangeColumns(max(len(frames)-2, 0))
+			if result.Rows == nil {
+				result.Rows = make([]changeMutation, 0, max(len(frames)-2, 1))
 			}
-			result.Rows.append(mutation)
+			result.Rows = append(result.Rows, mutation)
 		}
 	}
 	return result, nil
@@ -69,17 +79,43 @@ func (e *Engine) stageChanges(frames []walRecord) error {
 	return nil
 }
 
-func (e *Engine) publishChanges(commit changeCommit) {
-	if commit.LSN <= e.state.ChangeStartLSN {
+func findChangeCommitInsertPos(commits []changeCommit, lsn uint64) (int, bool) {
+	n := len(commits)
+	if n == 0 || lsn > commits[n-1].LSN {
+		return n, false
+	}
+	pos := sort.Search(n, func(i int) bool { return commits[i].LSN >= lsn })
+	if pos < n && commits[pos].LSN == lsn {
+		return pos, true
+	}
+	return pos, false
+}
+
+func (e *Engine) publishChanges(staged stagedChangeCommit) {
+	if staged.LSN <= e.state.ChangeStartLSN {
 		return
 	}
 	commits := e.state.ChangeCommits
-	commit.BeforeLSN = e.state.ChangeStartLSN
+	pos, duplicate := findChangeCommitInsertPos(commits, staged.LSN)
+	if duplicate {
+		return
+	}
+	commit := changeCommit{
+		BeforeLSN: e.state.ChangeStartLSN,
+		Timestamp: staged.Timestamp,
+		LSN:       staged.LSN,
+		Nonce:     staged.Nonce,
+		RowStart:  uint64(len(e.state.ChangeRows.Operations)),
+		RowCount:  uint32(len(staged.Rows)),
+	}
 	if len(commits) > 0 {
 		commit.BeforeLSN = commits[len(commits)-1].LSN
 	}
-	pos := sort.Search(len(commits), func(i int) bool { return commits[i].LSN >= commit.LSN })
-	if pos < len(commits) && commits[pos].LSN == commit.LSN {
+	if len(staged.Rows) > 0 {
+		e.state.ChangeRows.appendMutations(staged.Rows)
+	}
+	if pos == len(commits) {
+		e.state.ChangeCommits = append(commits, commit)
 		return
 	}
 	commits = append(commits, changeCommit{})
@@ -97,6 +133,7 @@ func (e *Engine) replayChanges(frames []walRecord) error {
 		if commit.LSN > e.state.ChangeStartLSN {
 			e.state.ChangeStartLSN = commit.LSN
 			e.state.ChangeCommits = nil
+			e.state.ChangeRows = changeColumns{}
 		}
 		return nil
 	}
@@ -166,7 +203,7 @@ func (e *Engine) validateChangePosition(p changePosition) (int, error) {
 	if !validChangeOffset(commit, p) {
 		return 0, storage.ErrChangeCursor
 	}
-	if int(p.Offset) == len(commit.Rows.Operations) {
+	if p.Offset == commit.RowCount {
 		return index + 1, nil
 	}
 	return index, nil
@@ -191,7 +228,7 @@ func (e *Engine) changeTail() changePosition {
 	index := len(e.state.ChangeCommits) - 1
 	var offset uint32
 	if index >= 0 {
-		offset = uint32(len(e.state.ChangeCommits[index].Rows.Operations))
+		offset = e.state.ChangeCommits[index].RowCount
 	}
 	return e.changePosition(index, offset)
 }
@@ -239,9 +276,9 @@ func (e *Engine) changePage(ctx context.Context, position changePosition, index,
 			return storage.ChangePage{}, err
 		}
 		commit := e.state.ChangeCommits[index]
-		offset = appendChangeWindow(&page.Rows, commit, offset, limit)
+		offset = appendChangeWindow(&page.Rows, e.state.ChangeRows, commit, offset, limit)
 		position = e.changePosition(index, offset)
-		if int(offset) < len(commit.Rows.Operations) {
+		if offset < commit.RowCount {
 			page.TransactionComplete = false
 			break
 		}
@@ -255,19 +292,19 @@ func (e *Engine) changePage(ctx context.Context, position changePosition, index,
 	page.More = page.Next != page.Watermark
 	return page, nil
 }
-func appendChangeWindow(rows *storage.ChangeRows, commit changeCommit, offset uint32, limit int) uint32 {
-	if rows.Operations == nil && int(offset) < len(commit.Rows.Operations) {
+func appendChangeWindow(rows *storage.ChangeRows, slab changeColumns, commit changeCommit, offset uint32, limit int) uint32 {
+	if rows.Operations == nil && offset < commit.RowCount {
 		*rows = allocateChangeRows(min(limit, 256))
 	}
-	for int(offset) < len(commit.Rows.Operations) && len(rows.Operations) < limit {
-		appendChange(rows, commit, offset)
+	for offset < commit.RowCount && len(rows.Operations) < limit {
+		appendChange(rows, slab, commit, offset)
 		offset++
 	}
 	return offset
 }
 
 func validChangeOffset(commit changeCommit, p changePosition) bool {
-	return commit.Nonce == p.Nonce && uint64(p.Offset) <= uint64(len(commit.Rows.Operations))
+	return commit.Nonce == p.Nonce && p.Offset <= commit.RowCount
 }
 
 func isChangeStart(p changePosition) bool {

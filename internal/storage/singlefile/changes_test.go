@@ -1,15 +1,19 @@
 package singlefile
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
+	"sync"
 	"testing"
 	"testing/quick"
 
 	"github.com/xDarkicex/libravdb/internal/storage"
+	"github.com/xDarkicex/libravdb/internal/util"
 )
 
 func feedEngine(t *testing.T) *Engine {
@@ -334,5 +338,316 @@ func BenchmarkReadChangesPage(b *testing.B) {
 		if len(page.Rows.Operations) != 20 {
 			b.Fatal("wrong page size")
 		}
+	}
+}
+
+func testNonce(seed byte) [16]byte {
+	var n [16]byte
+	for i := range n {
+		n[i] = seed + byte(i)
+	}
+	return n
+}
+
+func TestChangesFlatSlabEmptyAndMultiCommitRoundTrip(t *testing.T) {
+	rows := allocateChangeColumns(3)
+	rows.append(changeMutation{LSN: 11, Collection: "rows", ID: "rec-1", Operation: "record_put"})
+	rows.append(changeMutation{LSN: 12, Collection: "deleted_col", ID: "", Operation: "edge_add", Source: 7, Target: 9, Kind: 3})
+	rows.append(changeMutation{LSN: 15, Collection: "rows", ID: "rec-2", Operation: "record_delete"})
+
+	state := &persistedState{
+		ChangeFeedVersion: 1,
+		ChangeStartLSN:    5,
+		ChangeCommits: []changeCommit{
+			{BeforeLSN: 5, LSN: 10, Nonce: testNonce(1), RowStart: 0, RowCount: 0},
+			{BeforeLSN: 10, LSN: 13, Nonce: testNonce(2), RowStart: 0, RowCount: 2},
+			{BeforeLSN: 13, LSN: 14, Nonce: testNonce(3), RowStart: 2, RowCount: 0},
+			{BeforeLSN: 14, LSN: 16, Nonce: testNonce(4), RowStart: 2, RowCount: 1},
+		},
+		ChangeRows:       rows,
+		NextCollectionID: 2,
+		Collections: map[string]*persistedCollection{
+			"rows": {ID: 1, Config: storage.CollectionConfig{Dimension: 1}, Records: map[string]*recordValue{}},
+		},
+	}
+
+	encoded, err := encodeStateBinary(state)
+	if err != nil {
+		t.Fatalf("encodeStateBinary: %v", err)
+	}
+	decoded, err := decodeStateBinary(encoded)
+	if err != nil {
+		t.Fatalf("decodeStateBinary: %v", err)
+	}
+	if !reflect.DeepEqual(decoded.ChangeCommits, state.ChangeCommits) {
+		t.Fatalf("commits mismatch:\ngot:  %+v\nwant: %+v", decoded.ChangeCommits, state.ChangeCommits)
+	}
+	if !reflect.DeepEqual(decoded.ChangeRows, state.ChangeRows) {
+		t.Fatalf("rows mismatch:\ngot:  %+v\nwant: %+v", decoded.ChangeRows, state.ChangeRows)
+	}
+	reencoded, err := encodeStateBinary(decoded)
+	if err != nil {
+		t.Fatalf("re-encode: %v", err)
+	}
+	if !bytes.Equal(encoded, reencoded) {
+		t.Fatalf("round-trip snapshot encoding diverged (%d vs %d bytes)", len(encoded), len(reencoded))
+	}
+}
+
+func TestChangesOutOfOrderPublishPreservesRowSlices(t *testing.T) {
+	e := feedEngine(t)
+	e.mu.Lock()
+	e.state.ChangeStartLSN = 5
+	e.state.ChangeCommits = nil
+	e.state.ChangeRows = changeColumns{}
+
+	e.publishChanges(stagedChangeCommit{LSN: 5, Nonce: testNonce(0), Rows: []changeMutation{{LSN: 4, Collection: "rows", ID: "ignored", Operation: "record_put"}}})
+	e.publishChanges(stagedChangeCommit{LSN: 10, Nonce: testNonce(1), Rows: []changeMutation{
+		{LSN: 8, Collection: "rows", ID: "a1", Operation: "record_put"},
+		{LSN: 9, Collection: "rows", ID: "a2", Operation: "record_put"},
+	}})
+	e.publishChanges(stagedChangeCommit{LSN: 30, Nonce: testNonce(3), Rows: []changeMutation{
+		{LSN: 29, Collection: "rows", ID: "c1", Operation: "record_delete"},
+	}})
+	e.publishChanges(stagedChangeCommit{LSN: 20, Nonce: testNonce(2), Rows: []changeMutation{
+		{LSN: 18, Collection: "rows", ID: "b1", Operation: "record_put"},
+		{LSN: 19, Collection: "rows", ID: "b2", Operation: "record_put"},
+	}})
+	// Duplicate LSN must be ignored without appending orphan rows.
+	rowsBeforeDup := len(e.state.ChangeRows.Operations)
+	e.publishChanges(stagedChangeCommit{LSN: 20, Nonce: testNonce(9), Rows: []changeMutation{
+		{LSN: 19, Collection: "rows", ID: "dup", Operation: "record_put"},
+	}})
+	rowsAfterDup := len(e.state.ChangeRows.Operations)
+	e.mu.Unlock()
+
+	if rowsAfterDup != rowsBeforeDup {
+		t.Fatalf("duplicate publish grew ChangeRows: %d -> %d", rowsBeforeDup, rowsAfterDup)
+	}
+	page := feedRead(t, e, "", 10)
+	wantIDs := []string{"a1", "a2", "b1", "b2", "c1"}
+	if !reflect.DeepEqual(page.Rows.RecordIDs, wantIDs) {
+		t.Fatalf("ordered IDs = %v, want %v", page.Rows.RecordIDs, wantIDs)
+	}
+	wantCommitLSNs := []uint64{10, 10, 20, 20, 30}
+	if !reflect.DeepEqual(page.Rows.CommitLSNs, wantCommitLSNs) {
+		t.Fatalf("commit LSNs = %v, want %v", page.Rows.CommitLSNs, wantCommitLSNs)
+	}
+}
+
+func TestChangesCaptureStateIsolatesChangeRows(t *testing.T) {
+	e := feedEngine(t)
+	feedWrite(t, e, 2)
+
+	e.mu.Lock()
+	snap := captureState(e)
+	snapEncoded, err := encodeStateBinary(snap)
+	e.mu.Unlock()
+	if err != nil {
+		t.Fatalf("encode snapshot: %v", err)
+	}
+
+	feedWrite(t, e, 3)
+	e.mu.Lock()
+	frame := newFrame(recordTypeTxCommit, e.lastLSN.Load()+10, 1, 0, encodeTxCommitPayload(txCommitPayload{Timestamp: 1}))
+	err = e.replayChanges([]walRecord{frame})
+	releaseWALFramePayloads([]walRecord{frame})
+	rowsAfterReset := len(e.state.ChangeRows.Operations)
+	commitsAfterReset := len(e.state.ChangeCommits)
+	e.mu.Unlock()
+	if err != nil {
+		t.Fatalf("replay legacy boundary: %v", err)
+	}
+	if rowsAfterReset != 0 || commitsAfterReset != 0 {
+		t.Fatalf("legacy boundary left stale feed state: commits=%d rows=%d", commitsAfterReset, rowsAfterReset)
+	}
+
+	afterEncoded, err := encodeStateBinary(snap)
+	if err != nil {
+		t.Fatalf("re-encode captured snapshot: %v", err)
+	}
+	if !bytes.Equal(snapEncoded, afterEncoded) {
+		t.Fatal("captured snapshot mutated after subsequent publish/reset")
+	}
+}
+
+func TestChangesSnapshotCodecRejectsCorruptFeedInputs(t *testing.T) {
+	cases := []struct {
+		name  string
+		build func(*util.BinaryEncoder)
+	}{
+		{
+			name: "tx count exceeds remaining",
+			build: func(enc *util.BinaryEncoder) {
+				enc.WriteUint64(0)
+				enc.WriteUint32(10)
+			},
+		},
+		{
+			name: "unordered commit LSN",
+			build: func(enc *util.BinaryEncoder) {
+				enc.WriteUint64(10)
+				enc.WriteUint32(1)
+				enc.WriteUint64(10)
+				nonce := testNonce(1)
+				enc.WriteBytes(nonce[:])
+				enc.WriteUint32(0)
+			},
+		},
+		{
+			name: "invalid nonce length",
+			build: func(enc *util.BinaryEncoder) {
+				enc.WriteUint64(0)
+				enc.WriteUint32(1)
+				enc.WriteUint64(1)
+				enc.WriteBytes([]byte("short"))
+				enc.WriteUint32(0)
+				enc.Buf = append(enc.Buf, make([]byte, 32)...)
+			},
+		},
+		{
+			name: "mutation count exceeds remaining",
+			build: func(enc *util.BinaryEncoder) {
+				enc.WriteUint64(0)
+				enc.WriteUint32(1)
+				enc.WriteUint64(1)
+				nonce := testNonce(1)
+				enc.WriteBytes(nonce[:])
+				enc.WriteUint32(5)
+			},
+		},
+		{
+			name: "invalid operation code",
+			build: func(enc *util.BinaryEncoder) {
+				enc.WriteUint64(0)
+				enc.WriteUint32(1)
+				enc.WriteUint64(1)
+				nonce := testNonce(1)
+				enc.WriteBytes(nonce[:])
+				enc.WriteUint32(1)
+				enc.WriteUint64(1)
+				enc.WriteByte(250)
+				enc.WriteString("rows")
+				enc.WriteString("a")
+				enc.WriteByte(0)
+			},
+		},
+		{
+			name: "invalid scalar flags",
+			build: func(enc *util.BinaryEncoder) {
+				enc.WriteUint64(0)
+				enc.WriteUint32(1)
+				enc.WriteUint64(1)
+				nonce := testNonce(1)
+				enc.WriteBytes(nonce[:])
+				enc.WriteUint32(1)
+				enc.WriteUint64(1)
+				enc.WriteByte(0)
+				enc.WriteString("rows")
+				enc.WriteString("a")
+				enc.WriteByte(0x08)
+			},
+		},
+		{
+			name: "truncated scalar payload",
+			build: func(enc *util.BinaryEncoder) {
+				enc.WriteUint64(0)
+				enc.WriteUint32(1)
+				enc.WriteUint64(1)
+				nonce := testNonce(1)
+				enc.WriteBytes(nonce[:])
+				enc.WriteUint32(1)
+				enc.WriteUint64(1)
+				enc.WriteByte(0)
+				enc.WriteString("rows")
+				enc.WriteString("a")
+				enc.WriteByte(1) // Source flag set, 8 bytes missing
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			enc := &util.BinaryEncoder{}
+			tc.build(enc)
+			state := &persistedState{Collections: map[string]*persistedCollection{}}
+			if err := decodeChanges(state, &util.BinaryDecoder{Data: enc.Buf}); err == nil {
+				t.Fatalf("expected error for %s, got nil", tc.name)
+			}
+		})
+	}
+
+	badState := &persistedState{
+		ChangeCommits: []changeCommit{{LSN: 1, Nonce: testNonce(1), RowStart: 1, RowCount: 2}},
+		ChangeRows:    allocateChangeColumns(1),
+	}
+	if err := encodeChanges(badState, &util.BinaryEncoder{}); err == nil {
+		t.Fatal("expected error for out-of-bounds change row slice")
+	}
+	wrapState := &persistedState{
+		ChangeCommits: []changeCommit{{LSN: 1, Nonce: testNonce(1), RowStart: math.MaxUint64, RowCount: 1}},
+		ChangeRows:    allocateChangeColumns(2),
+	}
+	wrapState.ChangeRows.append(changeMutation{LSN: 1, Operation: "record_put"})
+	if err := encodeChanges(wrapState, &util.BinaryEncoder{}); err == nil {
+		t.Fatal("expected error for uint64 RowStart+RowCount wraparound")
+	}
+	overflowEnc := &util.BinaryEncoder{}
+	overflowEnc.WriteUint32(1)
+	overflowEnc.Buf = append(overflowEnc.Buf, make([]byte, 32)...)
+	if _, err := readChangeRowCount(&util.BinaryDecoder{Data: overflowEnc.Buf}, uint64(math.MaxInt)); err == nil {
+		t.Fatal("expected error for totalRows overflow beyond math.MaxInt")
+	}
+}
+
+func TestChangesCaptureStateZeroCopyConcurrentPublishRace(t *testing.T) {
+	e := feedEngine(t)
+	feedWrite(t, e, 4)
+
+	e.mu.Lock()
+	snap := captureState(e)
+	baseline, err := encodeStateBinary(snap)
+	e.mu.Unlock()
+	if err != nil {
+		t.Fatalf("encode baseline snapshot: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 8)
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 20; i++ {
+				got, encErr := encodeStateBinary(snap)
+				if encErr != nil {
+					errCh <- encErr
+					return
+				}
+				if !bytes.Equal(baseline, got) {
+					errCh <- errors.New("concurrent snapshot encoding diverged")
+					return
+				}
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 40; i++ {
+			e.mu.Lock()
+			lsn := e.lastLSN.Add(1)
+			e.publishChanges(stagedChangeCommit{
+				LSN:   lsn,
+				Nonce: testNonce(byte(i + 1)),
+				Rows:  []changeMutation{{LSN: lsn, Collection: "rows", ID: "concurrent", Operation: "record_put"}},
+			})
+			e.mu.Unlock()
+		}
+	}()
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
 	}
 }
