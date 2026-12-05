@@ -8,7 +8,6 @@ import (
 	"io"
 	"log"
 	"os"
-	"syscall"
 
 	"github.com/xDarkicex/libravdb/internal/index"
 )
@@ -42,7 +41,7 @@ import (
 // named by the database path. A waiter on an old inode retries on the replacement.
 func (e *Engine) lockFile() error {
 	for {
-		if err := syscall.Flock(int(e.file.Fd()), syscall.LOCK_EX); err != nil {
+		if err := lockFileExclusive(e.file); err != nil {
 			return fmt.Errorf("lock store file: %w", err)
 		}
 		held, err := e.file.Stat()
@@ -59,7 +58,7 @@ func (e *Engine) lockFile() error {
 			return nil
 		}
 		e.unlockFile()
-		replacement, err := os.OpenFile(e.path, os.O_RDWR|oNoFollow, 0)
+		replacement, err := openDatabaseFile(e.path, os.O_RDWR, 0)
 		if err != nil {
 			return err
 		}
@@ -70,16 +69,20 @@ func (e *Engine) lockFile() error {
 	}
 }
 
-func (e *Engine) unlockFile() { _ = syscall.Flock(int(e.file.Fd()), syscall.LOCK_UN) }
+func (e *Engine) unlockFile() {
+	// Best-effort release: kernel reclaims locks on close, and callers cannot recover from unlock failure.
+	_ = unlockFileHandle(e.file)
+}
 
 // replaceLocked hands the commit lock from the original inode to the new inode.
-// Both are locked across rename. Waiters must verify path identity after flock.
+// Both are locked across rename. Waiters must verify path identity after locking.
 func (e *Engine) replaceLocked(path string, replacement *os.File) error {
-	if err := syscall.Flock(int(replacement.Fd()), syscall.LOCK_EX); err != nil {
+	if err := lockFileExclusive(replacement); err != nil {
 		return err
 	}
 	if err := replaceDatabaseFile(path, e.path); err != nil {
-		_ = syscall.Flock(int(replacement.Fd()), syscall.LOCK_UN)
+		// Best-effort unlock before caller closes and deletes the unpublished replacement.
+		_ = unlockFileHandle(replacement)
 		return err
 	}
 	old := e.file

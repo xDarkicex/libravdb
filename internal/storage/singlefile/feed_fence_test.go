@@ -1,5 +1,3 @@
-//go:build !windows
-
 package singlefile
 
 import (
@@ -11,8 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"sync/atomic"
-	"syscall"
 	"testing"
 
 	"github.com/xDarkicex/libravdb/internal/storage"
@@ -290,9 +288,7 @@ func testRejectsSymlinkMarkerOnUpgrade(t *testing.T) {
 	if err := os.WriteFile(victim, []byte("keep"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(victim, migrationMarkerPath(path)); err != nil {
-		t.Fatal(err)
-	}
+	createTestSymlink(t, victim, migrationMarkerPath(path))
 	if _, err := New(path); err == nil {
 		t.Fatal("upgrade accepted symlink at migration marker path")
 	}
@@ -309,9 +305,7 @@ func testRejectsSymlinkMarkerOnUpgradedOpen(t *testing.T) {
 	if err := os.WriteFile(victim, []byte("keep"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(victim, migrationMarkerPath(path)); err != nil {
-		t.Fatal(err)
-	}
+	createTestSymlink(t, victim, migrationMarkerPath(path))
 	if _, err := New(path); err == nil {
 		t.Fatal("open accepted symlink at migration marker path")
 	}
@@ -429,7 +423,7 @@ func TestFeedFenceCursorSurvivesUpgradeCheckpointAndCompact(t *testing.T) {
 
 func TestFeedFenceCooperativeLegacyHandleRevalidatesInodeAndMagic(t *testing.T) {
 	path, _ := makeLegacyFeed(t)
-	legacyFile, err := os.OpenFile(path, os.O_RDWR, 0)
+	legacyFile, err := openDatabaseFile(path, os.O_RDWR, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -496,15 +490,15 @@ func assertFileBytes(t *testing.T, path string, want []byte) {
 
 func assertFeedFileUnlocked(t *testing.T, path string) {
 	t.Helper()
-	file, err := os.OpenFile(path, os.O_RDWR, 0)
+	file, err := openDatabaseFile(path, os.O_RDWR, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if err := tryLockFileExclusive(file); err != nil {
 		file.Close()
 		t.Fatalf("failed open left replacement locked: %v", err)
 	}
-	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_UN); err != nil {
+	if err := unlockFileHandle(file); err != nil {
 		file.Close()
 		t.Fatal(err)
 	}
@@ -516,15 +510,26 @@ func assertFeedFileUnlocked(t *testing.T, path string) {
 func TestFeedFenceRejectsSymlink(t *testing.T) {
 	path, _ := makeLegacyFeed(t)
 	alias := filepath.Join(filepath.Dir(path), "symlink.db")
-	if err := os.Symlink(path, alias); err != nil {
-		t.Fatal(err)
-	}
+	createTestSymlink(t, path, alias)
 	if _, err := New(alias); err == nil {
 		t.Fatal("opened database through symlink")
 	}
 }
 
+func createTestSymlink(t *testing.T, target, linkPath string) {
+	t.Helper()
+	if err := os.Symlink(target, linkPath); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlink creation unavailable on Windows without elevation: %v", err)
+		}
+		t.Fatal(err)
+	}
+}
+
 func TestFeedCompactPreservesPrivateMode(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX 0600 mode bits do not apply on Windows")
+	}
 	path, _ := makeLegacyFeed(t)
 	if err := os.Chmod(path, 0600); err != nil {
 		t.Fatal(err)
@@ -550,9 +555,7 @@ func TestFeedCompactDoesNotFollowSidecarSymlink(t *testing.T) {
 	if err := os.WriteFile(victim, original, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(victim, path+".compact"); err != nil {
-		t.Fatal(err)
-	}
+	createTestSymlink(t, victim, path+".compact")
 	if err := e.Compact(); err != nil {
 		t.Fatal(err)
 	}
