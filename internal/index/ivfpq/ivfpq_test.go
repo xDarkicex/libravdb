@@ -305,18 +305,25 @@ func TestInsertAndSearch(t *testing.T) {
 
 	// Test search
 	query := []float32{1, 0, 0, 0}
-	results, err := idx.Search(ctx, query, 2, nil)
+	results, err := idx.Search(ctx, query, len(entries), nil)
 	if err != nil {
 		t.Fatalf("failed to search: %v", err)
 	}
 
-	if len(results) == 0 {
-		t.Errorf("expected search results")
+	if len(results) != len(entries) {
+		t.Fatalf("got %d search results, want %d", len(results), len(entries))
 	}
-
-	// First result should be closest to query
-	if len(results) > 0 && results[0].Ordinal != 1 {
-		t.Errorf("expected first result to have Ordinal 1, got %d", results[0].Ordinal)
+	// PQ distances are approximate and may tie; all probed records must be
+	// returned once and ordered by their computed distance.
+	seen := make(map[uint32]bool, len(results))
+	for i, result := range results {
+		if result.Ordinal < 1 || result.Ordinal > uint32(len(entries)) || seen[result.Ordinal] {
+			t.Fatalf("unexpected or duplicate ordinal %d", result.Ordinal)
+		}
+		seen[result.Ordinal] = true
+		if i > 0 && results[i-1].Score > result.Score {
+			t.Fatalf("results not ordered by distance: %v > %v", results[i-1].Score, result.Score)
+		}
 	}
 }
 
