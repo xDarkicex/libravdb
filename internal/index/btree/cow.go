@@ -68,6 +68,8 @@ func (txn *writeTxn) allocatePage(flags uint16) (*BTreePage, uint32) {
 
 // commit publishes the COW mutation. Pattern: LMDB mdb_txn_commit.
 func (txn *writeTxn) commit() {
+	txn.tree.gen.Add(1) // odd = write in progress
+
 	// 1. Replace dirty copies in-place (slot IDs unchanged).
 	for origID, dirty := range txn.dirtyPages {
 		old := txn.tree.pageReg.get(origID)
@@ -78,18 +80,18 @@ func (txn *writeTxn) commit() {
 		}
 	}
 
-	// 2. Remove loose pages (pages no longer in the tree)
+	// 2. Publish root before unregistering removed pages.
+	if txn.newRoot != nil {
+		txn.tree.rootID.Store(txn.newRoot.Header.PageSlot)
+	}
+
+	// 3. Remove loose pages (pages no longer in the tree)
 	for _, origID := range txn.loosePages {
 		txn.tree.retireSlot(origID)
 		txn.tree.pageReg.unregister(origID)
 	}
 
-	// 3. Publish root
-	if txn.newRoot != nil {
-		txn.tree.rootID.Store(txn.newRoot.Header.PageSlot)
-	}
-
-	txn.tree.gen.Add(1)
+	txn.tree.gen.Add(1) // even = quiescent
 }
 
 // abort discards the COW mutation. Pattern: LMDB mdb_txn_abort.

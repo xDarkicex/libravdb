@@ -1603,6 +1603,10 @@ type flatTxCollectionState struct {
 	entries []flatTxEntry
 }
 
+func alignUp8(n uint64) uint64 {
+	return (n + 7) &^ 7
+}
+
 func newFlatTxCollectionState(ops []txMutation, collection string) (*flatTxCollectionState, error) {
 	var count, keyBytes uint64
 	for _, op := range ops {
@@ -1610,10 +1614,10 @@ func newFlatTxCollectionState(ops []txMutation, collection string) (*flatTxColle
 			continue
 		}
 		count++
-		keyBytes += uint64(len(op.id))
+		keyBytes += alignUp8(uint64(len(op.id)))
 		if op.kind == txMutationRename {
 			count++
-			keyBytes += uint64(len(op.oldID))
+			keyBytes += alignUp8(uint64(len(op.oldID)))
 		}
 	}
 	if count == 0 {

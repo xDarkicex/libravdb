@@ -41,53 +41,42 @@ func (t *BTree) SeekFirst() *Cursor {
 }
 
 func (c *Cursor) descend(target []byte) {
+	for {
+		gen := c.tree.waitStableGen()
+		if c.descendOnce(target) && c.tree.gen.Load() == gen {
+			return
+		}
+		if c.tree.gen.Load() == gen {
+			return
+		}
+	}
+}
+
+func (c *Cursor) descendOnce(target []byte) bool {
 	c.stack = c.stack[:0]
 	c.valid = false
 
 	rootID := c.tree.rootID.Load()
 	page := c.tree.pageReg.get(rootID)
 	if page == nil || page.Header.Count == 0 {
-		return
+		return false
 	}
 
 	pageID := rootID
 	for page.IsBranch() {
-		var idx int
-		var childID uint32
-		if target != nil {
-			idx, childID = page.findChild(target)
-		} else {
-			idx, childID = 0, page.Header.FirstChild
-		}
+		idx, childID := cursorBranchChild(page, target)
 		c.stack = append(c.stack, cursorLevel{pageID: pageID, page: page, index: idx})
 		page = c.tree.pageReg.get(childID)
 		pageID = childID
 		if page == nil {
-			return
+			return false
 		}
 	}
 
-	var idx int
-	if target != nil {
-		idx, _ = page.findKey(target)
-	} else {
-		idx = 0
-	}
-
-	// B-link: if target is past this leaf's last key, follow right sibling
-	for idx >= int(page.Header.Count) && page.Header.RightSibling != 0 {
-		nextID := page.Header.RightSibling
-		page = c.tree.pageReg.get(nextID)
-		pageID = nextID
-		if page == nil {
-			c.valid = false
-			return
-		}
-		if target != nil {
-			idx, _ = page.findKey(target)
-		} else {
-			idx = 0
-		}
+	idx := cursorLeafIndex(page, target)
+	page, pageID, idx = c.advanceRightSiblings(page, pageID, target, idx)
+	if page == nil {
+		return false
 	}
 
 	c.stack = append(c.stack, cursorLevel{pageID: pageID, page: page, index: idx})
@@ -95,6 +84,36 @@ func (c *Cursor) descend(target []byte) {
 	if c.valid {
 		c.lastKey = cloneBytes(page.NodeAt(idx).Key())
 	}
+	return true
+}
+
+func cursorBranchChild(page *BTreePage, target []byte) (int, uint32) {
+	if target != nil {
+		return page.findChild(target)
+	}
+	return 0, page.Header.FirstChild
+}
+
+func cursorLeafIndex(page *BTreePage, target []byte) int {
+	if target == nil {
+		return 0
+	}
+	idx, _ := page.findKey(target)
+	return idx
+}
+
+func (c *Cursor) advanceRightSiblings(page *BTreePage, pageID uint32, target []byte, idx int) (*BTreePage, uint32, int) {
+	for idx >= int(page.Header.Count) && page.Header.RightSibling != 0 {
+		nextID := page.Header.RightSibling
+		page = c.tree.pageReg.get(nextID)
+		pageID = nextID
+		if page == nil {
+			c.valid = false
+			return nil, 0, 0
+		}
+		idx = cursorLeafIndex(page, target)
+	}
+	return page, pageID, idx
 }
 
 // Valid returns true if the cursor points to a valid key.
@@ -162,12 +181,11 @@ func (c *Cursor) Next() (ok bool) {
 		}
 	}()
 
-	top := &c.stack[len(c.stack)-1]
-
 	// Validate leaf hasn't been replaced by COW commit
 	if !c.checkPage() {
 		return c.valid
 	}
+	top := &c.stack[len(c.stack)-1]
 
 	top.index++
 	if top.index < int(top.page.Header.Count) {
@@ -176,11 +194,11 @@ func (c *Cursor) Next() (ok bool) {
 	}
 
 	// Past end of page — try right sibling (B-link) before giving up
-	if top.page.Header.RightSibling != 0 {
-		sib := c.tree.pageReg.get(top.page.Header.RightSibling)
+	if nextID := top.page.Header.RightSibling; nextID != 0 {
+		sib := c.tree.pageReg.get(nextID)
 		if sib != nil && sib.Header.Count > 0 {
 			top.page = sib
-			top.pageID = top.page.Header.RightSibling
+			top.pageID = nextID
 			top.index = 0
 			c.lastKey = cloneBytes(sib.NodeAt(0).Key())
 			return true
@@ -227,41 +245,50 @@ func (t *BTree) SeekLast() *Cursor {
 }
 
 func (c *Cursor) descendLast() {
+	for {
+		gen := c.tree.waitStableGen()
+		if c.descendLastOnce() && c.tree.gen.Load() == gen {
+			return
+		}
+		if c.tree.gen.Load() == gen {
+			return
+		}
+	}
+}
+
+func (c *Cursor) descendLastOnce() bool {
 	c.stack = c.stack[:0]
 	c.valid = false
 
 	rootID := c.tree.rootID.Load()
 	page := c.tree.pageReg.get(rootID)
 	if page == nil || page.Header.Count == 0 {
-		return
+		return false
 	}
 
 	pageID := rootID
 	for page.IsBranch() {
-		// Follow the rightmost child at each level
-		idx := int(page.Header.Count) // index of last child
-		var childID uint32
-		if idx == 0 {
-			childID = page.Header.FirstChild
-		} else {
+		idx := int(page.Header.Count)
+		childID := page.Header.FirstChild
+		if idx > 0 {
 			childID = page.NodeAt(idx - 1).Child
 		}
 		c.stack = append(c.stack, cursorLevel{pageID: pageID, page: page, index: idx})
 		page = c.tree.pageReg.get(childID)
 		pageID = childID
 		if page == nil {
-			return
+			return false
 		}
 	}
 
-	// At leaf — position at last key
 	lastIdx := int(page.Header.Count) - 1
 	if lastIdx < 0 {
-		return
+		return false
 	}
 	c.stack = append(c.stack, cursorLevel{pageID: pageID, page: page, index: lastIdx})
 	c.valid = true
 	c.lastKey = cloneBytes(page.NodeAt(lastIdx).Key())
+	return true
 }
 
 // Prev moves to the previous key in order.
@@ -281,97 +308,75 @@ func (c *Cursor) Prev() (ok bool) {
 		}
 	}()
 
-	top := &c.stack[len(c.stack)-1]
-
 	if !c.checkPage() {
 		return c.valid
 	}
+	top := &c.stack[len(c.stack)-1]
 
 	top.index--
 	if top.index >= 0 {
 		c.lastKey = cloneBytes(top.page.NodeAt(top.index).Key())
 		return true
 	}
+	return c.stepPrevLeaf(top)
+}
 
-	// Past start of page — try left sibling
-	if top.page.Header.LeftSibling != 0 {
-		sib := c.tree.pageReg.get(top.page.Header.LeftSibling)
-		if sib != nil && sib.Header.Count > 0 {
+func (c *Cursor) stepPrevLeaf(top *cursorLevel) bool {
+	if prevID := top.page.Header.LeftSibling; prevID != 0 {
+		if sib := c.tree.pageReg.get(prevID); sib != nil && sib.Header.Count > 0 {
 			top.page = sib
-			top.pageID = top.page.Header.LeftSibling
+			top.pageID = prevID
 			top.index = int(sib.Header.Count) - 1
 			c.lastKey = cloneBytes(sib.NodeAt(top.index).Key())
 			return true
 		}
 	}
-
-	// No left sibling — this is the leftmost leaf. Re-descent to predecessor.
 	if c.lastKey != nil {
 		c.descendPrev(c.lastKey)
 		return c.valid
 	}
-
 	c.valid = false
 	return false
 }
 
 // descendPrev descends to the leaf containing the largest key < target.
 func (c *Cursor) descendPrev(target []byte) {
+	for {
+		gen := c.tree.waitStableGen()
+		if c.descendPrevOnce(target) && c.tree.gen.Load() == gen {
+			return
+		}
+		if c.tree.gen.Load() == gen {
+			return
+		}
+	}
+}
+
+func (c *Cursor) descendPrevOnce(target []byte) bool {
 	c.stack = c.stack[:0]
 	c.valid = false
 
 	if target == nil {
-		return
+		return false
 	}
 
 	rootID := c.tree.rootID.Load()
 	page := c.tree.pageReg.get(rootID)
 	if page == nil || page.Header.Count == 0 {
-		return
+		return false
+	}
+	if c.atOrBeforeFirstKey(page, target) {
+		return true
 	}
 
-	// Check if target is <= the smallest key in the tree
-	if page.IsLeaf() {
-		idx, found := page.findKey(target)
-		if idx == 0 && found {
-			return // target is the first key, no predecessor
-		}
-	} else {
-		firstLeaf := c.tree.pageReg.get(page.Header.FirstChild)
-		if firstLeaf != nil && firstLeaf.Header.Count > 0 {
-			firstKey := firstLeaf.NodeAt(0).Key()
-			if bytes.Compare(target, firstKey) <= 0 {
-				return // target is at or before the first key
-			}
-		}
+	page, pageID := c.descendBranchForTarget(page, rootID, target)
+	if page == nil {
+		return false
 	}
-
-	pageID := rootID
-	for page.IsBranch() {
-		idx, childID := page.findChild(target)
-		c.stack = append(c.stack, cursorLevel{pageID: pageID, page: page, index: idx})
-		page = c.tree.pageReg.get(childID)
-		pageID = childID
-		if page == nil {
-			return
-		}
-	}
-
-	// At leaf — find insertion index for target, go one before
 	idx, _ := page.findKey(target)
-	if idx > 0 {
-		idx--
-	}
-
-	// B-link: follow left siblings until we find a non-empty page
-	for idx < 0 && page.Header.LeftSibling != 0 {
-		previousID := page.Header.LeftSibling
-		page = c.tree.pageReg.get(previousID)
-		pageID = previousID
-		if page == nil {
-			return
-		}
-		idx = int(page.Header.Count) - 1
+	page, pageID, idx = c.rewindLeftSiblings(page, pageID, idx-1)
+	if page == nil {
+		return false
 	}
 
 	c.stack = append(c.stack, cursorLevel{pageID: pageID, page: page, index: idx})
@@ -379,6 +384,44 @@ func (c *Cursor) descendPrev(target []byte) {
 	if c.valid {
 		c.lastKey = cloneBytes(page.NodeAt(idx).Key())
 	}
+	return true
+}
+
+func (c *Cursor) descendBranchForTarget(page *BTreePage, pageID uint32, target []byte) (*BTreePage, uint32) {
+	for page.IsBranch() {
+		idx, childID := page.findChild(target)
+		c.stack = append(c.stack, cursorLevel{pageID: pageID, page: page, index: idx})
+		page = c.tree.pageReg.get(childID)
+		pageID = childID
+		if page == nil {
+			return nil, 0
+		}
+	}
+	return page, pageID
+}
+
+func (c *Cursor) rewindLeftSiblings(page *BTreePage, pageID uint32, idx int) (*BTreePage, uint32, int) {
+	for idx < 0 && page.Header.LeftSibling != 0 {
+		previousID := page.Header.LeftSibling
+		page = c.tree.pageReg.get(previousID)
+		pageID = previousID
+		if page == nil {
+			return nil, 0, -1
+		}
+		idx = int(page.Header.Count) - 1
+	}
+	return page, pageID, idx
+}
+
+func (c *Cursor) atOrBeforeFirstKey(root *BTreePage, target []byte) bool {
+	leaf := root
+	for leaf != nil && leaf.IsBranch() {
+		leaf = c.tree.pageReg.get(leaf.Header.FirstChild)
+	}
+	if leaf == nil || leaf.Header.Count == 0 {
+		return false
+	}
+	return bytes.Compare(target, leaf.NodeAt(0).Key()) <= 0
 }
 
 // Close releases the cursor.
