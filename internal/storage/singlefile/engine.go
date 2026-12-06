@@ -62,6 +62,7 @@ const (
 	recordTypeEdgeKindCreate   = uint16(27)
 	recordTypeOrdinalReserve   = uint16(28)
 	recordTypeGraphIDReserve   = uint16(29)
+	recordTypeSQLCatalog       = uint16(30)
 )
 
 // ReserveGraphNodeIDs reserves n sequential graph node IDs atomically.
@@ -230,6 +231,8 @@ type walRecord struct {
 }
 
 type persistedState struct {
+	SQLCatalogLSN          uint64
+	SQLCatalogData         []byte
 	ChangeFeedVersion      uint32                          `json:"change_feed_version,omitempty"`
 	ChangeStartLSN         uint64                          `json:"change_start_lsn,omitempty"`
 	ChangeCommits          []changeCommit                  `json:"change_commits,omitempty"`
@@ -1011,8 +1014,11 @@ func (e *Engine) openExistingWithHeader(header *fileHeader) error {
 		e.catalogData = nil
 		replayStart = int64(chosen.meta.SnapshotOffset) + 16 + int64(chosen.meta.SnapshotLength)
 	} else {
-		// Load catalog data from page 3 if present.
+		// Legacy checkpoints stored the catalog on page 3.
 		e.catalogData = e.readCatalogPageLocked()
+	}
+	if len(e.state.SQLCatalogData) > 0 {
+		e.catalogData = e.state.SQLCatalogData
 	}
 	e.walReplayStart = replayStart
 
@@ -2236,6 +2242,8 @@ func (e *Engine) applyCommittedFrames(
 				return err
 			}
 			e.applyCollectionCostModelStats(payload.Name, payload.Stats)
+		case recordTypeSQLCatalog:
+			e.applySQLCatalog(record.Payload, commitLSN)
 		case recordTypeCollectionConfig:
 			payload, err := decodeCollectionCreatePayloadBinary(record.Payload)
 			if err != nil {
@@ -3657,6 +3665,7 @@ func (e *Engine) checkpointLocked() error {
 		log.Printf("singlefile: checkpoint snapshot has %d records, lastLSN=%d, lastTxID=%d, appliedOffset=%d",
 			total, e.lastLSN.Load(), e.lastTxID.Load(), e.walAppliedOffset)
 	}
+	e.state.SQLCatalogData = e.catalogData
 	snapshot, err := encodeStateBinary(e.state)
 	if err != nil {
 		return fmt.Errorf("marshal snapshot: %w", err)
@@ -3825,6 +3834,8 @@ func captureState(e *Engine) *persistedState {
 	frozenRows := e.state.ChangeRows.snapshot()
 	e.state.ChangeRows = frozenRows
 	cloned := &persistedState{
+		SQLCatalogLSN:          e.state.SQLCatalogLSN,
+		SQLCatalogData:         e.catalogData,
 		ChangeFeedVersion:      e.state.ChangeFeedVersion,
 		ChangeStartLSN:         e.state.ChangeStartLSN,
 		ChangeCommits:          append([]changeCommit(nil), e.state.ChangeCommits...),
@@ -3973,7 +3984,10 @@ func (e *Engine) Backup(ctx context.Context, destPath string) error {
 		}
 	}()
 
-	const snapshotOffset = uint64(3 * pageSize)
+	snapshotOffset := uint64(3 * pageSize)
+	if len(snapshotState.SQLCatalogData) > 0 {
+		snapshotOffset += pageSize
+	}
 	indexOffset := snapshotOffset + 16 + uint64(len(snapshotBytes))
 	indexLength := uint64(len(indexBlock))
 	totalSize := int64(indexOffset)
@@ -4038,6 +4052,14 @@ func (e *Engine) Backup(ctx context.Context, destPath string) error {
 		return fmt.Errorf("backup write meta B: %w", err)
 	}
 	pagePool.Put(bufPtr)
+
+	if len(snapshotState.SQLCatalogData) > 0 {
+		catalogPage := make([]byte, pageSize)
+		copy(catalogPage, snapshotState.SQLCatalogData)
+		if err := writeFixedPage(destFile, 3, catalogPage); err != nil {
+			return fmt.Errorf("backup write catalog: %w", err)
+		}
+	}
 
 	var chunkHdr [16]byte
 	binary.LittleEndian.PutUint32(chunkHdr[0:4], chunkMagic)
@@ -4228,6 +4250,7 @@ func (e *Engine) collectCommittedGraphWALLocked() ([]byte, error) {
 // compactFileLocked implements the actual compaction logic. The caller
 // (compactFile) wraps it to increment compactionErrors on failure.
 func (e *Engine) compactFileLocked() error {
+	e.state.SQLCatalogData = e.catalogData
 	snapshot, err := encodeStateBinary(e.state)
 	if err != nil {
 		return fmt.Errorf("compact: encode state: %w", err)
@@ -6141,17 +6164,22 @@ func (e *Engine) CollectionDataLSN(name string) (uint64, error) {
 // checkpoint and survives Close/Reopen.
 func (e *Engine) SetCatalogData(data []byte) {
 	e.mu.Lock()
+	defer e.mu.Unlock()
+	if err := e.stageCatalogDataLocked(data); err != nil {
+		e.fail(err)
+	}
+}
+
+func (e *Engine) stageCatalogDataLocked(data []byte) error {
 	if len(data) > 0 {
 		if err := e.relocateLegacyChunksPastCatalogLocked(); err != nil {
-			e.fail(fmt.Errorf("reserve catalog page: %w", err))
-			e.mu.Unlock()
-			return
+			return fmt.Errorf("reserve catalog page: %w", err)
 		}
 	}
 	e.catalogData = data
 	e.catalogDirty = true
 	e.markDirtyLocked(0, 0) // ensure checkpoint fires before close
-	e.mu.Unlock()
+	return nil
 }
 
 // CatalogData returns the catalog bytes loaded during recovery.

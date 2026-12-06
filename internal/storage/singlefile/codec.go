@@ -94,6 +94,11 @@ func encodeStateBinary(state *persistedState) ([]byte, error) {
 	if err := encodeChanges(state, enc); err != nil {
 		return nil, err
 	}
+	// Optional v9 tail. Legacy v9 readers stop after the change feed.
+	if len(state.SQLCatalogData) > 0 {
+		enc.WriteUint64(state.SQLCatalogLSN)
+		enc.WriteBytes(state.SQLCatalogData)
+	}
 	return enc.DetachBytes(), nil
 }
 
@@ -219,8 +224,27 @@ func decodeStateBinary(data []byte) (*persistedState, error) {
 		if err := decodeChanges(state, dec); err != nil {
 			return nil, err
 		}
+		if dec.Off < len(data) {
+			if err := readSnapshotSQLCatalog(state, dec); err != nil {
+				return nil, err
+			}
+		}
 	}
 	return state, nil
+}
+
+func readSnapshotSQLCatalog(state *persistedState, dec *util.BinaryDecoder) error {
+	lsn, err := dec.ReadUint64()
+	if err != nil {
+		return fmt.Errorf("read SQL catalog LSN: %w", err)
+	}
+	data, err := dec.ReadBytes()
+	if err != nil {
+		return fmt.Errorf("read SQL catalog: %w", err)
+	}
+	state.SQLCatalogLSN = lsn
+	state.SQLCatalogData = bytes.Clone(data)
+	return nil
 }
 
 func encodeCollectionCreatePayloadBinary(payload collectionCreatePayload) (encodedPayload, error) {

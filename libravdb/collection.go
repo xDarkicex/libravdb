@@ -2641,25 +2641,7 @@ func parseDefaultLiteral(s string) interface{} {
 // validateCheckConstraints evaluates all CHECK constraints for the row.
 // Returns an error naming the constraint that failed, or nil if all pass.
 func (c *Collection) validateCheckConstraints(metadata map[string]interface{}) error {
-	if c.config == nil {
-		return nil
-	}
-	// Collect CHECK expressions: prefer CollectionConfig (populated during
-	// CREATE), fall back to catalog (authoritative after reopen).
-	var exprs []string
-	for _, chk := range c.config.CheckConstraints {
-		exprs = append(exprs, chk.Expression)
-	}
-	if len(exprs) == 0 && c.db != nil && c.db.catalog != nil {
-		tableHash := catalog.HashIdentifier(c.name)
-		for _, chk := range c.db.catalog.CheckConstraintsForTable(tableHash) {
-			expr := c.db.catalog.CheckExpr(chk)
-			if expr != "" {
-				exprs = append(exprs, expr)
-			}
-		}
-	}
-	for _, expr := range exprs {
+	for _, expr := range c.checkExpressions() {
 		result, err := evaluateCheckExpr(expr, metadata)
 		if err != nil {
 			return fmt.Errorf("CHECK constraint evaluation error: %w", err)
@@ -2669,6 +2651,33 @@ func (c *Collection) validateCheckConstraints(metadata map[string]interface{}) e
 		}
 	}
 	return nil
+}
+
+func (c *Collection) checkExpressions() []string {
+	c.mu.RLock()
+	if c.config == nil {
+		c.mu.RUnlock()
+		return nil
+	}
+	var exprs []string
+	for _, check := range c.config.CheckConstraints {
+		exprs = append(exprs, check.Expression)
+	}
+	c.mu.RUnlock()
+	// Physical storage configurations omit CHECK expressions on reopen.
+	if len(exprs) > 0 || c.db == nil {
+		return exprs
+	}
+	cat := c.db.Catalog()
+	if cat == nil {
+		return nil
+	}
+	for _, check := range cat.CheckConstraintsForTable(catalog.HashIdentifier(c.name)) {
+		if expr := cat.CheckExpr(check); expr != "" {
+			exprs = append(exprs, expr)
+		}
+	}
+	return exprs
 }
 
 // evaluateCheckExpr evaluates CHECK expressions with SQL three-valued logic.
@@ -2945,12 +2954,12 @@ func jsonIndexPostingKey(value interface{}, textResult bool) (string, bool) {
 // configured JSON path. The final JSON expression evaluator remains
 // authoritative; postings only narrow the candidate set.
 func (c *Collection) lookupIndexedJSON(ctx context.Context, column, path string, textResult bool, value interface{}) ([]Record, bool, error) {
-	if c == nil || c.config == nil {
+	if c == nil {
 		return nil, false, nil
 	}
 	identity := jsonIndexIdentity(column, path, textResult)
 	configured := false
-	for _, index := range c.config.JSONIndexes {
+	for _, index := range c.jsonIndexDefinitions() {
 		if jsonIndexIdentity(index.Column, index.Path, index.TextResult) == identity {
 			configured = true
 			break
@@ -2994,12 +3003,12 @@ func (c *Collection) lookupIndexedJSON(ctx context.Context, column, path string,
 // that map. This overlay deliberately favors correctness; a future physical
 // overlay can replace the scan without changing the SQL contract.
 func (c *Collection) lookupVisibleJSONOverlay(ctx context.Context, column, path string, textResult bool, value interface{}) ([]Record, bool, error) {
-	if c == nil || c.config == nil {
+	if c == nil {
 		return nil, false, nil
 	}
 	identity := jsonIndexIdentity(column, path, textResult)
 	configured := false
-	for _, index := range c.config.JSONIndexes {
+	for _, index := range c.jsonIndexDefinitions() {
 		if jsonIndexIdentity(index.Column, index.Path, index.TextResult) == identity {
 			configured = true
 			break
@@ -3033,7 +3042,21 @@ func (c *Collection) lookupVisibleJSONOverlay(ctx context.Context, column, path 
 	return matched, true, nil
 }
 
+func (c *Collection) jsonIndexDefinitions() []JSONIndexDefinition {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.config == nil {
+		return nil
+	}
+	return c.config.JSONIndexes
+}
+
 func (c *Collection) rebuildJSONIndexLocked(ctx context.Context, epoch uint64) error {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.closed {
+		return ErrCollectionClosed
+	}
 	postings := make(map[string]map[string][]string, len(c.config.JSONIndexes))
 	containment := make(map[string]map[string][]string)
 	for column, fieldType := range c.config.MetadataSchema {
@@ -3082,11 +3105,6 @@ func (c *Collection) rebuildJSONIndexLocked(ctx context.Context, epoch uint64) e
 			}
 		}
 		return nil
-	}
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	if c.closed {
-		return ErrCollectionClosed
 	}
 	if c.shards != nil {
 		for i := range c.shards {
