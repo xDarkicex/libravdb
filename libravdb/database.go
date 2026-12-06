@@ -1605,6 +1605,9 @@ func (db *Database) Vacuum(ctx context.Context) error {
 // path. It uses a non-blocking fast-forward design to ensure the copy is consistent
 // without interrupting active database operations.
 func (db *Database) Backup(ctx context.Context, destPath string) error {
+	db.ddlMu.Lock()
+	defer db.ddlMu.Unlock()
+
 	db.mu.RLock()
 	closed, engine := db.closed, db.storage
 	db.mu.RUnlock()
@@ -1618,6 +1621,9 @@ func (db *Database) Backup(ctx context.Context, destPath string) error {
 // Drop completely closes the database and destroys its underlying files from disk.
 // Once a database is dropped, it cannot be recovered without a backup.
 func (db *Database) Drop(ctx context.Context) error {
+	db.ddlMu.Lock()
+	defer db.ddlMu.Unlock()
+
 	db.mu.Lock()
 	defer db.mu.Unlock()
 

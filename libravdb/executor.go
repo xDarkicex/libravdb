@@ -2793,7 +2793,12 @@ func (e *Executor) compositePrimaryKeyColumns(collection string, available []str
 // serial column. The HasDefault flag is also persisted in the catalog, so the
 // behavior survives a close/reopen just like the rest of the SQL schema.
 func autoIncrementID(col *Collection) bool {
-	if col == nil || col.config == nil {
+	if col == nil {
+		return false
+	}
+	col.mu.RLock()
+	defer col.mu.RUnlock()
+	if col.config == nil {
 		return false
 	}
 	fieldType, ok := col.config.MetadataSchema["id"]
@@ -5814,12 +5819,13 @@ func collectionColumnTypes(col *Collection, columns []string) []uint16 {
 	types := make([]uint16, len(columns))
 	cfg := col.Config()
 	var table *catalog.TableDef
-	if col.db != nil && col.db.catalog != nil {
-		table, _ = col.db.catalog.GetTable(catalog.HashIdentifier(col.name))
+	cat := col.catalogSnapshot()
+	if cat != nil {
+		table, _ = cat.GetTable(catalog.HashIdentifier(col.name))
 	}
 	for i, name := range columns {
 		if table != nil {
-			if column, err := col.db.catalog.GetColumn(table, catalog.HashIdentifier(name)); err == nil {
+			if column, err := cat.GetColumn(table, catalog.HashIdentifier(name)); err == nil {
 				types[i] = column.Type
 				continue
 			}

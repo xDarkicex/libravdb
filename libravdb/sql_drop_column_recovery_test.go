@@ -198,6 +198,31 @@ func TestDropColumnConcurrentDirectInserts(t *testing.T) {
 	runDropColumnSQL(t, db, "INSERT INTO posting_probe (id) VALUES ('compact')")
 }
 
+func TestDropColumnConcurrentSQLQueries(t *testing.T) {
+	db := openDropColumnTestDB(t, testDBPath(t))
+	defer closeDropColumnTestDB(t, db)
+	runDropColumnSQL(t, db, "CREATE TABLE posting_probe (id TEXT PRIMARY KEY, obsolete TEXT, retained INT)")
+	var queries sync.WaitGroup
+	start := make(chan struct{})
+	queries.Go(func() {
+		<-start
+		for i := range 20 {
+			stmt := fmt.Sprintf("INSERT INTO posting_probe (id, retained) VALUES ('row-%d', %d)", i, i)
+			if _, err := db.Query(t.Context(), stmt); err != nil {
+				t.Errorf("SQL insert during drop: %v", err)
+				return
+			}
+			if _, err := db.Query(t.Context(), "SELECT retained FROM posting_probe"); err != nil {
+				t.Errorf("SQL select during drop: %v", err)
+				return
+			}
+		}
+	})
+	close(start)
+	runDropColumnSQL(t, db, "ALTER TABLE posting_probe DROP COLUMN obsolete")
+	queries.Wait()
+}
+
 func assertDropColumnRecovered(t *testing.T, db *Database) {
 	t.Helper()
 	col, err := db.GetCollection("posting_probe")

@@ -4115,6 +4115,17 @@ type backupCapture struct {
 }
 
 func (e *Engine) captureBackup(ctx context.Context) (backupCapture, error) {
+	// Provider-backed indexes read vectors through the storage engine.
+	// Call them before holding either the engine mutex or inode lock.
+	e.mu.RLock()
+	provider := e.indexProvider
+	e.mu.RUnlock()
+	if provider != nil {
+		if err := provider.SnapshotVectors(ctx); err != nil {
+			return backupCapture{}, fmt.Errorf("backup snapshot vectors: %w", err)
+		}
+	}
+
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.closed.Load() {
@@ -4126,11 +4137,6 @@ func (e *Engine) captureBackup(ctx context.Context) (backupCapture, error) {
 	defer e.endCommit()
 	if err := e.checkpointLocked(); err != nil {
 		return backupCapture{}, fmt.Errorf("backup pre-checkpoint: %w", err)
-	}
-	if e.indexProvider != nil {
-		if err := e.indexProvider.SnapshotVectors(ctx); err != nil {
-			return backupCapture{}, fmt.Errorf("backup snapshot vectors: %w", err)
-		}
 	}
 	stat, err := e.file.Stat()
 	if err != nil {
