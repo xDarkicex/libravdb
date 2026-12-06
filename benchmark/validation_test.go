@@ -514,9 +514,9 @@ func testReliabilityMetrics(t *testing.T, ctx context.Context) {
 func createValidationTestIndex(t testing.TB, vectorCount int) (*hnsw.Index, string) {
 	config := &hnsw.Config{
 		Dimension:      Dimension,
-		M:              8,  // Smaller M for faster tests
-		EfConstruction: 50, // Smaller EfConstruction for faster tests
-		EfSearch:       20, // Smaller EfSearch for faster tests
+		M:              M,
+		EfConstruction: EfConst,
+		EfSearch:       EfSearch,
 		ML:             1.0 / 2.303,
 		Metric:         util.L2Distance,
 		RandomSeed:     42,

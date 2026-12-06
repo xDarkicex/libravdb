@@ -124,10 +124,25 @@ func (p *PreparedDelta) Commit() error {
 	}
 	p.core.current = p.next
 	p.base.Release()
+	p.core.compactLocked()
 	p.core = nil
 	p.base = nil
 	p.next = nil
 	return nil
+}
+
+func (idx *Core) compactLocked() {
+	anchor, ok := record.SelectCompactionAnchor(idx.current)
+	if !ok {
+		return
+	}
+	compacted, err := record.CompactPrefix(idx.current, anchor)
+	if err != nil {
+		return
+	}
+	old := idx.current
+	idx.current = compacted
+	old.Release()
 }
 
 func (p *PreparedDelta) Abort() error {
