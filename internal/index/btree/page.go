@@ -166,6 +166,7 @@ func (p *BTreePage) initPage(flags uint16, pageSlot uint32, hyalineShard int) {
 	p.Header.Generation = 0
 	p.Header.RightSibling = 0
 	p.Header.LeftSibling = 0
+	p.Header.FirstChild = 0
 }
 
 // resetPage reinitializes a recycled page, bumping its generation.
@@ -176,6 +177,7 @@ func (p *BTreePage) resetPage(flags uint16) {
 	p.Header.Upper = uint16(unsafe.Sizeof(BTreeHeader{}))
 	p.Header.RightSibling = 0
 	p.Header.LeftSibling = 0
+	p.Header.FirstChild = 0
 	p.Header.Generation++
 }
 

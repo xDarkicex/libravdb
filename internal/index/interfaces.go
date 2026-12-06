@@ -875,6 +875,51 @@ type btreeWrapper struct {
 	index *btree.Index
 }
 
+var _ DeltaIndex = (*btreeWrapper)(nil)
+
+type btreePreparedMutation struct {
+	prepared *btree.PreparedMutation
+}
+
+func (p *btreePreparedMutation) Commit() error {
+	return p.prepared.Commit()
+}
+
+func (p *btreePreparedMutation) Abort() error {
+	return p.prepared.Abort()
+}
+
+// PrepareMutations stages a copy-on-write B-tree delta without publishing it.
+// Callers commit the delta only after the matching storage/WAL transaction is
+// durable, or abort it on any earlier failure.
+func (w *btreeWrapper) PrepareMutations(ctx context.Context, puts []*VectorEntry, deletes []string) (PreparedMutation, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	pairs := make([]btree.KVPair, 0, len(puts))
+	for _, entry := range puts {
+		if entry == nil || entry.ID == "" {
+			return nil, fmt.Errorf("btree entry ID cannot be empty")
+		}
+		pairs = append(pairs, btree.KVPair{
+			Key:   []byte(entry.ID),
+			Value: btree.EncodeValue(entry.Ordinal, uint32(entry.Version), entry.GraphNodeID),
+		})
+	}
+	deleteKeys := make([][]byte, 0, len(deletes))
+	for _, id := range deletes {
+		if id == "" {
+			return nil, fmt.Errorf("btree entry ID cannot be empty")
+		}
+		deleteKeys = append(deleteKeys, []byte(id))
+	}
+	prepared, err := w.index.PrepareMutations(ctx, pairs, deleteKeys)
+	if err != nil {
+		return nil, err
+	}
+	return &btreePreparedMutation{prepared: prepared}, nil
+}
+
 // Tree returns the underlying B-tree for direct cursor/key access.
 func (w *btreeWrapper) Tree() *btree.BTree { return w.index.Tree }
 

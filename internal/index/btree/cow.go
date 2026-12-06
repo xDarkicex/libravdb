@@ -68,6 +68,8 @@ func (txn *writeTxn) allocatePage(flags uint16) (*BTreePage, uint32) {
 
 // commit publishes the COW mutation. Pattern: LMDB mdb_txn_commit.
 func (txn *writeTxn) commit() {
+	txn.tree.gen.Add(1) // odd = write in progress
+
 	// 1. Replace dirty copies in-place (slot IDs unchanged).
 	for origID, dirty := range txn.dirtyPages {
 		old := txn.tree.pageReg.get(origID)
@@ -78,18 +80,18 @@ func (txn *writeTxn) commit() {
 		}
 	}
 
-	// 2. Remove loose pages (pages no longer in the tree)
+	// 2. Publish root before unregistering removed pages.
+	if txn.newRoot != nil {
+		txn.tree.rootID.Store(txn.newRoot.Header.PageSlot)
+	}
+
+	// 3. Remove loose pages (pages no longer in the tree)
 	for _, origID := range txn.loosePages {
 		txn.tree.retireSlot(origID)
 		txn.tree.pageReg.unregister(origID)
 	}
 
-	// 3. Publish root
-	if txn.newRoot != nil {
-		txn.tree.rootID.Store(txn.newRoot.Header.PageSlot)
-	}
-
-	txn.tree.gen.Add(1)
+	txn.tree.gen.Add(1) // even = quiescent
 }
 
 // abort discards the COW mutation. Pattern: LMDB mdb_txn_abort.
@@ -104,29 +106,24 @@ func (txn *writeTxn) abort() {
 // splitLeaf splits a full leaf page with COW.
 // The original page is copied, the copy is modified, and the original is retired.
 func (txn *writeTxn) splitLeaf(page *BTreePage, insertIdx int, key, value []byte) (uint32, []byte, error) {
-	// Copy the original page first (COW: never mutate originals in-place)
-	var left *BTreePage
-	if _, ok := txn.dirtyPages[page.Header.PageSlot]; ok {
-		left = txn.dirtyPages[page.Header.PageSlot]
-	} else {
-		left = txn.copyPage(page)
+	entries := collectLeafKVs(page, insertIdx, key, value)
+	splitPoint, ok := chooseLeafSplitPoint(entries)
+	if !ok {
+		return 0, nil, errValueTooLarge
 	}
-
+	left := ensureDirty(txn, page)
 	rightPage, rightID := txn.allocatePage(P_LEAF)
 	leftSibling := left.Header.LeftSibling
 	rightSibling := left.Header.RightSibling
 
-	all := collectLeafKVs(page, insertIdx, key, value)
-	splitPoint := len(all) / 2
-
 	left.resetPage(P_LEAF)
 	left.Header.LeftSibling = leftSibling
 	for i := 0; i < splitPoint; i++ {
-		insertCell(left, i, all[i].key, all[i].value, 0)
+		insertCell(left, i, entries[i].key, entries[i].value, 0)
 	}
 
-	for i := splitPoint; i < len(all); i++ {
-		insertCell(rightPage, i-splitPoint, all[i].key, all[i].value, 0)
+	for i := splitPoint; i < len(entries); i++ {
+		insertCell(rightPage, i-splitPoint, entries[i].key, entries[i].value, 0)
 	}
 
 	rightPage.Header.RightSibling = rightSibling
@@ -150,20 +147,15 @@ func (txn *writeTxn) splitLeaf(page *BTreePage, insertIdx int, key, value []byte
 // splitBranch splits a full branch page with COW.
 // Returns (rightPageID, promotedKey, error). The left page is the COW copy.
 func (txn *writeTxn) splitBranch(page *BTreePage, insertIdx int, sepKey []byte, newChildID uint32) (uint32, []byte, error) {
-	// Copy the original page first (COW: never mutate originals in-place)
-	var left *BTreePage
-	if _, ok := txn.dirtyPages[page.Header.PageSlot]; ok {
-		left = txn.dirtyPages[page.Header.PageSlot]
-	} else {
-		left = txn.copyPage(page)
+	all := collectBranchEntries(page, insertIdx, sepKey, newChildID)
+	splitPoint, ok := chooseBranchSplitPoint(all)
+	if !ok {
+		return 0, nil, errValueTooLarge
 	}
-
+	left := ensureDirty(txn, page)
 	rightPage, rightID := txn.allocatePage(P_BRANCH)
 	leftSibling := left.Header.LeftSibling
 	rightSibling := left.Header.RightSibling
-
-	all := collectBranchEntries(page, insertIdx, sepKey, newChildID)
-	splitPoint := len(all) / 2
 
 	promotedKey := cloneBytes(all[splitPoint].key)
 

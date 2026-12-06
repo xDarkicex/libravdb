@@ -3,6 +3,7 @@ package btree
 import (
 	"context"
 	"errors"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"unsafe"
@@ -38,6 +39,7 @@ type BTree struct {
 	rootID       atomic.Uint32
 	gen          atomic.Uint32
 	mu           sync.Mutex
+	closed       bool
 	nodeCount    atomic.Int64
 }
 
@@ -234,6 +236,18 @@ func (t *BTree) Insert(ctx context.Context, key, value []byte) error {
 	return nil
 }
 
+// waitStableGen spins briefly while a writer holds the odd generation bit
+// during COW publication, returning an even generation number.
+func (t *BTree) waitStableGen() uint32 {
+	for {
+		gen := t.gen.Load()
+		if gen&1 == 0 {
+			return gen
+		}
+		runtime.Gosched()
+	}
+}
+
 // Search finds the value for an exact key. Lock-free read with generation check.
 func (t *BTree) Search(ctx context.Context, key []byte) (result []byte, err error) {
 	if len(key) > MaxKeyLen {
@@ -253,50 +267,61 @@ func (t *BTree) Search(ctx context.Context, key []byte) (result []byte, err erro
 	}()
 
 	for {
-		gen := t.gen.Load()
-		rootID := t.rootID.Load()
-		page := t.pageReg.get(rootID)
-		if page == nil {
-			return nil, errTreeClosed
+		gen := t.waitStableGen()
+		val, retry, searchErr := t.searchOnce(key, gen)
+		if retry {
+			continue
 		}
-
-		// Descend the tree within one generation snapshot
-		for {
-			val, childID, idx, found := searchPage(page, key)
-
-			// Right-link traversal: if key is beyond this page's range, follow sibling
-			for !found && page.IsLeaf() && idx >= int(page.Header.Count) && page.Header.RightSibling != 0 {
-				page = t.pageReg.get(page.Header.RightSibling)
-				if page == nil {
-					return nil, errTreeCorrupt
-				}
-				val, childID, idx, found = searchPage(page, key)
-			}
-
-			if val != nil {
-				result := cloneBytes(val)
-				if t.gen.Load() == gen {
-					return result, nil
-				}
-				break // generation changed, retry outer loop
-			}
-
-			if childID != 0 {
-				page = t.pageReg.get(childID)
-				if page == nil {
-					return nil, errTreeCorrupt
-				}
-				continue // descend
-			}
-
-			// Not found in leaf — verify generation before reporting
-			if t.gen.Load() == gen {
-				return nil, errKeyNotFound
-			}
-			break // retry
-		}
-		// Generation changed — retry outer loop
+		return val, searchErr
 	}
+}
+
+func (t *BTree) searchOnce(key []byte, gen uint32) ([]byte, bool, error) {
+	page := t.pageReg.get(t.rootID.Load())
+	if page == nil {
+		return nil, t.gen.Load() != gen, errTreeClosed
+	}
+
+	for {
+		val, childID, idx, found := searchPage(page, key)
+		if page.IsLeaf() {
+			return t.finishLeafSearch(page, key, val, idx, found, gen)
+		}
+		page = t.pageReg.get(childID)
+		if page == nil {
+			return nil, t.gen.Load() != gen, errTreeCorrupt
+		}
+	}
+}
+
+func (t *BTree) finishLeafSearch(page *BTreePage, key, val []byte, idx int, found bool, gen uint32) ([]byte, bool, error) {
+	if !found {
+		var retry bool
+		var sibErr error
+		val, found, retry, sibErr = t.searchRightSiblings(page, key, idx, gen)
+		if retry || sibErr != nil {
+			return nil, retry, sibErr
+		}
+	}
+	if found {
+		return cloneBytes(val), t.gen.Load() != gen, nil
+	}
+	return nil, t.gen.Load() != gen, errKeyNotFound
+}
+
+func (t *BTree) searchRightSiblings(page *BTreePage, key []byte, idx int, gen uint32) ([]byte, bool, bool, error) {
+	for idx >= int(page.Header.Count) && page.Header.RightSibling != 0 {
+		page = t.pageReg.get(page.Header.RightSibling)
+		if page == nil {
+			return nil, false, t.gen.Load() != gen, errTreeCorrupt
+		}
+		val, _, nextIdx, found := searchPage(page, key)
+		if found {
+			return val, true, false, nil
+		}
+		idx = nextIdx
+	}
+	return nil, false, false, nil
 }
 
 // searchPage searches within a single page. Returns:
@@ -323,7 +348,10 @@ func searchPage(page *BTreePage, key []byte) (value []byte, childPageID uint32, 
 //   - FirstChild for keys < first key
 //   - Node[i].Child for keys >= Node[i].Key and < Node[i+1].Key
 func (p *BTreePage) findChild(key []byte) (idx int, childID uint32) {
-	i, _ := p.findKey(key)
+	i, found := p.findKey(key)
+	if found {
+		i++
+	}
 	if i == 0 {
 		return 0, p.Header.FirstChild
 	}
@@ -336,6 +364,10 @@ func (p *BTreePage) findChild(key []byte) (idx int, childID uint32) {
 func (t *BTree) Close() error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.closed {
+		return nil
+	}
+	t.closed = true
 	t.poolsMu.Lock()
 	defer t.poolsMu.Unlock()
 	for _, id := range t.pageReg.snapshotIDs() {

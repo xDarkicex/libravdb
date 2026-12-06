@@ -27,14 +27,29 @@ func newPageRegistry() *pageRegistry {
 	return r
 }
 
-func (r *pageRegistry) register(page *BTreePage) uint32 {
-	shard := r.shards[r.nextID%64]
-	shard.Lock()
+// reserveID allocates a unique non-zero slot ID without publishing a page.
+// Callers must hold BTree.mu.
+func (r *pageRegistry) reserveID() uint32 {
 	id := r.nextID
 	r.nextID++
-	page.Header.PageSlot = id
-	shard.pages[id] = uintptr(unsafe.Pointer(page))
+	return id
+}
+
+// registerWithID publishes page at a previously reserved slot ID.
+func (r *pageRegistry) registerWithID(slotID uint32, page *BTreePage) {
+	if slotID == 0 {
+		return
+	}
+	shard := r.shards[slotID%64]
+	shard.Lock()
+	page.Header.PageSlot = slotID
+	shard.pages[slotID] = uintptr(unsafe.Pointer(page))
 	shard.Unlock()
+}
+
+func (r *pageRegistry) register(page *BTreePage) uint32 {
+	id := r.reserveID()
+	r.registerWithID(id, page)
 	return id
 }
 

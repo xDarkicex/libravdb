@@ -67,6 +67,11 @@ func (idx *Index) Delete(ctx context.Context, id string) error {
 	return idx.Tree.Delete(ctx, []byte(id))
 }
 
+// PrepareMutations builds an unpublished COW delta over the underlying B-tree.
+func (idx *Index) PrepareMutations(ctx context.Context, puts []KVPair, deletes [][]byte) (*PreparedMutation, error) {
+	return idx.Tree.PrepareMutations(ctx, puts, deletes)
+}
+
 // Len returns the number of entries.
 func (idx *Index) Len() int { return idx.Tree.Len() }
 
