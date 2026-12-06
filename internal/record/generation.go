@@ -32,6 +32,7 @@ type Generation struct {
 	root    *ordinalNode
 	segment []unsafe.Pointer
 	id      uint64
+	depth   uint32
 	refs    atomic.Int64
 }
 
@@ -62,10 +63,11 @@ func NewGeneration(parent *Generation, delta *Delta) (*Generation, error) {
 	if err != nil {
 		return nil, err
 	}
-	generation := &Generation{arena: delta.arena, ids: ids, id: nextGenerationID.Add(1)}
+	generation := &Generation{arena: delta.arena, ids: ids, id: nextGenerationID.Add(1), depth: 1}
 	generation.refs.Store(1)
 	if parent != nil {
 		generation.parent = parent.Acquire()
+		generation.depth = parent.depth + 1
 	}
 	var parentRoot *ordinalNode
 	if parent != nil {
@@ -199,24 +201,31 @@ func (g *Generation) Acquire() *Generation {
 // root through the collection's Hyaline path; this local reference count keeps
 // un-published construction and unit tests safe in the meantime.
 func (g *Generation) Release() {
-	if g == nil || g.refs.Add(-1) != 0 {
-		return
+	for current := g; current != nil; {
+		if current.refs.Add(-1) != 0 {
+			return
+		}
+		parent := current.parent
+		if current.ids != nil {
+			_ = current.ids.Free() // Release has no error return; best-effort off-heap free
+			current.ids = nil
+		}
+		if current.arena != nil {
+			_ = current.arena.Free() // Release has no error return; best-effort off-heap free
+			current.arena = nil
+		}
+		current.root = nil
+		current.segment = nil
+		current.parent = nil
+		current = parent
 	}
-	parent := g.parent
-	if g.ids != nil {
-		_ = g.ids.Free()
-		g.ids = nil
+}
+
+func (g *Generation) Depth() uint32 {
+	if g == nil {
+		return 0
 	}
-	if g.arena != nil {
-		_ = g.arena.Free()
-		g.arena = nil
-	}
-	g.root = nil
-	g.segment = nil
-	g.parent = nil
-	if parent != nil {
-		parent.Release()
-	}
+	return g.depth
 }
 
 // Parent returns the older immutable generation. It is exposed for index
