@@ -1607,7 +1607,7 @@ func alignUp8(n uint64) uint64 {
 	return (n + 7) &^ 7
 }
 
-func newFlatTxCollectionState(ops []txMutation, collection string) (*flatTxCollectionState, error) {
+func countTxCollectionOps(ops []txMutation, collection string) (uint64, uint64) {
 	var count, keyBytes uint64
 	for _, op := range ops {
 		if op.collection != collection {
@@ -1620,6 +1620,11 @@ func newFlatTxCollectionState(ops []txMutation, collection string) (*flatTxColle
 			keyBytes += alignUp8(uint64(len(op.oldID)))
 		}
 	}
+	return count, keyBytes
+}
+
+func newFlatTxCollectionState(ops []txMutation, collection string) (*flatTxCollectionState, error) {
+	count, keyBytes := countTxCollectionOps(ops, collection)
 	if count == 0 {
 		return nil, fmt.Errorf("%w: empty flat transaction state for %s", ErrTxValidation, collection)
 	}

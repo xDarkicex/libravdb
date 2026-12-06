@@ -407,3 +407,137 @@ func sendFirstErr(ch chan<- error, err error) {
 	default:
 	}
 }
+
+func TestPreparedMutationLargeValueSplitAndRejectOversized(t *testing.T) {
+	tree := newTestTree(t)
+
+	// Reject oversized single entry cleanly without mutating the tree.
+	oversized := bytes.Repeat([]byte("x"), maxEntryPayload)
+	if _, err := tree.PrepareMutations(context.Background(), []KVPair{{Key: []byte("big"), Value: oversized}}, nil); !errors.Is(err, errValueTooLarge) {
+		t.Fatalf("oversized PrepareMutations err = %v, want errValueTooLarge", err)
+	}
+
+	// Fill a leaf with 16 small entries, then append a large valid entry near
+	// maxEntryPayload so a midpoint count split would overflow rightPage unless
+	// byte-aware splitting is used.
+	want := make(map[string][]byte, 20)
+	puts := make([]KVPair, 0, 17)
+	for i := 0; i < 16; i++ {
+		k := fmt.Sprintf("a-%02d", i)
+		v := EncodeValue(uint32(i), 1, 0)
+		want[k] = v
+		puts = append(puts, KVPair{Key: []byte(k), Value: v})
+	}
+	largeVal := bytes.Repeat([]byte("L"), 1800)
+	want["z-large-1"] = largeVal
+	want["z-large-2"] = largeVal
+	puts = append(puts,
+		KVPair{Key: []byte("z-large-1"), Value: largeVal},
+		KVPair{Key: []byte("z-large-2"), Value: largeVal},
+	)
+	commitDelta(t, tree, puts, nil)
+	assertTreeMatchesMap(t, tree, want)
+}
+
+func TestPreparedMutationHeight3CollapsePreservesCursors(t *testing.T) {
+	tree := newTestTree(t)
+
+	// Use 240-byte keys + 600-byte values (~854B/entry, ~4 keys/leaf, ~15
+	// separators/branch) so 120 keys reliably produce a height >= 3 tree.
+	keys, puts := makeLargeKeyPairs(120, 240, 600)
+	want := pairsToMap(puts)
+	commitDelta(t, tree, puts, nil)
+	if h := treeHeight(tree); h < 3 {
+		t.Fatalf("expected height >= 3 tree, got height=%d", h)
+	}
+
+	// Delete the leftmost slice (emptying leaves under left child branch), then
+	// delete everything past the small surviving window to force root collapse
+	// through any 0-key intermediate branch.
+	commitDelta(t, tree, nil, keys[:25])
+	for _, k := range keys[:25] {
+		delete(want, string(k))
+	}
+	commitDelta(t, tree, nil, keys[28:])
+	for _, k := range keys[28:] {
+		delete(want, string(k))
+	}
+
+	assertTreeMatchesMap(t, tree, want)
+	root := tree.pageReg.get(tree.rootID.Load())
+	if root == nil || (!root.IsLeaf() && root.Header.Count == 0) {
+		t.Fatalf("root left as degenerate 0-key branch: %+v", root)
+	}
+}
+
+func makeLargeKeyPairs(count, keyLen, valLen int) ([][]byte, []KVPair) {
+	keys := make([][]byte, count)
+	puts := make([]KVPair, count)
+	padKey := bytes.Repeat([]byte("k"), keyLen-8)
+	val := bytes.Repeat([]byte("v"), valLen)
+	for i := 0; i < count; i++ {
+		k := append([]byte(fmt.Sprintf("%08d", i)), padKey...)
+		keys[i] = k
+		puts[i] = KVPair{Key: k, Value: val}
+	}
+	return keys, puts
+}
+
+func treeHeight(tree *BTree) int {
+	h := 0
+	page := tree.pageReg.get(tree.rootID.Load())
+	for page != nil {
+		h++
+		if page.IsLeaf() {
+			break
+		}
+		page = tree.pageReg.get(page.Header.FirstChild)
+	}
+	return h
+}
+
+func TestPreparedMutationFragmentedRootReclaimsSpaceOnEmpty(t *testing.T) {
+	tree := newTestTree(t)
+
+	// Repeatedly insert and delete in a single root leaf to fragment Upper.
+	val := bytes.Repeat([]byte("f"), 500)
+	for i := 0; i < 12; i++ {
+		k := []byte(fmt.Sprintf("frag-%03d", i))
+		commitDelta(t, tree, []KVPair{{Key: k, Value: val}}, nil)
+		commitDelta(t, tree, nil, [][]byte{k})
+	}
+	assertTreeEmpty(t, tree, []byte("frag-000"))
+
+	// Inserting a large entry into the emptied root must succeed on the single
+	// root leaf without triggering a degenerate 0-key leaf split.
+	bigVal := bytes.Repeat([]byte("b"), 1500)
+	commitDelta(t, tree, []KVPair{{Key: []byte("after-empty"), Value: bigVal}}, nil)
+	assertTreeMatchesMap(t, tree, map[string][]byte{"after-empty": bigVal})
+
+	root := tree.pageReg.get(tree.rootID.Load())
+	if root == nil || !root.IsLeaf() || root.Header.Count != 1 {
+		t.Fatalf("expected single leaf root with count=1, got %+v", root)
+	}
+}
+
+func TestPreparedMutationConcurrentCommitAbortRace(t *testing.T) {
+	tree := newTestTree(t)
+	for i := 0; i < 20; i++ {
+		key := []byte(fmt.Sprintf("race-%02d", i))
+		prepared, err := tree.PrepareMutations(context.Background(), []KVPair{{Key: key, Value: EncodeValue(uint32(i), 1, 0)}}, nil)
+		if err != nil {
+			t.Fatalf("PrepareMutations: %v", err)
+		}
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_ = prepared.Commit()
+		}()
+		go func() {
+			defer wg.Done()
+			_ = prepared.Abort()
+		}()
+		wg.Wait()
+	}
+}

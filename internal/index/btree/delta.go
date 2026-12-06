@@ -9,7 +9,10 @@ import (
 	"github.com/xDarkicex/memory"
 )
 
-const maxPagePayload = UserDataSize - int(unsafe.Sizeof(BTreeHeader{}))
+const (
+	maxPagePayload  = UserDataSize - int(unsafe.Sizeof(BTreeHeader{}))
+	maxEntryPayload = maxPagePayload / 2
+)
 
 type ownedPage struct {
 	page   *BTreePage
@@ -77,13 +80,16 @@ func (t *BTree) PrepareMutations(ctx context.Context, puts []KVPair, deletes [][
 // searches or page allocations and fails with ErrGenerationChanged if another
 // writer committed after PrepareMutations captured baseGen.
 func (p *PreparedMutation) Commit() error {
-	if p == nil || p.done {
+	if p == nil {
 		return errPreparedClosed
 	}
 	t := p.tree
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
+	if p.done {
+		return errPreparedClosed
+	}
 	if t.closed {
 		return errTreeClosed
 	}
@@ -106,7 +112,7 @@ func (p *PreparedMutation) Commit() error {
 // Abort releases all unpublished pages owned by this mutation. Calling Abort
 // after a successful Commit or calling Abort more than once is a no-op.
 func (p *PreparedMutation) Abort() error {
-	if p == nil || p.done {
+	if p == nil {
 		return nil
 	}
 	t := p.tree
@@ -231,7 +237,9 @@ func validateKV(key, value []byte) error {
 	if len(key) > MaxKeyLen {
 		return errKeyTooLarge
 	}
-	if 2+nodeSize(len(key), len(value)) > maxPagePayload {
+	// Every entry (and every branch separator key) must fit within half a page
+	// so any overflowing leaf or branch always admits a valid 2-way split.
+	if 2+nodeSize(len(key), len(value)) > maxEntryPayload {
 		return errValueTooLarge
 	}
 	return nil
@@ -384,19 +392,7 @@ func leafSearchOrAppend(page *BTreePage, key []byte) (int, bool) {
 
 func (p *PreparedMutation) replaceLeafValue(dirty *BTreePage, idx int, key, value []byte) (uint32, []byte, error) {
 	all := collectLeafWithReplacement(dirty, idx, key, value)
-	total := leafPairsSpace(all)
-	if total <= maxPagePayload {
-		leftSibling := dirty.Header.LeftSibling
-		rightSibling := dirty.Header.RightSibling
-		dirty.resetPage(P_LEAF)
-		dirty.Header.LeftSibling = leftSibling
-		dirty.Header.RightSibling = rightSibling
-		for i, kv := range all {
-			insertCell(dirty, i, kv.key, kv.value, 0)
-		}
-		return 0, nil, nil
-	}
-	return p.splitLeafPairs(dirty, all)
+	return p.compactOrSplitLeaf(dirty, all)
 }
 
 func collectLeafWithReplacement(page *BTreePage, idx int, key, value []byte) []kvPair {
@@ -421,21 +417,67 @@ func leafPairsSpace(pairs []kvPair) int {
 	return total
 }
 
-func chooseLeafSplitPoint(pairs []kvPair) int {
+func branchEntriesSpace(entries []branchEntry) int {
+	total := 0
+	for i := 1; i < len(entries); i++ {
+		total += 2 + nodeSize(len(entries[i].key), 0)
+	}
+	return total
+}
+
+func chooseLeafSplitPoint(pairs []kvPair) (int, bool) {
 	n := len(pairs)
-	half := n / 2
-	if leafPairsSpace(pairs[:half]) <= maxPagePayload && leafPairsSpace(pairs[half:]) <= maxPagePayload {
-		return half
+	if n < 2 {
+		return 0, false
 	}
-	used := 0
-	for i := 0; i < n-1; i++ {
-		next := used + 2 + nodeSize(len(pairs[i].key), len(pairs[i].value))
-		if next > maxPagePayload && i > 0 {
-			return i
+	total := leafPairsSpace(pairs)
+	bestIdx := -1
+	bestDiff := total + 1
+	leftBytes := 0
+	for i := 1; i < n; i++ {
+		leftBytes += 2 + nodeSize(len(pairs[i-1].key), len(pairs[i-1].value))
+		rightBytes := total - leftBytes
+		if leftBytes > maxPagePayload || rightBytes > maxPagePayload {
+			continue
 		}
-		used = next
+		diff := absInt(leftBytes - rightBytes)
+		if diff < bestDiff {
+			bestDiff = diff
+			bestIdx = i
+		}
 	}
-	return half
+	return bestIdx, bestIdx > 0
+}
+
+func chooseBranchSplitPoint(entries []branchEntry) (int, bool) {
+	n := len(entries)
+	if n < 3 {
+		return 0, false
+	}
+	total := branchEntriesSpace(entries)
+	bestIdx := -1
+	bestDiff := total + 1
+	leftBytes := 0
+	for i := 1; i < n; i++ {
+		sepBytes := 2 + nodeSize(len(entries[i].key), 0)
+		rightBytes := total - leftBytes - sepBytes
+		if leftBytes <= maxPagePayload && rightBytes <= maxPagePayload {
+			diff := absInt(leftBytes - rightBytes)
+			if diff < bestDiff {
+				bestDiff = diff
+				bestIdx = i
+			}
+		}
+		leftBytes += sepBytes
+	}
+	return bestIdx, bestIdx > 0
+}
+
+func absInt(v int) int {
+	if v < 0 {
+		return -v
+	}
+	return v
 }
 
 func (p *PreparedMutation) splitLeaf(page *BTreePage, insertIdx int, key, value []byte) (uint32, []byte, error) {
@@ -444,17 +486,35 @@ func (p *PreparedMutation) splitLeaf(page *BTreePage, insertIdx int, key, value 
 		return 0, nil, err
 	}
 	all := collectLeafKVs(left, insertIdx, key, value)
+	return p.compactOrSplitLeaf(left, all)
+}
+
+func (p *PreparedMutation) compactOrSplitLeaf(left *BTreePage, all []kvPair) (uint32, []byte, error) {
+	if leafPairsSpace(all) <= maxPagePayload {
+		leftSibling := left.Header.LeftSibling
+		rightSibling := left.Header.RightSibling
+		left.resetPage(P_LEAF)
+		left.Header.LeftSibling = leftSibling
+		left.Header.RightSibling = rightSibling
+		for i, kv := range all {
+			insertCell(left, i, kv.key, kv.value, 0)
+		}
+		return 0, nil, nil
+	}
 	return p.splitLeafPairs(left, all)
 }
 
 func (p *PreparedMutation) splitLeafPairs(left *BTreePage, all []kvPair) (uint32, []byte, error) {
+	splitPoint, ok := chooseLeafSplitPoint(all)
+	if !ok {
+		return 0, nil, errValueTooLarge
+	}
 	rightPage, rightID, err := p.allocNewPage(P_LEAF)
 	if err != nil {
 		return 0, nil, err
 	}
 	leftSibling := left.Header.LeftSibling
 	rightSibling := left.Header.RightSibling
-	splitPoint := chooseLeafSplitPoint(all)
 
 	left.resetPage(P_LEAF)
 	left.Header.LeftSibling = leftSibling
@@ -494,15 +554,21 @@ func (p *PreparedMutation) upsertBranch(page *BTreePage, key, value []byte) (uin
 }
 
 func (p *PreparedMutation) splitBranch(left *BTreePage, insertIdx int, sepKey []byte, newChildID uint32) (uint32, []byte, error) {
+	all := collectBranchEntries(left, insertIdx, sepKey, newChildID)
+	if branchEntriesSpace(all) <= maxPagePayload {
+		rewriteBranchPage(left, all)
+		return 0, nil, nil
+	}
+	splitPoint, ok := chooseBranchSplitPoint(all)
+	if !ok {
+		return 0, nil, errValueTooLarge
+	}
 	rightPage, rightID, err := p.allocNewPage(P_BRANCH)
 	if err != nil {
 		return 0, nil, err
 	}
 	leftSibling := left.Header.LeftSibling
 	rightSibling := left.Header.RightSibling
-
-	all := collectBranchEntries(left, insertIdx, sepKey, newChildID)
-	splitPoint := len(all) / 2
 	promotedKey := cloneBytes(all[splitPoint].key)
 
 	left.resetPage(P_BRANCH)
@@ -522,6 +588,18 @@ func (p *PreparedMutation) splitBranch(left *BTreePage, insertIdx int, sepKey []
 		return 0, nil, err
 	}
 	return rightID, promotedKey, nil
+}
+
+func rewriteBranchPage(branch *BTreePage, all []branchEntry) {
+	leftSibling := branch.Header.LeftSibling
+	rightSibling := branch.Header.RightSibling
+	branch.resetPage(P_BRANCH)
+	branch.Header.LeftSibling = leftSibling
+	branch.Header.RightSibling = rightSibling
+	branch.Header.FirstChild = all[0].childID
+	for i := 1; i < len(all); i++ {
+		insertCell(branch, i-1, all[i].key, nil, all[i].childID)
+	}
 }
 
 func (p *PreparedMutation) linkSplitPages(left, rightPage *BTreePage, rightID, rightSibling uint32) error {
@@ -590,7 +668,11 @@ func (p *PreparedMutation) deleteLeaf(page *BTreePage, key []byte) (bool, bool, 
 		return false, false, err
 	}
 	deleteCell(dirty, idx)
-	if dirty.Header.Count > 0 || dirty.Header.PageSlot == p.rootID {
+	if dirty.Header.Count > 0 {
+		return true, false, nil
+	}
+	if dirty.Header.PageSlot == p.rootID {
+		dirty.resetPage(P_LEAF)
 		return true, false, nil
 	}
 	if err := p.unlinkSiblings(dirty); err != nil {
@@ -624,9 +706,8 @@ func (p *PreparedMutation) pruneBranchChild(page *BTreePage, childIdx int) (bool
 		if childIdx == 0 {
 			surviving = page.NodeAt(0).Child
 		}
-		p.rootID = surviving
 		p.removePage(page.Header.PageSlot)
-		return true, false, nil
+		return p.collapseRoot(surviving)
 	}
 	branch, err := p.ensureWritable(page)
 	if err != nil {
@@ -639,6 +720,22 @@ func (p *PreparedMutation) pruneBranchChild(page *BTreePage, childIdx int) (bool
 	}
 	deleteCell(branch, childIdx-1)
 	return true, false, nil
+}
+
+func (p *PreparedMutation) collapseRoot(surviving uint32) (bool, bool, error) {
+	for {
+		page := p.resolvePage(surviving)
+		if page == nil || page.IsLeaf() || page.Header.Count > 0 {
+			p.rootID = surviving
+			return true, false, nil
+		}
+		if err := p.unlinkSiblings(page); err != nil {
+			return false, false, err
+		}
+		next := page.Header.FirstChild
+		p.removePage(surviving)
+		surviving = next
+	}
 }
 
 func (p *PreparedMutation) emptyBranchPage(page *BTreePage, isRoot bool) (bool, bool, error) {
