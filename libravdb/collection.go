@@ -2448,20 +2448,22 @@ func (c *Collection) applyDefaults(metadata map[string]interface{}) {
 	// Collect column name → default value pairs. Prefer CollectionConfig
 	// (populated during CREATE), fall back to catalog (authoritative after reopen).
 	defaults := make(map[string]string)
+	c.mu.RLock()
 	for colName, val := range c.config.ColumnDefaults {
 		defaults[colName] = val
 	}
-	if len(defaults) == 0 && c.db != nil && c.db.catalog != nil {
+	c.mu.RUnlock()
+	if cat := c.catalogSnapshot(); len(defaults) == 0 && cat != nil {
 		tableHash := catalog.HashIdentifier(c.name)
-		catDefaults := c.db.catalog.DefaultValuesForTable(tableHash)
+		catDefaults := cat.DefaultValuesForTable(tableHash)
 		if len(catDefaults) > 0 {
-			tbl, err := c.db.catalog.GetTable(tableHash)
+			tbl, err := cat.GetTable(tableHash)
 			if err == nil {
 				colSize := uint32(unsafe.Sizeof(catalog.ColumnDef{}))
 				for i := uint32(0); i < tbl.ColumnsCount; i++ {
-					col := (*catalog.ColumnDef)(unsafe.Pointer(&c.db.catalog.Data()[tbl.ColumnsOffset+i*colSize]))
+					col := (*catalog.ColumnDef)(unsafe.Pointer(&cat.Data()[tbl.ColumnsOffset+i*colSize]))
 					if val, ok := catDefaults[col.NameHash]; ok {
-						name := c.db.catalog.ColumnName(tbl, col)
+						name := cat.ColumnName(tbl, col)
 						if name != "" {
 							defaults[name] = val
 						}
@@ -2505,6 +2507,7 @@ func (c *Collection) validateNotNullConstraints(metadata map[string]interface{})
 		return nil
 	}
 	required := make(map[uint64]string)
+	c.mu.RLock()
 	if c.config != nil {
 		for name, flags := range c.config.ColumnConstraints {
 			if flags&catalog.ColFlagNotNull != 0 {
@@ -2513,12 +2516,14 @@ func (c *Collection) validateNotNullConstraints(metadata map[string]interface{})
 		}
 	}
 
+	c.mu.RUnlock()
+
 	// Catalog flags are needed after reopen and also cover schemas created by
 	// older API paths that did not populate CollectionConfig constraints.
-	if c.db != nil && c.db.catalog != nil {
+	if cat := c.catalogSnapshot(); cat != nil {
 		tableHash := catalog.HashIdentifier(c.name)
-		if table, err := c.db.catalog.GetTable(tableHash); err == nil {
-			data := c.db.catalog.Data()
+		if table, err := cat.GetTable(tableHash); err == nil {
+			data := cat.Data()
 			colSize := uint32(unsafe.Sizeof(catalog.ColumnDef{}))
 			for i := uint32(0); i < table.ColumnsCount; i++ {
 				offset := table.ColumnsOffset + i*colSize
@@ -2529,7 +2534,7 @@ func (c *Collection) validateNotNullConstraints(metadata map[string]interface{})
 				if col.Flags&catalog.ColFlagNotNull == 0 {
 					continue
 				}
-				name := c.db.catalog.ColumnName(table, col)
+				name := cat.ColumnName(table, col)
 				if name != "" {
 					required[col.NameHash] = name
 				}
@@ -2576,7 +2581,12 @@ func (c *Collection) validateNotNullConstraints(metadata map[string]interface{})
 // slices, and scalar values. Missing values are left to the NOT NULL/default
 // validation path and remain valid for nullable columns.
 func (c *Collection) validateJSONFields(metadata map[string]interface{}) error {
-	if c == nil || c.config == nil || len(c.config.MetadataSchema) == 0 {
+	if c == nil {
+		return nil
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.config == nil {
 		return nil
 	}
 	for name, fieldType := range c.config.MetadataSchema {
@@ -2641,25 +2651,7 @@ func parseDefaultLiteral(s string) interface{} {
 // validateCheckConstraints evaluates all CHECK constraints for the row.
 // Returns an error naming the constraint that failed, or nil if all pass.
 func (c *Collection) validateCheckConstraints(metadata map[string]interface{}) error {
-	if c.config == nil {
-		return nil
-	}
-	// Collect CHECK expressions: prefer CollectionConfig (populated during
-	// CREATE), fall back to catalog (authoritative after reopen).
-	var exprs []string
-	for _, chk := range c.config.CheckConstraints {
-		exprs = append(exprs, chk.Expression)
-	}
-	if len(exprs) == 0 && c.db != nil && c.db.catalog != nil {
-		tableHash := catalog.HashIdentifier(c.name)
-		for _, chk := range c.db.catalog.CheckConstraintsForTable(tableHash) {
-			expr := c.db.catalog.CheckExpr(chk)
-			if expr != "" {
-				exprs = append(exprs, expr)
-			}
-		}
-	}
-	for _, expr := range exprs {
+	for _, expr := range c.checkExpressions() {
 		result, err := evaluateCheckExpr(expr, metadata)
 		if err != nil {
 			return fmt.Errorf("CHECK constraint evaluation error: %w", err)
@@ -2669,6 +2661,33 @@ func (c *Collection) validateCheckConstraints(metadata map[string]interface{}) e
 		}
 	}
 	return nil
+}
+
+func (c *Collection) checkExpressions() []string {
+	c.mu.RLock()
+	if c.config == nil {
+		c.mu.RUnlock()
+		return nil
+	}
+	var exprs []string
+	for _, check := range c.config.CheckConstraints {
+		exprs = append(exprs, check.Expression)
+	}
+	c.mu.RUnlock()
+	// Physical storage configurations omit CHECK expressions on reopen.
+	if len(exprs) > 0 || c.db == nil {
+		return exprs
+	}
+	cat := c.db.Catalog()
+	if cat == nil {
+		return nil
+	}
+	for _, check := range cat.CheckConstraintsForTable(catalog.HashIdentifier(c.name)) {
+		if expr := cat.CheckExpr(check); expr != "" {
+			exprs = append(exprs, expr)
+		}
+	}
+	return exprs
 }
 
 // evaluateCheckExpr evaluates CHECK expressions with SQL three-valued logic.
@@ -2741,15 +2760,16 @@ func (c *Collection) validateUniqueConstraints(ctx context.Context, id string, m
 			}
 		}
 	}
-	if c.db == nil || c.db.catalog == nil {
+	cat := c.catalogSnapshot()
+	if cat == nil {
 		return nil
 	}
 	tableHash := catalog.HashIdentifier(c.name)
-	tbl, err := c.db.catalog.GetTable(tableHash)
+	tbl, err := cat.GetTable(tableHash)
 	if err != nil {
 		return nil
 	}
-	data := c.db.catalog.Data()
+	data := cat.Data()
 	colSize := uint32(unsafe.Sizeof(catalog.ColumnDef{}))
 	for i := uint32(0); i < tbl.ColumnsCount; i++ {
 		col := (*catalog.ColumnDef)(unsafe.Pointer(&data[tbl.ColumnsOffset+i*colSize]))
@@ -2777,8 +2797,15 @@ func (c *Collection) validateUniqueConstraints(ctx context.Context, id string, m
 	return nil
 }
 
+func (c *Collection) catalogSnapshot() *catalog.Catalog {
+	if c.db == nil {
+		return nil
+	}
+	return c.db.Catalog()
+}
+
 func (c *Collection) markMetadataIndexDirty() {
-	if c != nil && c.config != nil && (len(c.config.IndexedFields) > 0 || len(c.config.JSONIndexes) > 0 || len(c.config.MetadataSchema) > 0) {
+	if c != nil {
 		c.metadataMutationEpoch.Add(1)
 	}
 	if c != nil && c.costModel != nil {
@@ -2818,6 +2845,17 @@ func appendJSONContainmentTokensSeen(postings map[string][]string, node interfac
 	}
 }
 
+func (c *Collection) jsonMetadataColumn(column string) (string, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	for name, field := range c.config.MetadataSchema {
+		if strings.EqualFold(name, column) && (field == JSONField || field == JSONBField) {
+			return name, true
+		}
+	}
+	return "", false
+}
+
 func (c *Collection) lookupJSONContainment(ctx context.Context, column string, operator lexer.Kind, value interface{}) ([]Record, bool, error) {
 	if c == nil || c.config == nil || c.db == nil {
 		return nil, false, nil
@@ -2825,17 +2863,8 @@ func (c *Collection) lookupJSONContainment(ctx context.Context, column string, o
 	if epochFromContext(ctx) != nil || transactionFromContext(ctx) != nil {
 		return nil, false, nil
 	}
-	_, found := c.config.MetadataSchema[column]
+	column, found := c.jsonMetadataColumn(column)
 	if !found {
-		for name, field := range c.config.MetadataSchema {
-			if strings.EqualFold(name, column) && (field == JSONField || field == JSONBField) {
-				column = name
-				found = true
-				break
-			}
-		}
-	}
-	if !found || (c.config.MetadataSchema[column] != JSONField && c.config.MetadataSchema[column] != JSONBField) {
 		return nil, false, nil
 	}
 	node := value
@@ -2945,12 +2974,12 @@ func jsonIndexPostingKey(value interface{}, textResult bool) (string, bool) {
 // configured JSON path. The final JSON expression evaluator remains
 // authoritative; postings only narrow the candidate set.
 func (c *Collection) lookupIndexedJSON(ctx context.Context, column, path string, textResult bool, value interface{}) ([]Record, bool, error) {
-	if c == nil || c.config == nil {
+	if c == nil {
 		return nil, false, nil
 	}
 	identity := jsonIndexIdentity(column, path, textResult)
 	configured := false
-	for _, index := range c.config.JSONIndexes {
+	for _, index := range c.jsonIndexDefinitions() {
 		if jsonIndexIdentity(index.Column, index.Path, index.TextResult) == identity {
 			configured = true
 			break
@@ -2994,12 +3023,12 @@ func (c *Collection) lookupIndexedJSON(ctx context.Context, column, path string,
 // that map. This overlay deliberately favors correctness; a future physical
 // overlay can replace the scan without changing the SQL contract.
 func (c *Collection) lookupVisibleJSONOverlay(ctx context.Context, column, path string, textResult bool, value interface{}) ([]Record, bool, error) {
-	if c == nil || c.config == nil {
+	if c == nil {
 		return nil, false, nil
 	}
 	identity := jsonIndexIdentity(column, path, textResult)
 	configured := false
-	for _, index := range c.config.JSONIndexes {
+	for _, index := range c.jsonIndexDefinitions() {
 		if jsonIndexIdentity(index.Column, index.Path, index.TextResult) == identity {
 			configured = true
 			break
@@ -3033,7 +3062,21 @@ func (c *Collection) lookupVisibleJSONOverlay(ctx context.Context, column, path 
 	return matched, true, nil
 }
 
+func (c *Collection) jsonIndexDefinitions() []JSONIndexDefinition {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.config == nil {
+		return nil
+	}
+	return c.config.JSONIndexes
+}
+
 func (c *Collection) rebuildJSONIndexLocked(ctx context.Context, epoch uint64) error {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.closed {
+		return ErrCollectionClosed
+	}
 	postings := make(map[string]map[string][]string, len(c.config.JSONIndexes))
 	containment := make(map[string]map[string][]string)
 	for column, fieldType := range c.config.MetadataSchema {
@@ -3083,11 +3126,6 @@ func (c *Collection) rebuildJSONIndexLocked(ctx context.Context, epoch uint64) e
 		}
 		return nil
 	}
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	if c.closed {
-		return ErrCollectionClosed
-	}
 	if c.shards != nil {
 		for i := range c.shards {
 			if err := c.shards[i].storage.Iterate(ctx, add); err != nil {
@@ -3111,11 +3149,12 @@ func (c *Collection) validateForeignKeys(ctx context.Context, id string, metadat
 	if ctx.Value(ctxKeySkipFKValidation{}) != nil {
 		return nil
 	}
-	if c.db == nil || c.db.catalog == nil {
+	cat := c.catalogSnapshot()
+	if cat == nil {
 		return nil
 	}
 	tableHash := catalog.HashIdentifier(c.name)
-	groups := c.db.catalog.ForeignKeyGroupsForTable(tableHash)
+	groups := cat.ForeignKeyGroupsForTable(tableHash)
 	if len(groups) == 0 {
 		return nil
 	}
@@ -3226,14 +3265,15 @@ func (c *Collection) parentHasTuple(ctx context.Context, parent *Collection, pai
 // isFKColumnNotNull returns true if the FK's source column has a NOT NULL
 // constraint in the catalog.
 func (c *Collection) isFKColumnNotNull(fk *catalog.ForeignKeyDef) bool {
-	if c.db == nil || c.db.catalog == nil {
+	cat := c.catalogSnapshot()
+	if cat == nil {
 		return false
 	}
-	tgt, err := c.db.catalog.GetTable(fk.SourceTableHash)
+	tgt, err := cat.GetTable(fk.SourceTableHash)
 	if err != nil {
 		return false
 	}
-	col, err := c.db.catalog.GetColumn(tgt, fk.SourceColHash)
+	col, err := cat.GetColumn(tgt, fk.SourceColHash)
 	if err != nil {
 		return false
 	}
@@ -3322,11 +3362,12 @@ type cascadeColumnValue struct {
 // processing each ForeignKeyDef independently would allow a child row to be
 // left with a mixed old/new composite key.
 func (c *Collection) collectUpdateCascades(ctx context.Context, oldID, newID string, oldMetadata, newMetadata map[string]interface{}) ([]cascadeOp, error) {
-	if c.db == nil || c.db.catalog == nil {
+	cat := c.catalogSnapshot()
+	if cat == nil {
 		return nil, nil
 	}
 	tableHash := catalog.HashIdentifier(c.name)
-	groups := c.db.catalog.ForeignKeyGroupsToTable(tableHash)
+	groups := cat.ForeignKeyGroupsToTable(tableHash)
 	if len(groups) == 0 {
 		return nil, nil
 	}
@@ -3489,17 +3530,18 @@ func fkValueFromMeta(meta map[string]interface{}, colHash uint64) fkValue {
 // checkDeleteFKReferences validates that deleting the given record does not
 // violate any RESTRICT foreign keys, and collects CASCADE targets.
 func (c *Collection) checkDeleteFKReferences(ctx context.Context, id string) ([]cascadeOp, error) {
-	if c.db == nil || c.db.catalog == nil {
+	cat := c.catalogSnapshot()
+	if cat == nil {
 		return nil, nil
 	}
 	tableHash := catalog.HashIdentifier(c.name)
-	groups := c.db.catalog.ForeignKeyGroupsToTable(tableHash)
+	groups := cat.ForeignKeyGroupsToTable(tableHash)
 	// A record deletion also tombstones its database-scoped GraphNodeID. For
 	// graph-enabled collections, include FKs targeting the virtual
 	// GRAPH_NODES(id) relation so those children participate in the same
 	// referential-action plan.
 	if c.GetGraph() != nil && tableHash != catalog.HashIdentifier("GRAPH_NODES") {
-		groups = append(groups, c.db.catalog.ForeignKeyGroupsToTable(catalog.HashIdentifier("GRAPH_NODES"))...)
+		groups = append(groups, cat.ForeignKeyGroupsToTable(catalog.HashIdentifier("GRAPH_NODES"))...)
 	}
 	if len(groups) == 0 {
 		return nil, nil

@@ -2793,7 +2793,12 @@ func (e *Executor) compositePrimaryKeyColumns(collection string, available []str
 // serial column. The HasDefault flag is also persisted in the catalog, so the
 // behavior survives a close/reopen just like the rest of the SQL schema.
 func autoIncrementID(col *Collection) bool {
-	if col == nil || col.config == nil {
+	if col == nil {
+		return false
+	}
+	col.mu.RLock()
+	defer col.mu.RUnlock()
+	if col.config == nil {
 		return false
 	}
 	fieldType, ok := col.config.MetadataSchema["id"]
@@ -4437,6 +4442,11 @@ func catalogTypeToFieldType(typ uint16) FieldType {
 
 // executeDDL handles CREATE TABLE, DROP TABLE, CREATE INDEX.
 func (e *Executor) executeDDL(ctx context.Context, plan *optimizer.PhysicalPlan) (*SearchResults, error) {
+	e.db.ddlMu.Lock()
+	defer e.db.ddlMu.Unlock()
+	if err := e.db.checkSQLCatalog(); err != nil {
+		return nil, err
+	}
 	switch plan.DDLKind {
 	case 0: // CREATE TABLE
 		opts := []CollectionOption{WithMetadataOnly()}
@@ -4680,7 +4690,7 @@ func (e *Executor) executeDDL(ctx context.Context, plan *optimizer.PhysicalPlan)
 			opts = append(opts, withGraphNamespace(defaultGraphNamespace))
 		}
 
-		created, err := e.db.CreateCollection(ctx, plan.DDLTableName, opts...)
+		created, err := e.db.createCollection(ctx, plan.DDLTableName, opts...)
 		if err != nil {
 			if graphLayer != nil {
 				_ = graphLayer.Close()
@@ -4688,12 +4698,14 @@ func (e *Executor) executeDDL(ctx context.Context, plan *optimizer.PhysicalPlan)
 			return nil, err
 		}
 		if vectorColumnName != "" && created != nil {
-			e.db.registerVectorColumnInCatalog(
+			if err := e.db.registerVectorColumnInCatalog(
 				plan.DDLTableName,
 				vectorColumnName,
 				created.Dimension(),
 				created.config.Metric,
-			)
+			); err != nil {
+				return nil, err
+			}
 		}
 		return &SearchResults{}, nil
 
@@ -4727,7 +4739,7 @@ func (e *Executor) executeDDL(ctx context.Context, plan *optimizer.PhysicalPlan)
 				"cannot drop table %q: foreign key constraints in %v reference it",
 				plan.DDLTableName, refNames)
 		}
-		if err := e.db.DeleteCollection(ctx, plan.DDLTableName); err != nil {
+		if err := e.db.deleteCollection(ctx, plan.DDLTableName); err != nil {
 			return nil, err
 		}
 		return &SearchResults{}, nil
@@ -4820,7 +4832,9 @@ func (e *Executor) executeDDL(ctx context.Context, plan *optimizer.PhysicalPlan)
 			})
 			col.mu.Unlock()
 			updatedCfg := col.Config()
-			e.db.registerCollectionInCatalog(plan.DDLTableName, &updatedCfg)
+			if err := e.registerSQLCollection(plan.DDLTableName, &updatedCfg); err != nil {
+				return nil, err
+			}
 		} else {
 			columns := append([]string(nil), plan.DDLIndexColumns...)
 			if len(columns) == 0 && plan.DDLColName != "" {
@@ -4874,7 +4888,9 @@ func (e *Executor) executeDDL(ctx context.Context, plan *optimizer.PhysicalPlan)
 					col.jsonContainmentIndex = nil
 					col.jsonContainmentBuiltAt = 0
 					col.mu.Unlock()
-					e.db.registerCollectionInCatalog(collectionName, &cfg)
+					if err := e.registerSQLCollection(collectionName, &cfg); err != nil {
+						return nil, err
+					}
 				}
 
 				filteredSQL := cfg.SQLIndexes[:0]
@@ -4932,7 +4948,9 @@ func (e *Executor) executeDDL(ctx context.Context, plan *optimizer.PhysicalPlan)
 					col.metadataIndex = nil
 					col.metadataIndexBuiltAt = 0
 					col.metadataIndexMu.Unlock()
-					e.db.registerCollectionInCatalog(collectionName, &cfg)
+					if err := e.registerSQLCollection(collectionName, &cfg); err != nil {
+						return nil, err
+					}
 				}
 			}
 		}
@@ -4944,64 +4962,7 @@ func (e *Executor) executeDDL(ctx context.Context, plan *optimizer.PhysicalPlan)
 			return nil, fmt.Errorf("ALTER TABLE: table %q not found", plan.DDLTableName)
 		}
 		if plan.DDLDropColumn {
-			name := strings.TrimSpace(plan.DDLDropColumnName)
-			if name == "" {
-				return nil, fmt.Errorf("ALTER TABLE: DROP COLUMN requires a column name")
-			}
-			if strings.EqualFold(name, "id") {
-				return nil, fmt.Errorf("ALTER TABLE: cannot drop the primary key column %q", name)
-			}
-
-			col.mu.Lock()
-			if col.config == nil || col.config.MetadataSchema == nil {
-				col.mu.Unlock()
-				return nil, fmt.Errorf("ALTER TABLE: column %q does not exist", name)
-			}
-			actualName := ""
-			for existing := range col.config.MetadataSchema {
-				if strings.EqualFold(existing, name) {
-					actualName = existing
-					break
-				}
-			}
-			if actualName == "" {
-				col.mu.Unlock()
-				return nil, fmt.Errorf("ALTER TABLE: column %q does not exist", name)
-			}
-			if flags := col.config.ColumnConstraints[actualName]; flags&(catalog.ColFlagPrimaryKey|catalog.ColFlagUnique) != 0 {
-				col.mu.Unlock()
-				return nil, fmt.Errorf("ALTER TABLE: cannot drop constrained column %q", actualName)
-			}
-			delete(col.config.MetadataSchema, actualName)
-			delete(col.config.ColumnConstraints, actualName)
-			delete(col.config.ColumnDefaults, actualName)
-			for constraintName, columns := range col.config.NamedUniqueConstraints {
-				for _, columnName := range columns {
-					if strings.EqualFold(columnName, actualName) {
-						delete(col.config.NamedUniqueConstraints, constraintName)
-						break
-					}
-				}
-			}
-			foreignKeys := col.config.ForeignKeys[:0]
-			for _, foreignKey := range col.config.ForeignKeys {
-				if !strings.EqualFold(foreignKey.SourceColumn, actualName) {
-					foreignKeys = append(foreignKeys, foreignKey)
-				}
-			}
-			col.config.ForeignKeys = append([]catalog.ForeignKeyInfo(nil), foreignKeys...)
-			primaryKeyColumns := col.config.PrimaryKeyColumns[:0]
-			for _, columnName := range col.config.PrimaryKeyColumns {
-				if !strings.EqualFold(columnName, actualName) {
-					primaryKeyColumns = append(primaryKeyColumns, columnName)
-				}
-			}
-			col.config.PrimaryKeyColumns = append([]string(nil), primaryKeyColumns...)
-			col.mu.Unlock()
-
-			updatedCfg := col.Config()
-			e.db.registerCollectionInCatalog(plan.DDLTableName, &updatedCfg)
-			return &SearchResults{}, nil
+			return e.dropSQLColumn(ctx, col, plan.DDLDropColumnName)
 		}
 		// Some PostgreSQL clients (including GORM's AutoMigrate) emit an
 		// ALTER COLUMN ... SET DEFAULT reconciliation statement after reading
@@ -5061,7 +5022,9 @@ func (e *Executor) executeDDL(ctx context.Context, plan *optimizer.PhysicalPlan)
 		// The catalog is the durable SQL schema source. Republish it after the
 		// in-memory collection mutation so binders, pgwire Describe, and future
 		// reopen operations observe the new column.
-		e.db.registerCollectionInCatalog(plan.DDLTableName, &updatedCfg)
+		if err := e.registerSQLCollection(plan.DDLTableName, &updatedCfg); err != nil {
+			return nil, err
+		}
 		return &SearchResults{}, nil
 
 	default:
@@ -5146,8 +5109,14 @@ func (e *Executor) persistSQLIndexFields(ctx context.Context, col *Collection, i
 	col.metadataIndex = nil
 	col.metadataIndexBuiltAt = 0
 	col.metadataIndexMu.Unlock()
-	e.db.registerCollectionInCatalog(col.name, col.config)
-	return nil
+	cfg := col.Config()
+	return e.registerSQLCollection(col.name, &cfg)
+}
+
+func (e *Executor) registerSQLCollection(name string, cfg *CollectionConfig) error {
+	e.db.mu.Lock()
+	defer e.db.mu.Unlock()
+	return e.db.registerCollectionInCatalog(name, cfg)
 }
 
 func (e *Executor) sqlCollectionColumnExists(table, column string) bool {
@@ -5850,12 +5819,13 @@ func collectionColumnTypes(col *Collection, columns []string) []uint16 {
 	types := make([]uint16, len(columns))
 	cfg := col.Config()
 	var table *catalog.TableDef
-	if col.db != nil && col.db.catalog != nil {
-		table, _ = col.db.catalog.GetTable(catalog.HashIdentifier(col.name))
+	cat := col.catalogSnapshot()
+	if cat != nil {
+		table, _ = cat.GetTable(catalog.HashIdentifier(col.name))
 	}
 	for i, name := range columns {
 		if table != nil {
-			if column, err := col.db.catalog.GetColumn(table, catalog.HashIdentifier(name)); err == nil {
+			if column, err := cat.GetColumn(table, catalog.HashIdentifier(name)); err == nil {
 				types[i] = column.Type
 				continue
 			}

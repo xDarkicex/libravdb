@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"slices"
 	"unsafe"
 )
 
@@ -239,6 +240,37 @@ func (b *Builder) AddTable(name string, columns []ColumnInfo) uint32 {
 		oid:     oid,
 	})
 	return oid
+}
+
+// DropColumn removes a column and its per-column declarations from the
+// copy-on-write catalog while preserving the table's OID and other columns.
+func (b *Builder) DropColumn(table, column string) {
+	tableHash, columnHash := hashString(table), hashString(column)
+	for i := range b.tables {
+		entry := &b.tables[i]
+		if hashOr(entry.nameHash, hashString(entry.name)) == tableHash {
+			entry.columns = slices.DeleteFunc(entry.columns, func(col ColumnInfo) bool {
+				return hashOr(col.nameHash, hashString(col.Name)) == columnHash
+			})
+			break
+		}
+	}
+	b.defaults = slices.DeleteFunc(b.defaults, func(def defaultEntry) bool {
+		return hashOr(def.tableHash, hashString(def.tableName)) == tableHash &&
+			hashOr(def.colHash, hashString(def.colName)) == columnHash
+	})
+	b.foreignKeys = slices.DeleteFunc(b.foreignKeys, func(fk fkEntry) bool {
+		return hashOr(fk.sourceTableHash, hashString(fk.sourceTable)) == tableHash &&
+			hashOr(fk.sourceColHash, hashString(fk.sourceCol)) == columnHash
+	})
+	b.checks = slices.DeleteFunc(b.checks, func(check checkEntry) bool {
+		return hashOr(check.tableHash, hashString(check.tableName)) == tableHash &&
+			hashOr(check.colHash, hashString(check.colName)) == columnHash
+	})
+	b.jsonIndexes = slices.DeleteFunc(b.jsonIndexes, func(idx jsonIndexEntry) bool {
+		return hashOr(idx.tableHash, hashString(idx.table)) == tableHash &&
+			hashOr(idx.columnHash, hashString(idx.column)) == columnHash
+	})
 }
 
 // AddVectorIndex registers a vector index. Returns the assigned OID.

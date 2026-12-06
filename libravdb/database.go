@@ -49,6 +49,7 @@ type Database struct {
 	sqlPlanCache      *sqlPlanCache
 	sqlStats          *sqlStatsCounters
 	catalogGeneration atomic.Uint64
+	ddlMu             sync.Mutex // serializes schema mutation through durable publication
 	autoIncrementMu   sync.Mutex
 	autoIncrementNext map[string]uint64
 	defaultGraphMu    sync.Mutex
@@ -499,6 +500,16 @@ func (db *Database) Catalog() *catalog.Catalog {
 
 // CreateCollection creates a new collection with the specified options
 func (db *Database) CreateCollection(ctx context.Context, name string, opts ...CollectionOption) (*Collection, error) {
+	db.ddlMu.Lock()
+	defer db.ddlMu.Unlock()
+	return db.createCollection(ctx, name, opts...)
+}
+
+func (db *Database) createCollection(ctx context.Context, name string, opts ...CollectionOption) (*Collection, error) {
+	if err := db.checkSQLCatalog(); err != nil {
+		return nil, err
+	}
+
 	db.mu.Lock()
 	defer db.mu.Unlock()
 
@@ -531,7 +542,9 @@ func (db *Database) CreateCollection(ctx context.Context, name string, opts ...C
 	}
 
 	db.collections[name] = collection
-	db.registerCollectionInCatalog(name, collection.config)
+	if err := db.registerCollectionInCatalog(name, collection.config); err != nil {
+		return nil, err
+	}
 
 	// Wire graph WAL for newly created collection.
 	if walWriter, ok := db.storage.(storage.GraphWALWriter); ok {
@@ -544,7 +557,7 @@ func (db *Database) CreateCollection(ctx context.Context, name string, opts ...C
 // registerCollectionInCatalog adds a collection's schema to the SQL catalog
 // so that binder resolution works without manual mock catalog injection.
 // Caller must hold db.mu.
-func (db *Database) registerCollectionInCatalog(name string, config *CollectionConfig) {
+func (db *Database) registerCollectionInCatalog(name string, config *CollectionConfig) error {
 	builder := catalog.NewBuilderFrom(db.catalog)
 	// "id" is always the primary key and non-null.
 	columns := []catalog.ColumnInfo{{
@@ -615,20 +628,45 @@ func (db *Database) registerCollectionInCatalog(name string, config *CollectionC
 		}
 		builder.ReplaceJSONIndexesForTable(name, jsonIndexes)
 	}
-	data := builder.Build()
+	return db.publishCatalog(builder.Build())
+}
+
+func (db *Database) publishCatalog(data []byte) error {
 	cat, err := catalog.Load(data, db.quantRegistry)
 	if err != nil {
-		// Catalog registration is best-effort; if it fails, queries will
-		// fail at bind time with a clear error message.
-		return
+		return fmt.Errorf("build SQL catalog: %w", err)
+	}
+	switch engine := db.storage.(type) {
+	case interface {
+		StageSQLCatalogData(previous, data []byte) error
+	}:
+		var previous []byte
+		if db.catalog != nil {
+			previous = db.catalog.Data()
+		}
+		if err := engine.StageSQLCatalogData(previous, data); err != nil {
+			return fmt.Errorf("stage SQL catalog: %w", err)
+		}
+	case interface{ SetCatalogData([]byte) }:
+		engine.SetCatalogData(data)
 	}
 	db.catalog = cat
 	db.catalogGeneration.Add(1)
+	return nil
+}
 
-	// Push to storage engine for persistence across restarts
-	if e, ok := db.storage.(interface{ SetCatalogData([]byte) }); ok {
-		e.SetCatalogData(data)
+func (db *Database) checkSQLCatalog() error {
+	engine, ok := db.storage.(interface{ CheckSQLCatalog([]byte) error })
+	if !ok {
+		return nil
 	}
+	db.mu.RLock()
+	var previous []byte
+	if db.catalog != nil {
+		previous = db.catalog.Data()
+	}
+	db.mu.RUnlock()
+	return engine.CheckSQLCatalog(previous)
 }
 
 // registerVectorColumnInCatalog adds the logical name of a SQL VECTOR column
@@ -639,20 +677,20 @@ func (db *Database) registerCollectionInCatalog(name string, config *CollectionC
 // CREATE GRAPH/TABLE is the only path that can introduce a non-canonical
 // vector name today, so this is kept as a narrow catalog publication step
 // instead of changing the native collection configuration contract.
-func (db *Database) registerVectorColumnInCatalog(name, vectorName string, dimension int, metric DistanceMetric) {
+func (db *Database) registerVectorColumnInCatalog(name, vectorName string, dimension int, metric DistanceMetric) error {
 	if strings.TrimSpace(name) == "" || strings.TrimSpace(vectorName) == "" || dimension <= 0 {
-		return
+		return nil
 	}
 
 	db.mu.Lock()
 	defer db.mu.Unlock()
 	if db.catalog == nil {
-		return
+		return nil
 	}
 
 	table, err := db.catalog.GetTable(catalog.HashIdentifier(name))
 	if err != nil {
-		return
+		return nil
 	}
 	columns := make([]catalog.ColumnInfo, 0, table.ColumnsCount+1)
 	found := false
@@ -675,16 +713,7 @@ func (db *Database) registerVectorColumnInCatalog(name, vectorName string, dimen
 	if !found {
 		builder.AddVectorIndex(vectorName, uint32(dimension), uint8(metric))
 	}
-	data := builder.Build()
-	cat, err := catalog.Load(data, db.quantRegistry)
-	if err != nil {
-		return
-	}
-	db.catalog = cat
-	db.catalogGeneration.Add(1)
-	if e, ok := db.storage.(interface{ SetCatalogData([]byte) }); ok {
-		e.SetCatalogData(data)
-	}
+	return db.publishCatalog(builder.Build())
 }
 
 func (db *Database) vectorColumnName(name string) string {
@@ -754,10 +783,17 @@ func (db *Database) EnsureCollectionRecreateOnDimensionMismatch(ctx context.Cont
 }
 
 func (db *Database) ensureCollection(ctx context.Context, name string, dimension int, recreateOnDimensionMismatch bool, opts ...CollectionOption) (*Collection, error) {
+	db.ddlMu.Lock()
+	defer db.ddlMu.Unlock()
+
 	if dimension < 0 {
 		return nil, ErrInvalidDimension
 	}
 	// dimension == 0 is valid: metadata-only collection (no vectors required)
+
+	if err := db.checkSQLCatalog(); err != nil {
+		return nil, err
+	}
 
 	db.mu.Lock()
 	defer db.mu.Unlock()
@@ -859,7 +895,9 @@ func (db *Database) createCollectionLocked(ctx context.Context, name string, opt
 		)
 	}
 	db.collections[name] = collection
-	db.registerCollectionInCatalog(name, collection.config)
+	if err := db.registerCollectionInCatalog(name, collection.config); err != nil {
+		return nil, err
+	}
 	return collection, nil
 }
 
@@ -1050,6 +1088,12 @@ func (db *Database) Iterate(ctx context.Context, fn func(collection string, reco
 
 // DeleteCollection removes a collection and its persisted data.
 func (db *Database) DeleteCollection(ctx context.Context, name string) error {
+	db.ddlMu.Lock()
+	defer db.ddlMu.Unlock()
+	return db.deleteCollection(ctx, name)
+}
+
+func (db *Database) deleteCollection(ctx context.Context, name string) error {
 	db.mu.Lock()
 	if db.closed {
 		db.mu.Unlock()
@@ -1356,10 +1400,15 @@ func (db *Database) loadExistingCollections(ctx context.Context, bridge *indexPe
 		// rebuilding the catalog here would silently erase those definitions
 		// on every reopen. Register only legacy collections that have no table
 		// entry yet.
+		var err error
 		if db.catalog == nil {
-			db.registerCollectionInCatalog(name, collection.config)
-		} else if _, err := db.catalog.GetTable(catalog.HashIdentifier(name)); err != nil {
-			db.registerCollectionInCatalog(name, collection.config)
+			err = db.registerCollectionInCatalog(name, collection.config)
+		} else if _, tableErr := db.catalog.GetTable(catalog.HashIdentifier(name)); tableErr != nil {
+			err = db.registerCollectionInCatalog(name, collection.config)
+		}
+		if err != nil {
+			db.mu.Unlock()
+			return err
 		}
 	}
 	db.mu.Unlock()
@@ -1486,6 +1535,9 @@ func defaultMaxConcurrentWrites() int {
 
 // Close gracefully shuts down the database
 func (db *Database) Close() error {
+	db.ddlMu.Lock()
+	defer db.ddlMu.Unlock()
+
 	db.mu.Lock()
 	defer db.mu.Unlock()
 
@@ -1553,25 +1605,25 @@ func (db *Database) Vacuum(ctx context.Context) error {
 // path. It uses a non-blocking fast-forward design to ensure the copy is consistent
 // without interrupting active database operations.
 func (db *Database) Backup(ctx context.Context, destPath string) error {
-	db.mu.RLock()
-	defer db.mu.RUnlock()
+	db.ddlMu.Lock()
+	defer db.ddlMu.Unlock()
 
-	if db.closed {
+	db.mu.RLock()
+	closed, engine := db.closed, db.storage
+	db.mu.RUnlock()
+
+	if closed {
 		return ErrDatabaseClosed
 	}
-
-	if v, ok := db.storage.(interface {
-		Backup(context.Context, string) error
-	}); ok {
-		return v.Backup(ctx, destPath)
-	}
-
-	return fmt.Errorf("underlying storage engine does not support Backup")
+	return engine.Backup(ctx, destPath)
 }
 
 // Drop completely closes the database and destroys its underlying files from disk.
 // Once a database is dropped, it cannot be recovered without a backup.
 func (db *Database) Drop(ctx context.Context) error {
+	db.ddlMu.Lock()
+	defer db.ddlMu.Unlock()
+
 	db.mu.Lock()
 	defer db.mu.Unlock()
 
