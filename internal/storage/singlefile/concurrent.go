@@ -1,6 +1,7 @@
 package singlefile
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -110,13 +111,15 @@ func (e *Engine) reloadReplacementLocked() error {
 	}
 	old := e.state
 	pendingCatalog, catalogDirty, catalogLSN := e.catalogData, e.catalogDirty, e.state.SQLCatalogLSN
+	previousCheckpointCatalog := e.catalogCheckpoint.data
 	// Live recovery must not rebuild through a provider callback that re-enters
 	// engine.mu. Keep the live indexes and advance them from the snapshot diff.
 	provider := e.indexProvider
 	e.indexProvider = nil
 	err := e.openExisting()
 	e.indexProvider = provider
-	if catalogDirty && e.state.SQLCatalogLSN <= catalogLSN {
+	if catalogDirty && e.state.SQLCatalogLSN <= catalogLSN &&
+		bytes.Equal(previousCheckpointCatalog, e.catalogCheckpoint.data) {
 		e.catalogData, e.catalogDirty = pendingCatalog, true
 		e.dirty = true
 	}
@@ -328,6 +331,9 @@ func (e *Engine) refreshFromDiskLocked() error {
 	}
 	meta, err := e.readMetaPage(header.ActiveMetaPage)
 	if err != nil {
+		return err
+	}
+	if err := e.refreshSQLCatalogCheckpoint(meta); err != nil {
 		return err
 	}
 	e.activeMetaPage = header.ActiveMetaPage

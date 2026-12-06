@@ -74,7 +74,22 @@ func resolveDropColumn(base *catalog.Catalog, tableName, name string) (string, e
 	if column.Type == catalog.TypeVector {
 		return "", fmt.Errorf("ALTER TABLE: cannot drop the vector column %q", name)
 	}
+	if dropColumnHasForeignKey(base, table.NameHash, column.NameHash) {
+		return "", fmt.Errorf("ALTER TABLE: cannot drop column %q used by a foreign key", name)
+	}
 	return base.ColumnName(table, column), nil
+}
+
+func dropColumnHasForeignKey(cat *catalog.Catalog, tableHash, columnHash uint64) bool {
+	for _, fk := range cat.AllForeignKeys() {
+		if fk.SourceTableHash == tableHash && fk.SourceColHash == columnHash {
+			return true
+		}
+		if fk.TargetTableHash == tableHash && fk.TargetColHash == columnHash {
+			return true
+		}
+	}
+	return false
 }
 
 func removeColumnDeclarations(cfg *CollectionConfig, column string) {

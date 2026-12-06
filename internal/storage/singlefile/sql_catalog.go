@@ -3,8 +3,12 @@ package singlefile
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"fmt"
+	"hash/crc32"
 	"maps"
+
+	"github.com/xDarkicex/libravdb/internal/util"
 )
 
 // CheckSQLCatalog refreshes the durable schema before a caller performs DDL.
@@ -127,8 +131,90 @@ func (e *Engine) commitDropColumnLocked(configs []collectionCreatePayload, catal
 }
 
 func (e *Engine) applySQLCatalog(data []byte, lsn uint64) {
+	if lsn <= e.catalogCheckpoint.lsn {
+		return
+	}
 	e.catalogData = data
 	e.catalogDirty = false
 	e.state.SQLCatalogData = data
 	e.state.SQLCatalogLSN = lsn
+}
+
+// The footer allows a live handle to refresh the SQL catalog after another
+// process checkpoints, without decoding and cloning the full row snapshot.
+const sqlCatalogFooterMagic uint32 = 0x53434c42
+const sqlCatalogFooterSize = 12
+
+type sqlCatalogCheckpoint struct {
+	offset uint64
+	lsn    uint64
+	data   []byte
+}
+
+func writeSQLCatalogFooter(enc *util.BinaryEncoder, data []byte) {
+	enc.WriteUint32(uint32(len(data)))
+	enc.WriteUint32(crc32.Checksum(data, castagnoli))
+	enc.WriteUint32(sqlCatalogFooterMagic)
+}
+
+func (e *Engine) rememberSQLCatalogCheckpoint(meta *metaPage) {
+	e.catalogCheckpoint = sqlCatalogCheckpoint{
+		offset: meta.SnapshotOffset,
+		lsn:    meta.LastAppliedLSN,
+		data:   e.catalogData,
+	}
+}
+
+func (e *Engine) refreshSQLCatalogCheckpoint(meta *metaPage) error {
+	if meta.SnapshotOffset <= e.catalogCheckpoint.offset {
+		return nil
+	}
+	data, err := e.readCheckpointSQLCatalog(meta)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(data, e.catalogCheckpoint.data) && e.state.SQLCatalogLSN <= meta.LastAppliedLSN {
+		e.catalogData = data
+		e.catalogDirty = false
+		e.state.SQLCatalogLSN = meta.LastAppliedLSN
+	}
+	e.catalogCheckpoint = sqlCatalogCheckpoint{offset: meta.SnapshotOffset, lsn: meta.LastAppliedLSN, data: data}
+	return nil
+}
+
+func (e *Engine) readCheckpointSQLCatalog(meta *metaPage) ([]byte, error) {
+	if meta.SnapshotLength < sqlCatalogFooterSize {
+		return e.readLegacyCheckpointCatalog(meta), nil
+	}
+	var footer [sqlCatalogFooterSize]byte
+	end := int64(meta.SnapshotOffset) + 16 + int64(meta.SnapshotLength)
+	if _, err := e.file.ReadAt(footer[:], end-sqlCatalogFooterSize); err != nil {
+		return nil, fmt.Errorf("read checkpoint SQL catalog footer: %w", err)
+	}
+	if binary.LittleEndian.Uint32(footer[8:]) != sqlCatalogFooterMagic {
+		return e.readLegacyCheckpointCatalog(meta), nil
+	}
+	size := binary.LittleEndian.Uint32(footer[:4])
+	if size == 0 || size > maxChunkSize-40 || uint64(size)+sqlCatalogFooterSize+12 > meta.SnapshotLength {
+		return nil, fmt.Errorf("invalid checkpoint SQL catalog size %d", size)
+	}
+	data := make([]byte, size)
+	if _, err := e.file.ReadAt(data, end-sqlCatalogFooterSize-int64(size)); err != nil {
+		return nil, fmt.Errorf("read checkpoint SQL catalog: %w", err)
+	}
+	if crc32.Checksum(data, castagnoli) != binary.LittleEndian.Uint32(footer[4:8]) {
+		return nil, fmt.Errorf("invalid checkpoint SQL catalog checksum")
+	}
+	return data, nil
+}
+
+func (e *Engine) readLegacyCheckpointCatalog(meta *metaPage) []byte {
+	if meta.SnapshotOffset == 3*pageSize {
+		return nil
+	}
+	data := e.readCatalogPageLocked()
+	if len(data) >= 4 && binary.LittleEndian.Uint32(data[:4]) == chunkMagic {
+		return nil
+	}
+	return data
 }

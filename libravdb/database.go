@@ -1606,19 +1606,13 @@ func (db *Database) Vacuum(ctx context.Context) error {
 // without interrupting active database operations.
 func (db *Database) Backup(ctx context.Context, destPath string) error {
 	db.mu.RLock()
-	defer db.mu.RUnlock()
+	closed, engine := db.closed, db.storage
+	db.mu.RUnlock()
 
-	if db.closed {
+	if closed {
 		return ErrDatabaseClosed
 	}
-
-	if v, ok := db.storage.(interface {
-		Backup(context.Context, string) error
-	}); ok {
-		return v.Backup(ctx, destPath)
-	}
-
-	return fmt.Errorf("underlying storage engine does not support Backup")
+	return engine.Backup(ctx, destPath)
 }
 
 // Drop completely closes the database and destroys its underlying files from disk.

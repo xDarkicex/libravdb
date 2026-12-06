@@ -98,6 +98,7 @@ func encodeStateBinary(state *persistedState) ([]byte, error) {
 	if len(state.SQLCatalogData) > 0 {
 		enc.WriteUint64(state.SQLCatalogLSN)
 		enc.WriteBytes(state.SQLCatalogData)
+		writeSQLCatalogFooter(enc, state.SQLCatalogData)
 	}
 	return enc.DetachBytes(), nil
 }

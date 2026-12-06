@@ -383,19 +383,20 @@ type indexBlockEntry struct {
 
 // Engine is the single-file storage engine.
 type Engine struct {
-	recoveryErr   atomic.Value
-	ctx           context.Context
-	indexProvider IndexSnapshotProvider
-	cancel        context.CancelFunc
-	file          *os.File
-	catalogData   []byte // persisted catalog binary, written to page 3 at checkpoint
-	catalogDirty  bool   // set when catalog data changes and needs persistence
-	walWriteArena *memory.Arena
-	walRequests   *walRequestPool
-	state         *persistedState
-	collections   map[string]*Collection
-	path          string
-	batchBuffer   struct {
+	recoveryErr       atomic.Value
+	ctx               context.Context
+	indexProvider     IndexSnapshotProvider
+	cancel            context.CancelFunc
+	file              *os.File
+	catalogData       []byte // persisted catalog binary, written to page 3 at checkpoint
+	catalogCheckpoint sqlCatalogCheckpoint
+	catalogDirty      bool // set when catalog data changes and needs persistence
+	walWriteArena     *memory.Arena
+	walRequests       *walRequestPool
+	state             *persistedState
+	collections       map[string]*Collection
+	path              string
+	batchBuffer       struct {
 		mu                 sync.Mutex
 		flushMu            sync.Mutex
 		entries            []batchEntry
@@ -1020,6 +1021,7 @@ func (e *Engine) openExistingWithHeader(header *fileHeader) error {
 	if len(e.state.SQLCatalogData) > 0 {
 		e.catalogData = e.state.SQLCatalogData
 	}
+	e.rememberSQLCatalogCheckpoint(chosen.meta)
 	e.walReplayStart = replayStart
 
 	e.collectionsByID = make(map[uint64]string, len(e.state.Collections))
@@ -3813,6 +3815,7 @@ func (e *Engine) checkpointLocked() error {
 	e.walAppliedOffset = stat.Size()
 
 	e.activeMetaPage = nextMetaPage
+	e.rememberSQLCatalogCheckpoint(meta)
 	e.dirty = false
 	e.dirtyBytes = 0
 	e.dirtyOps = 0
@@ -3904,38 +3907,12 @@ func (e *Engine) Vacuum(ctx context.Context) error {
 // Backup creates a point-in-time copy of the active database to destPath.
 // It copies a checkpoint and catches up with appended WAL.
 func (e *Engine) Backup(ctx context.Context, destPath string) error {
-	// Phase 1: flush + snapshot (brief lock)
-	e.mu.Lock()
-	if e.closed.Load() {
-		e.mu.Unlock()
-		return fmt.Errorf("engine closed")
-	}
-	if err := e.checkpointLocked(); err != nil {
-		e.mu.Unlock()
-		return fmt.Errorf("backup pre-checkpoint: %w", err)
-	}
-
-	if e.indexProvider != nil {
-		if err := e.indexProvider.SnapshotVectors(ctx); err != nil {
-			e.mu.Unlock()
-			return fmt.Errorf("backup snapshot vectors: %w", err)
-		}
-	}
-
-	stat, err := e.file.Stat()
+	capture, err := e.captureBackup(ctx)
 	if err != nil {
-		e.mu.Unlock()
-		return fmt.Errorf("backup stat: %w", err)
+		return err
 	}
-	phase1Size := stat.Size()
-	snapshotState := captureState(e)
-	origHeader, err := e.readHeader()
-	if err != nil {
-		e.mu.Unlock()
-		return fmt.Errorf("backup read header: %w", err)
-	}
-	phase1LSN := e.lastLSN.Load()
-	e.mu.Unlock()
+	snapshotState, origHeader := capture.state, capture.header
+	phase1Size, phase1LSN := capture.size, capture.lsn
 
 	// Phase 2: Serialization and writing backup file (Unlocked)
 	snapshotBytes, err := encodeStateBinary(snapshotState)
@@ -4100,7 +4077,7 @@ func (e *Engine) Backup(ctx context.Context, destPath string) error {
 		return fmt.Errorf("backup final checkpoint: %w", err)
 	}
 
-	stat, err = e.file.Stat()
+	stat, err := e.file.Stat()
 	if err != nil {
 		return fmt.Errorf("backup final stat: %w", err)
 	}
@@ -4128,6 +4105,42 @@ func (e *Engine) Backup(ctx context.Context, destPath string) error {
 
 	cleanup = false
 	return nil
+}
+
+type backupCapture struct {
+	state  *persistedState
+	header *fileHeader
+	size   int64
+	lsn    uint64
+}
+
+func (e *Engine) captureBackup(ctx context.Context) (backupCapture, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed.Load() {
+		return backupCapture{}, fmt.Errorf("engine closed")
+	}
+	if err := e.beginCommit(); err != nil {
+		return backupCapture{}, fmt.Errorf("refresh backup snapshot: %w", err)
+	}
+	defer e.endCommit()
+	if err := e.checkpointLocked(); err != nil {
+		return backupCapture{}, fmt.Errorf("backup pre-checkpoint: %w", err)
+	}
+	if e.indexProvider != nil {
+		if err := e.indexProvider.SnapshotVectors(ctx); err != nil {
+			return backupCapture{}, fmt.Errorf("backup snapshot vectors: %w", err)
+		}
+	}
+	stat, err := e.file.Stat()
+	if err != nil {
+		return backupCapture{}, fmt.Errorf("backup stat: %w", err)
+	}
+	header, err := e.readHeader()
+	if err != nil {
+		return backupCapture{}, fmt.Errorf("backup read header: %w", err)
+	}
+	return backupCapture{state: captureState(e), header: header, size: stat.Size(), lsn: e.lastLSN.Load()}, nil
 }
 
 // Drop destroys the storage engine by closing its file descriptor and removing it
@@ -4454,6 +4467,7 @@ func (e *Engine) compactFileLocked() error {
 	// ── Reset bookkeeping to match the compacted file ─────────────────────
 	e.activeMetaPage = 1
 	e.metaEpoch = 1
+	e.rememberSQLCatalogCheckpoint(meta)
 	e.walReplayStart = int64(3 * pageSize)
 	stat, err := newFile.Stat()
 	if err != nil {

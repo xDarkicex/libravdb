@@ -7,6 +7,7 @@ import (
 	osexec "os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -104,6 +105,97 @@ func TestDropColumnRemovesColumnCheckImmediately(t *testing.T) {
 	runDropColumnSQL(t, db, "CREATE TABLE posting_probe (id TEXT PRIMARY KEY, obsolete TEXT CHECK (obsolete IS NOT NULL))")
 	runDropColumnSQL(t, db, "ALTER TABLE posting_probe DROP COLUMN obsolete")
 	runDropColumnSQL(t, db, "INSERT INTO posting_probe (id) VALUES ('kept')")
+}
+
+func TestDropColumnRejectsCatalogBehindRemoteCheckpoint(t *testing.T) {
+	path := testDBPath(t)
+	seed := openDropColumnTestDB(t, path)
+	runDropColumnSQL(t, seed, "CREATE TABLE posting_probe (id TEXT PRIMARY KEY, obsolete TEXT)")
+	closeDropColumnTestDB(t, seed)
+
+	writer := openDropColumnTestDB(t, path)
+	stale := openDropColumnTestDB(t, path)
+	runDropColumnSQL(t, writer, "ALTER TABLE posting_probe ADD COLUMN retained TEXT")
+	closeDropColumnTestDB(t, writer)
+	if _, err := stale.Query(t.Context(), "ALTER TABLE posting_probe DROP COLUMN obsolete"); err == nil {
+		t.Error("stale drop accepted after another handle checkpointed ADD COLUMN")
+	}
+	closeDropColumnTestDB(t, stale)
+
+	reopened := openDropColumnTestDB(t, path)
+	defer closeDropColumnTestDB(t, reopened)
+	runDropColumnSQL(t, reopened, "ALTER TABLE posting_probe DROP COLUMN obsolete")
+	runDropColumnSQL(t, reopened, "INSERT INTO posting_probe (id, retained) VALUES ('row', 'kept')")
+}
+
+func TestDropColumnBackupRefreshesCleanHandle(t *testing.T) {
+	path := testDBPath(t)
+	seed := openDropColumnTestDB(t, path)
+	runDropColumnSQL(t, seed, "CREATE TABLE posting_probe (id TEXT PRIMARY KEY, obsolete TEXT NOT NULL)")
+	closeDropColumnTestDB(t, seed)
+
+	writer := openDropColumnTestDB(t, path)
+	defer closeDropColumnTestDB(t, writer)
+	reader := openDropColumnTestDB(t, path)
+	defer closeDropColumnTestDB(t, reader)
+	runDropColumnSQL(t, writer, "ALTER TABLE posting_probe DROP COLUMN obsolete")
+	runDropColumnSQL(t, writer, "INSERT INTO posting_probe (id) VALUES ('original')")
+	pathBackup := filepath.Join(t.TempDir(), "copy.libravdb")
+	if err := reader.Backup(t.Context(), pathBackup); err != nil {
+		t.Fatalf("backup from clean handle: %v", err)
+	}
+	backup := openDropColumnTestDB(t, pathBackup)
+	defer closeDropColumnTestDB(t, backup)
+	runDropColumnSQL(t, backup, "INSERT INTO posting_probe (id) VALUES ('restored')")
+	col, err := backup.GetCollection("posting_probe")
+	if err != nil {
+		t.Fatal(err)
+	}
+	row, err := col.Get(t.Context(), "original")
+	if err != nil || row.ID != "original" {
+		t.Fatalf("backup omitted committed row: %v", err)
+	}
+}
+
+func TestDropColumnRejectsForeignKeyColumns(t *testing.T) {
+	db := openDropColumnTestDB(t, testDBPath(t))
+	defer closeDropColumnTestDB(t, db)
+	runDropColumnSQL(t, db, "CREATE TABLE parent (id TEXT PRIMARY KEY, a TEXT, b TEXT)")
+	runDropColumnSQL(t, db, "CREATE TABLE child (id TEXT PRIMARY KEY, a TEXT, b TEXT, FOREIGN KEY (a, b) REFERENCES parent (a, b))")
+	for _, name := range []string{"parent", "child"} {
+		if _, err := db.Query(t.Context(), "ALTER TABLE "+name+" DROP COLUMN a"); err == nil {
+			t.Errorf("drop of %s.a unexpectedly accepted", name)
+		}
+	}
+	runDropColumnSQL(t, db, "INSERT INTO parent (id, a, b) VALUES ('parent', 'x', 'y')")
+	if _, err := db.Query(t.Context(), "INSERT INTO child (id, a, b) VALUES ('invalid', 'x', 'z')"); err == nil {
+		t.Error("rejected DROP must preserve the entire composite constraint")
+	}
+}
+
+func TestDropColumnConcurrentDirectInserts(t *testing.T) {
+	db := openDropColumnTestDB(t, testDBPath(t))
+	defer closeDropColumnTestDB(t, db)
+	runDropColumnSQL(t, db, "CREATE TABLE posting_probe (id TEXT PRIMARY KEY, obsolete TEXT NOT NULL, keep INT DEFAULT 1)")
+	col, err := db.GetCollection("posting_probe")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var inserts sync.WaitGroup
+	start := make(chan struct{})
+	inserts.Go(func() {
+		<-start
+		for i := range 20 {
+			if err := col.Insert(t.Context(), fmt.Sprintf("row-%d", i), nil, map[string]any{"obsolete": "provided"}); err != nil {
+				t.Errorf("insert during drop: %v", err)
+				return
+			}
+		}
+	})
+	close(start)
+	runDropColumnSQL(t, db, "ALTER TABLE posting_probe DROP COLUMN obsolete")
+	inserts.Wait()
+	runDropColumnSQL(t, db, "INSERT INTO posting_probe (id) VALUES ('compact')")
 }
 
 func assertDropColumnRecovered(t *testing.T, db *Database) {
