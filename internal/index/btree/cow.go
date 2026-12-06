@@ -106,29 +106,24 @@ func (txn *writeTxn) abort() {
 // splitLeaf splits a full leaf page with COW.
 // The original page is copied, the copy is modified, and the original is retired.
 func (txn *writeTxn) splitLeaf(page *BTreePage, insertIdx int, key, value []byte) (uint32, []byte, error) {
-	// Copy the original page first (COW: never mutate originals in-place)
-	var left *BTreePage
-	if _, ok := txn.dirtyPages[page.Header.PageSlot]; ok {
-		left = txn.dirtyPages[page.Header.PageSlot]
-	} else {
-		left = txn.copyPage(page)
+	entries := collectLeafKVs(page, insertIdx, key, value)
+	splitPoint, ok := chooseLeafSplitPoint(entries)
+	if !ok {
+		return 0, nil, errValueTooLarge
 	}
-
+	left := ensureDirty(txn, page)
 	rightPage, rightID := txn.allocatePage(P_LEAF)
 	leftSibling := left.Header.LeftSibling
 	rightSibling := left.Header.RightSibling
 
-	all := collectLeafKVs(page, insertIdx, key, value)
-	splitPoint := len(all) / 2
-
 	left.resetPage(P_LEAF)
 	left.Header.LeftSibling = leftSibling
 	for i := 0; i < splitPoint; i++ {
-		insertCell(left, i, all[i].key, all[i].value, 0)
+		insertCell(left, i, entries[i].key, entries[i].value, 0)
 	}
 
-	for i := splitPoint; i < len(all); i++ {
-		insertCell(rightPage, i-splitPoint, all[i].key, all[i].value, 0)
+	for i := splitPoint; i < len(entries); i++ {
+		insertCell(rightPage, i-splitPoint, entries[i].key, entries[i].value, 0)
 	}
 
 	rightPage.Header.RightSibling = rightSibling
@@ -152,20 +147,15 @@ func (txn *writeTxn) splitLeaf(page *BTreePage, insertIdx int, key, value []byte
 // splitBranch splits a full branch page with COW.
 // Returns (rightPageID, promotedKey, error). The left page is the COW copy.
 func (txn *writeTxn) splitBranch(page *BTreePage, insertIdx int, sepKey []byte, newChildID uint32) (uint32, []byte, error) {
-	// Copy the original page first (COW: never mutate originals in-place)
-	var left *BTreePage
-	if _, ok := txn.dirtyPages[page.Header.PageSlot]; ok {
-		left = txn.dirtyPages[page.Header.PageSlot]
-	} else {
-		left = txn.copyPage(page)
+	all := collectBranchEntries(page, insertIdx, sepKey, newChildID)
+	splitPoint, ok := chooseBranchSplitPoint(all)
+	if !ok {
+		return 0, nil, errValueTooLarge
 	}
-
+	left := ensureDirty(txn, page)
 	rightPage, rightID := txn.allocatePage(P_BRANCH)
 	leftSibling := left.Header.LeftSibling
 	rightSibling := left.Header.RightSibling
-
-	all := collectBranchEntries(page, insertIdx, sepKey, newChildID)
-	splitPoint := len(all) / 2
 
 	promotedKey := cloneBytes(all[splitPoint].key)
 

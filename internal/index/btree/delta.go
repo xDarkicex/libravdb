@@ -68,12 +68,22 @@ func (t *BTree) PrepareMutations(ctx context.Context, puts []KVPair, deletes [][
 		return nil, errors.Join(err, p.abortUnlocked())
 	}
 	if err := p.applyPuts(ctx, puts); err != nil {
-		return nil, errors.Join(err, p.abortUnlocked())
+		return nil, p.abortAfterPrepareError(err)
 	}
 	if err := p.applyDeletes(ctx, deletes); err != nil {
-		return nil, errors.Join(err, p.abortUnlocked())
+		return nil, p.abortAfterPrepareError(err)
 	}
 	return p, nil
+}
+
+func (p *PreparedMutation) abortAfterPrepareError(cause error) error {
+	if err := p.abortUnlocked(); err != nil {
+		return errors.Join(cause, err)
+	}
+	if errors.Is(cause, errValueTooLarge) {
+		return errors.Join(cause, ErrDeltaNeedsRebuild)
+	}
+	return cause
 }
 
 // Commit publishes the prepared COW pages into the live B-tree. It performs no

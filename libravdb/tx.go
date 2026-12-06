@@ -13,7 +13,9 @@ import (
 	"github.com/xDarkicex/libravdb/internal/catalog"
 	"github.com/xDarkicex/libravdb/internal/graph"
 	"github.com/xDarkicex/libravdb/internal/index"
+	"github.com/xDarkicex/libravdb/internal/index/btree"
 	"github.com/xDarkicex/libravdb/internal/storage"
+	"github.com/xDarkicex/libravdb/internal/storage/singlefile"
 	"github.com/xDarkicex/memory"
 )
 
@@ -1360,27 +1362,10 @@ func (db *Database) commitTxWithGraphReceipt(ctx context.Context, ops []txMutati
 	if hasCAS && db.metrics != nil {
 		db.metrics.CASSuccesses.Inc()
 	}
-	for _, name := range names {
-		prepared := preparedDeltas[name]
-		if prepared == nil {
-			continue
-		}
-		if err := prepared.Commit(); err != nil {
-			return fmt.Errorf("publish prepared index delta for %s: %w", name, err)
-		}
+	if err := publishCommittedIndexes(ctx, engine, collections, names, preparedDeltas, newIndexes); err != nil {
+		return err
 	}
 	committedDeltas = true
-
-	for _, name := range rebuildNames {
-		collection := collections[name]
-		oldIndex := collection.index
-		collection.setIndex(newIndexes[name])
-		if collection.transactionShard != nil {
-			collection.transactionShard.index = collection.index
-		}
-		delete(newIndexes, name)
-		_ = oldIndex.Close()
-	}
 
 	// Publish graph topology in-memory after durable WAL success.
 	if innerGraphApplyFn != nil {
@@ -1395,6 +1380,70 @@ func (db *Database) commitTxWithGraphReceipt(ctx context.Context, ops []txMutati
 	}
 
 	return nil
+}
+
+func publishCommittedIndexes(ctx context.Context, engine storage.TransactionalEngine, collections map[string]*Collection, names []string, deltas map[string]index.PreparedMutation, rebuilt map[string]index.Index) error {
+	var publishErr error
+	for _, name := range names {
+		replacement := rebuilt[name]
+		delete(rebuilt, name)
+		if err := publishCommittedIndex(ctx, engine, collections[name], deltas[name], replacement); err != nil {
+			publishErr = errors.Join(publishErr, fmt.Errorf("publish index for durable transaction on %s: %w", name, err))
+		}
+	}
+	return publishErr
+}
+
+func publishCommittedIndex(ctx context.Context, engine storage.TransactionalEngine, collection *Collection, delta index.PreparedMutation, rebuilt index.Index) error {
+	file, singleFile := engine.(*singlefile.Engine)
+	if delta != nil {
+		err := delta.Commit()
+		if !singleFile || collection.config.IndexType != BTree || !errors.Is(err, btree.ErrGenerationChanged) {
+			return err
+		}
+		// Another process's WAL changes advanced the live B-tree. Rebuild
+		// from authoritative committed rows rather than republishing stale
+		// pages or retrying the already durable transaction.
+		cleanupErr := delta.Abort()
+		repairErr := rebuildCommittedBTree(ctx, file, collection)
+		return errors.Join(cleanupErr, repairErr)
+	}
+	if rebuilt == nil {
+		return nil
+	}
+	if singleFile && collection.config.IndexType == BTree {
+		// Wide-key layouts were validated before the WAL write. A WAL
+		// refresh may have added rows since that preflight rebuild.
+		// The preflight index was never published. Cleanup cannot undo the
+		// commit or the publication of the authoritative replacement.
+		_ = rebuilt.Close()
+		return rebuildCommittedBTree(ctx, file, collection)
+	}
+	replaceTransactionIndex(collection, rebuilt)
+	return nil
+}
+
+func rebuildCommittedBTree(ctx context.Context, engine *singlefile.Engine, collection *Collection) error {
+	return engine.WithCurrentBTreeEntries(collection.name, func(entries []*index.VectorEntry) error {
+		sort.Slice(entries, func(i, j int) bool { return entries[i].ID < entries[j].ID })
+		rebuilt, err := buildIndexForEntries(context.WithoutCancel(ctx), collection.config, nil, entries)
+		if err != nil {
+			return err
+		}
+		replaceTransactionIndex(collection, rebuilt)
+		return nil
+	})
+}
+
+func replaceTransactionIndex(collection *Collection, replacement index.Index) {
+	old := collection.index
+	collection.setIndex(replacement)
+	if collection.transactionShard != nil {
+		collection.transactionShard.index = replacement
+	}
+	// The replacement is already live. Preserve the transaction's success
+	// if cleanup of the detached index fails.
+	_ = old.Close()
 }
 
 func (c *Collection) lockForTransaction() {
@@ -1458,62 +1507,67 @@ func (s *txCommitState) prepareIndexDeltas(ctx context.Context, names []string) 
 			continue
 		}
 		deltaCollections[name] = true
-		if state.flat != nil {
-			state.flat.sortEntries()
-			puts := make([]*index.VectorEntry, 0, len(state.flat.entries))
-			deletes := make([]string, 0, len(state.flat.entries))
-			for i := range state.flat.entries {
-				entry := &state.flat.entries[i]
-				switch {
-				case entry.current != nil:
-					puts = append(puts, entryForIndex(state.collection.config.Metric, entry.current))
-				case entry.base != nil:
-					deletes = append(deletes, entry.id)
-				}
-			}
-			if len(puts) == 0 && len(deletes) == 0 {
-				continue
-			}
-			candidate, err := deltaIndex.PrepareMutations(ctx, puts, deletes)
-			if err != nil {
-				for _, existing := range prepared {
-					_ = existing.Abort()
-				}
-				return nil, nil, fmt.Errorf("prepare index delta for %s: %w", name, err)
-			}
-			prepared[name] = candidate
-			continue
-		}
-		ids := make([]string, 0, len(state.touched))
-		for id := range state.touched {
-			ids = append(ids, id)
-		}
-		sort.Strings(ids)
-		puts := make([]*index.VectorEntry, 0, len(ids))
-		deletes := make([]string, 0, len(ids))
-		for _, id := range ids {
-			after := state.working[id]
-			before := state.base[id]
-			switch {
-			case after != nil:
-				puts = append(puts, entryForIndex(state.collection.config.Metric, after))
-			case before != nil:
-				deletes = append(deletes, id)
-			}
-		}
+		puts, deletes := state.indexDeltaEntries()
 		if len(puts) == 0 && len(deletes) == 0 {
 			continue
 		}
 		candidate, err := deltaIndex.PrepareMutations(ctx, puts, deletes)
+		if errors.Is(err, btree.ErrDeltaNeedsRebuild) {
+			// The old rebuild path accepts wider keys than some delta layouts.
+			delete(deltaCollections, name)
+			continue
+		}
 		if err != nil {
-			for _, existing := range prepared {
-				_ = existing.Abort()
-			}
-			return nil, nil, fmt.Errorf("prepare index delta for %s: %w", name, err)
+			return nil, nil, abortIndexDeltas(prepared, fmt.Errorf("prepare index delta for %s: %w", name, err))
 		}
 		prepared[name] = candidate
 	}
 	return prepared, deltaCollections, nil
+}
+
+func abortIndexDeltas(prepared map[string]index.PreparedMutation, cause error) error {
+	for _, existing := range prepared {
+		cause = errors.Join(cause, existing.Abort())
+	}
+	return cause
+}
+
+func (state *txCollectionState) indexDeltaEntries() ([]*index.VectorEntry, []string) {
+	if state.flat == nil {
+		return state.workingIndexDeltaEntries()
+	}
+	state.flat.sortEntries()
+	puts := make([]*index.VectorEntry, 0, len(state.flat.entries))
+	deletes := make([]string, 0, len(state.flat.entries))
+	for i := range state.flat.entries {
+		entry := &state.flat.entries[i]
+		switch {
+		case entry.current != nil:
+			puts = append(puts, entryForIndex(state.collection.config.Metric, entry.current))
+		case entry.base != nil:
+			deletes = append(deletes, entry.id)
+		}
+	}
+	return puts, deletes
+}
+
+func (state *txCollectionState) workingIndexDeltaEntries() ([]*index.VectorEntry, []string) {
+	ids := make([]string, 0, len(state.touched))
+	for id := range state.touched {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	puts := make([]*index.VectorEntry, 0, len(ids))
+	deletes := make([]string, 0, len(ids))
+	for _, id := range ids {
+		switch {
+		case state.working[id] != nil:
+			puts = append(puts, entryForIndex(state.collection.config.Metric, state.working[id]))
+		case state.base[id] != nil:
+			deletes = append(deletes, id)
+		}
+	}
+	return puts, deletes
 }
 
 func (db *Database) txCollections(ops []txMutation) (map[string]*Collection, []string, error) {
@@ -2123,11 +2177,10 @@ func (s *txCommitState) buildIndexes(ctx context.Context, names []string, logger
 	for _, name := range names {
 		colStart := time.Now()
 		state := s.collections[name]
-		entries := make([]*index.VectorEntry, 0, len(state.working))
-		for _, entry := range state.working {
-			if entry != nil {
-				entries = append(entries, entry)
-			}
+		entries, err := state.indexRebuildEntries(ctx)
+		if err != nil {
+			closeIndexes(indexes)
+			return nil, err
 		}
 		sort.Slice(entries, func(i, j int) bool {
 			return entries[i].ID < entries[j].ID
@@ -2152,6 +2205,40 @@ func (s *txCommitState) buildIndexes(ctx context.Context, names []string, logger
 		logger.Printf("libravdb: tx buildIndex summary collections=%d total_records=%d total_elapsed=%s", len(names), totalRecords, time.Since(start).Round(time.Microsecond))
 	}
 	return indexes, nil
+}
+
+func (state *txCollectionState) indexRebuildEntries(ctx context.Context) ([]*index.VectorEntry, error) {
+	if state.flat != nil {
+		return state.overlayIndexRebuildEntries(ctx)
+	}
+	entries := make([]*index.VectorEntry, 0, len(state.working))
+	for _, entry := range state.working {
+		if entry != nil {
+			entries = append(entries, entry)
+		}
+	}
+	return entries, nil
+}
+
+func (state *txCollectionState) overlayIndexRebuildEntries(ctx context.Context) ([]*index.VectorEntry, error) {
+	base, err := state.collection.getAllVectors(ctx)
+	if err != nil {
+		return nil, err
+	}
+	// The overlay already contains the final record mutations and the ordinals
+	// assigned by storage preparation. Reuse them without staging a second write.
+	entries := base[:0]
+	for _, entry := range base {
+		if _, touched := state.flat.lookup.GetString(entry.ID); !touched {
+			entries = append(entries, entry)
+		}
+	}
+	for i := range state.flat.entries {
+		if entry := state.flat.entries[i].current; entry != nil {
+			entries = append(entries, entry)
+		}
+	}
+	return entries, nil
 }
 
 func closeIndexes(indexes map[string]index.Index) {

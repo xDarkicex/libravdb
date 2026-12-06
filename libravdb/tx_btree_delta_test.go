@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strings"
 	"testing"
 )
 
@@ -91,6 +92,43 @@ func TestBTreeTransactionPublishesDeltaWithoutRebuild(t *testing.T) {
 		t.Fatalf("item-030 seq = %#v, want 300", got.Metadata["seq"])
 	}
 	assertPointLookup(t, db, "item-005", false)
+}
+
+func TestBTreeTransactionRebuildPreservesWidePrimaryKey(t *testing.T) {
+	ctx := context.Background()
+	db, col := openBTreeTestDB(t)
+	for _, id := range []string{"a-keep", "b-update", "c-delete"} {
+		if err := col.Insert(ctx, id, nil, map[string]any{"seq": 1}); err != nil {
+			t.Fatalf("seed %s: %v", id, err)
+		}
+	}
+	wide := strings.Repeat("y", 2048)
+	widest := strings.Repeat("z", 2048)
+	if err := db.WithTx(ctx, func(tx Tx) error {
+		if err := tx.Update(ctx, "btree_tx_items", "b-update", nil, map[string]any{"seq": 2}); err != nil {
+			return err
+		}
+		if err := tx.Delete(ctx, "btree_tx_items", "c-delete"); err != nil {
+			return err
+		}
+		if err := tx.Insert(ctx, "btree_tx_items", wide, nil, map[string]any{"seq": 3}); err != nil {
+			return err
+		}
+		return tx.Insert(ctx, "btree_tx_items", widest, nil, map[string]any{"seq": 4})
+	}); err != nil {
+		t.Fatalf("commit mixed transaction with supported wide primary key: %v", err)
+	}
+	assertSortedBTreeBounds(t, db, 4, "a-keep", widest)
+	assertPointLookup(t, db, widest, true)
+	assertPointLookup(t, db, "c-delete", false)
+	row := assertPointLookup(t, db, "b-update", true)
+	if fmt.Sprint(row.Metadata["seq"]) != "2" {
+		t.Fatalf("b-update seq = %v, want 2", row.Metadata["seq"])
+	}
+	row = assertPointLookup(t, db, wide, true)
+	if fmt.Sprint(row.Metadata["seq"]) != "3" {
+		t.Fatalf("wide primary key seq = %v, want 3", row.Metadata["seq"])
+	}
 }
 
 func assertSortedBTreeBounds(t *testing.T, db *Database, wantCount int, wantFirst, wantLast string) {
