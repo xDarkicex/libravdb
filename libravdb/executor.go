@@ -1546,6 +1546,13 @@ func (e *Executor) executeKNN(ctx context.Context, plan *optimizer.PhysicalPlan)
 	}
 
 	if col.Dimension() == 0 {
+		// A metadata-only collection stores no vectors, so there is nothing
+		// to search. A plan with no vector search is just a relational read
+		// (e.g. SELECT ... WHERE 1 = 1) that landed on the default KNN kind;
+		// run it through the relational executor instead of failing.
+		if !plan.HasVectorSearch {
+			return e.executeRelational(ctx, plan)
+		}
 		return nil, fmt.Errorf("collection %q is metadata-only; vector search not available", plan.CollectionName)
 	}
 

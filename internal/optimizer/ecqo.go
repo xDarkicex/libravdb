@@ -1067,6 +1067,16 @@ func (o *Optimizer) optimize(doc *parser.QueryDoc, src []byte, legacyParams map[
 		plan.IsDesc = stmt.IsDesc
 	}
 
+	// If WHERE/JOIN/ORDER BY never triggered a vector search (e.g., WHERE 1 = 1
+	// or other non-column literal filter), do not leave the plan on the
+	// default QueryKindKNN kind. Run this before projection extraction so
+	// projected VECTOR_DISTANCE / pgvector operators can promote to
+	// QueryKindVectorProjection the same way they do without a WHERE clause.
+	if plan.Kind == QueryKindKNN && !plan.HasVectorSearch {
+		plan.Kind = QueryKindRelational
+		plan.HasRelationalQuery = true
+	}
+
 	// 4. Extract projection columns and detect aggregates
 	hasAggregate := len(stmt.GroupBy) > 0 || stmt.HavingExpr.Kind != parser.NodeKindUnknown
 	if stmt.ProjectionsCount > 0 {

@@ -366,6 +366,58 @@ func TestSQL_AggregateCount(t *testing.T) {
 	t.Logf("SELECT id WHERE id='u1' returned: %s", results.Results[0].ID)
 }
 
+func TestSQL_SelectWithoutPredicateOnMetadataOnly(t *testing.T) {
+	db, err := Open(WithStoragePath(":memory:meta_select_all"), WithMetrics(false))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer db.Close()
+	ctx := context.Background()
+
+	_, err = db.CreateCollection(ctx, "users", WithMetadataOnly())
+	if err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, _ := db.GetCollection("users")
+	testutil.CheckError(t, col.Insert(ctx, "u2", nil, map[string]interface{}{"name": "bob"}))
+	testutil.CheckError(t, col.Insert(ctx, "u1", nil, map[string]interface{}{"name": "alice"}))
+
+	// WHERE 1 = 1 is a literal comparison, not a column predicate, so the
+	// optimizer keeps the plan's default KNN kind. On a metadata-only
+	// collection that used to fail with "vector search not available" even
+	// though the query contains no vector search at all.
+	results, err := db.Query(ctx, "SELECT id FROM users WHERE 1 = 1 ORDER BY id")
+	if err != nil {
+		t.Fatalf("SELECT without column predicate failed: %v", err)
+	}
+	if len(results.Results) != 2 {
+		t.Fatalf("expected 2 rows, got %d: %+v", len(results.Results), results.Results)
+	}
+	if results.Results[0].ID != "u1" || results.Results[1].ID != "u2" {
+		t.Errorf("unexpected order: %s, %s", results.Results[0].ID, results.Results[1].ID)
+	}
+
+	// Also verify a vector-backed collection with WHERE 1 = 1 runs relationally
+	// without requiring a query vector, while real SIMILARITY() on metadata-only
+	// is still rejected.
+	_, err = db.CreateCollection(ctx, "docs", WithDimension(2))
+	if err != nil {
+		t.Fatalf("CreateCollection(docs): %v", err)
+	}
+	docsCol, _ := db.GetCollection("docs")
+	testutil.CheckError(t, docsCol.Insert(ctx, "d1", []float32{1, 0}, map[string]interface{}{"tag": "a"}))
+	docsRes, err := db.Query(ctx, "SELECT id FROM docs WHERE 1 = 1")
+	if err != nil {
+		t.Fatalf("SELECT WHERE 1 = 1 on vector collection failed: %v", err)
+	}
+	if len(docsRes.Results) != 1 || docsRes.Results[0].ID != "d1" {
+		t.Fatalf("unexpected docs results: %+v", docsRes.Results)
+	}
+	if _, err := db.Query(ctx, "SELECT id FROM users WHERE SIMILARITY(vec, '[1.0, 0.0]') > 0.5"); err == nil {
+		t.Fatal("expected SIMILARITY() on metadata-only collection to return an error")
+	}
+}
+
 func TestSQL_PgClassCount(t *testing.T) {
 	db, err := Open(WithStoragePath(":memory:pgclass_test"), WithMetrics(false))
 	if err != nil {

@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/xDarkicex/lexer/parser"
+	"github.com/xDarkicex/libravdb/internal/catalog"
 	btree "github.com/xDarkicex/libravdb/internal/index/btree"
 	"github.com/xDarkicex/libravdb/internal/testutil"
 )
@@ -74,5 +75,79 @@ func TestRelational_E2E(t *testing.T) {
 	t.Logf("Range > %q: %d results", value2, count)
 	if count != 5 { // f, g, h, i, j (strictly greater than 'e')
 		t.Errorf("Expected 5 results for > 'e', got %d", count)
+	}
+}
+
+func TestOptimizer_NonColumnWhereClassifiesAsRelational(t *testing.T) {
+	tests := []struct {
+		name     string
+		sql      string
+		wantKind QueryKind
+		wantVec  bool
+	}{
+		{
+			name:     "bare select without where",
+			sql:      "SELECT id FROM users ORDER BY id",
+			wantKind: QueryKindRelational,
+		},
+		{
+			name:     "literal where 1=1",
+			sql:      "SELECT id FROM users WHERE 1 = 1 ORDER BY id",
+			wantKind: QueryKindRelational,
+		},
+		{
+			name:     "bare vector projection without where",
+			sql:      "SELECT id, VECTOR_DISTANCE(embedding, '[1.0, 0.0]') FROM docs",
+			wantKind: QueryKindVectorProjection,
+			wantVec:  true,
+		},
+		{
+			name:     "literal where with vector projection",
+			sql:      "SELECT id, VECTOR_DISTANCE(embedding, '[1.0, 0.0]') FROM docs WHERE 1 = 1",
+			wantKind: QueryKindVectorProjection,
+			wantVec:  true,
+		},
+		{
+			name:     "similarity where stays KNN",
+			sql:      "SELECT id FROM docs WHERE SIMILARITY(embedding, '[1.0, 0.0]') > 0.5",
+			wantKind: QueryKindKNN,
+			wantVec:  true,
+		},
+	}
+
+	b := catalog.NewBuilder()
+	b.AddTable("users", []catalog.ColumnInfo{{Name: "id", Type: catalog.TypeInt}})
+	b.AddTable("docs", []catalog.ColumnInfo{
+		{Name: "id", Type: catalog.TypeInt},
+		{Name: "embedding", Type: catalog.TypeVector},
+	})
+	cat, err := catalog.Load(b.Build(), nil)
+	if err != nil {
+		t.Fatalf("catalog.Load: %v", err)
+	}
+
+	opt := NewOptimizer(cat)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			src := []byte(tc.sql)
+			doc := &parser.QueryDoc{}
+			if err := parser.Parse(src, doc); err != nil {
+				t.Fatalf("Parse(%q): %v", tc.sql, err)
+			}
+			binder := catalog.NewBinder(cat, src)
+			if err := binder.Bind(doc); err != nil {
+				t.Fatalf("Bind(%q): %v", tc.sql, err)
+			}
+			plan, err := opt.Optimize(doc, src)
+			if err != nil {
+				t.Fatalf("Optimize(%q): %v", tc.sql, err)
+			}
+			if plan.Kind != tc.wantKind {
+				t.Errorf("plan.Kind = %v, want %v", plan.Kind, tc.wantKind)
+			}
+			if plan.HasVectorSearch != tc.wantVec {
+				t.Errorf("plan.HasVectorSearch = %v, want %v", plan.HasVectorSearch, tc.wantVec)
+			}
+		})
 	}
 }
