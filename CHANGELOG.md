@@ -4,6 +4,15 @@ All releases follow [Go module versioning](https://go.dev/doc/modules/version-nu
 
 ## Unreleased
 
+## 1.6.33 - 2026-12-10
+
+### Preserve unprojected ORDER BY columns through sorting
+
+- Fixed `attachRecordMetadata` and `executeVectorProjection` dropping non-projected `ORDER BY` columns before `applyOrderBy`, which caused `ORDER BY` on unprojected columns to degenerate into record-ID order.
+- Added symmetric `shouldCarryOrderByColumn` / `stripCarriedOrderByColumn` handling on non-`DISTINCT` explicit-projection queries so sort keys are carried through sorting and stripped from returned metadata immediately afterward, without affecting `SELECT *` or `out.Columns`.
+- Updated `orderedRowsLess` via `orderColumnValue` to resolve sort columns case-insensitively and support unprojected `ORDER BY id`.
+- Added regression suite `libravdb/order_by_unprojected_test.go` covering `ASC`/`DESC`, `LIMIT`/`OFFSET`, `SELECT *`, aliases, case-insensitive projections, `WHERE`, unprojected `ORDER BY id`, `DISTINCT`, and vector-projection queries.
+
 ## 1.6.32 - 2026-12-10
 
 ### Durable primary-key & column-constraint preservation across reopen and secondary DDL

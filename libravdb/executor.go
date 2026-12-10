@@ -1631,12 +1631,18 @@ func (e *Executor) executeVectorProjection(ctx context.Context, plan *optimizer.
 				sr.Metadata[vfp.Name] = computeVectorScore(col, vfp, rec.Vector)
 			}
 		}
+		if shouldCarryOrderByColumn(plan) {
+			if value, ok := e.projectRecordValue(sr, rec, plan, plan.OrderBy); ok {
+				setProjectedValue(sr, plan.OrderBy, value)
+			}
+		}
 		out.Results = append(out.Results, sr)
 	}
 	out.Total = len(out.Results)
 	out.Columns = plan.Projections
 	if plan.OrderBy != "" {
 		e.applyOrderBy(out, plan)
+		stripCarriedOrderByColumn(out, plan)
 	}
 	if plan.Limit > 0 && len(out.Results) > plan.Limit {
 		out.Results = out.Results[:plan.Limit]
@@ -2629,6 +2635,7 @@ func (e *Executor) finishSelectResults(col *Collection, results []*SearchResult,
 	out.ColumnTypes = collectionColumnTypes(col, columns)
 	if plan.OrderBy != "" {
 		e.applyOrderBy(out, plan)
+		stripCarriedOrderByColumn(out, plan)
 	}
 	if plan.Offset > 0 {
 		if plan.Offset >= len(out.Results) {

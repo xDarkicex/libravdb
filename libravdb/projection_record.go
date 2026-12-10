@@ -15,14 +15,47 @@ func (e *Executor) attachRecordMetadata(col *Collection, sr *SearchResult, plan 
 		sr.Metadata = rec.Metadata
 		return sr
 	}
-	projected := make(map[string]interface{}, len(plan.Projections))
+	projected := make(map[string]interface{}, len(plan.Projections)+1)
 	for _, name := range plan.Projections {
 		if value, ok := e.projectRecordValue(sr, rec, plan, name); ok {
 			projected[name] = value
 		}
 	}
+	// ORDER BY may reference a non-projected table column on non-DISTINCT
+	// queries. Carry its value through projection so applyOrderBy can sort,
+	// then stripCarriedOrderByColumn removes it immediately after sorting.
+	if shouldCarryOrderByColumn(plan) {
+		if value, ok := e.projectRecordValue(sr, rec, plan, plan.OrderBy); ok {
+			projected[plan.OrderBy] = value
+		}
+	}
 	sr.Metadata = projected
 	return sr
+}
+
+func planProjectsColumn(projections []string, name string) bool {
+	for _, p := range projections {
+		if strings.EqualFold(p, name) {
+			return true
+		}
+	}
+	return false
+}
+
+func shouldCarryOrderByColumn(plan *optimizer.PhysicalPlan) bool {
+	if plan == nil || len(plan.Projections) == 0 || plan.OrderBy == "" || plan.Distinct {
+		return false
+	}
+	return !planProjectsColumn(plan.Projections, plan.OrderBy)
+}
+
+func stripCarriedOrderByColumn(out *SearchResults, plan *optimizer.PhysicalPlan) {
+	if out == nil || !shouldCarryOrderByColumn(plan) {
+		return
+	}
+	for _, row := range out.Results {
+		delete(row.Metadata, plan.OrderBy)
+	}
 }
 func setProjectedValue(sr *SearchResult, name string, value interface{}) {
 	if sr.Metadata == nil {
@@ -95,7 +128,7 @@ func projectionSourceName(plan *optimizer.PhysicalPlan, name string) string {
 	return name
 }
 func (e *Executor) projectRecordValue(sr *SearchResult, rec Record, plan *optimizer.PhysicalPlan, name string) (interface{}, bool) {
-	if name == "id" || name == "ID" {
+	if strings.EqualFold(name, "id") {
 		return sr.ID, true
 	}
 	source := projectionSourceName(plan, name)

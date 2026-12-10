@@ -25,9 +25,22 @@ func numericStringCandidate(text string) bool {
 	return strings.EqualFold(text, "NaN") || strings.EqualFold(text, "Inf") || strings.EqualFold(text, "Infinity")
 }
 
+func orderColumnValue(row *SearchResult, column string) (interface{}, bool) {
+	if row == nil {
+		return nil, false
+	}
+	if value, ok := recordMetadataValue(row.Metadata, column); ok {
+		return value, true
+	}
+	if strings.EqualFold(column, "id") {
+		return row.ID, true
+	}
+	return nil, false
+}
+
 func orderedRowsLess(left, right *SearchResult, column string) bool {
-	a, aok := left.Metadata[column]
-	b, bok := right.Metadata[column]
+	a, aok := orderColumnValue(left, column)
+	b, bok := orderColumnValue(right, column)
 	if !aok && !bok {
 		return left.ID < right.ID
 	}
