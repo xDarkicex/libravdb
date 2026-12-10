@@ -143,6 +143,40 @@ func TestBinder(t *testing.T) {
 	}
 }
 
+func TestBuilderAddTableReplacesExistingTableInPlace(t *testing.T) {
+	b := NewBuilder()
+	oid1 := b.AddTable("aliases", []ColumnInfo{
+		{Name: "id", Type: TypeString, Flags: ColFlagNotNull},
+		{Name: "handle", Type: TypeString, Flags: ColFlagPrimaryKey | ColFlagNotNull},
+	})
+	cat1, err := Load(b.Build(), nil)
+	if err != nil {
+		t.Fatalf("Load(1): %v", err)
+	}
+	b2 := NewBuilderFrom(cat1)
+	oid2 := b2.AddTable("aliases", []ColumnInfo{
+		{Name: "id", Type: TypeString, Flags: ColFlagNotNull},
+		{Name: "handle", Type: TypeString, Flags: ColFlagPrimaryKey | ColFlagNotNull},
+		{Name: "note", Type: TypeString},
+	})
+	if oid2 != oid1 {
+		t.Fatalf("replaced table OID = %d, want %d", oid2, oid1)
+	}
+	raw := b2.Build()
+	hdr := (*Header)(unsafe.Pointer(&raw[0]))
+	if hdr.TablesCount != 1 {
+		t.Fatalf("TablesCount = %d, want 1", hdr.TablesCount)
+	}
+	cat2, err := Load(raw, nil)
+	if err != nil {
+		t.Fatalf("Load(2): %v", err)
+	}
+	hashes, err := cat2.PrimaryKeyColumnHashes(HashIdentifier("aliases"))
+	if err != nil || len(hashes) != 1 || hashes[0] != HashIdentifier("handle") {
+		t.Fatalf("PrimaryKeyColumnHashes = %v, err=%v, want [handle]", hashes, err)
+	}
+}
+
 func BenchmarkBinder_Bind(b *testing.B) {
 	data := buildMockCatalogBytes()
 	cat, _ := Load(data, nil)

@@ -230,14 +230,24 @@ func NewBuilderFrom(cat *Catalog) *Builder {
 	return b
 }
 
-// AddTable registers a table with its columns. Returns the assigned OID.
+// AddTable registers or replaces a table with its columns. Returns the assigned OID.
 func (b *Builder) AddTable(name string, columns []ColumnInfo) uint32 {
+	nameHash := hashString(name)
+	for i := range b.tables {
+		if hashOr(b.tables[i].nameHash, hashString(b.tables[i].name)) == nameHash {
+			b.tables[i].name = name
+			b.tables[i].nameHash = nameHash
+			b.tables[i].columns = columns
+			return b.tables[i].oid
+		}
+	}
 	oid := b.nextOID
 	b.nextOID++
 	b.tables = append(b.tables, tableEntry{
-		name:    name,
-		columns: columns,
-		oid:     oid,
+		name:     name,
+		nameHash: nameHash,
+		columns:  columns,
+		oid:      oid,
 	})
 	return oid
 }

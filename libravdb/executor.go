@@ -4469,10 +4469,25 @@ func (e *Executor) executeDDL(ctx context.Context, plan *optimizer.PhysicalPlan)
 		var vectorCount int
 		var vectorColumnName string
 		primaryKeyColumns := append([]string(nil), plan.DDLPrimaryKeyColumns...)
+		hasTablePK := len(primaryKeyColumns) > 0
+		colPKCount := 0
 		columnConstraints := map[string]uint16{
 			"id": catalog.ColFlagPrimaryKey | catalog.ColFlagNotNull,
 		}
 		for _, col := range plan.DDLColumns {
+			if col.Flags&catalog.ColFlagPrimaryKey != 0 {
+				if col.VectorDimension > 0 || sqlBaseTypeName(col.Type) == "VECTOR" {
+					return nil, fmt.Errorf("VECTOR column %q cannot be part of PRIMARY KEY", col.Name)
+				}
+				colPKCount++
+				if hasTablePK || colPKCount > 1 {
+					return nil, fmt.Errorf("multiple primary keys for table %q are not allowed", plan.DDLTableName)
+				}
+				col.Flags |= catalog.ColFlagNotNull
+				if !strings.EqualFold(col.Name, "id") {
+					primaryKeyColumns = append(primaryKeyColumns, col.Name)
+				}
+			}
 			if col.VectorDimension > 0 {
 				// The parser stores VECTOR(n) as uint32, while collection
 				// configuration uses int. Reject only a platform conversion
@@ -4494,12 +4509,6 @@ func (e *Executor) executeDDL(ctx context.Context, plan *optimizer.PhysicalPlan)
 			if sqlBaseTypeName(col.Type) == "VECTOR" {
 				return nil, fmt.Errorf(
 					"VECTOR column %q requires a dimension, e.g. VECTOR(768)", col.Name)
-			}
-			// Collect PRIMARY KEY columns for key derivation at insert time.
-			// Column-level PRIMARY KEY is allowed on any column; the internal
-			// record key is derived from the declared PK at insert time.
-			if col.Flags&catalog.ColFlagPrimaryKey != 0 && col.Name != "id" {
-				plan.DDLPrimaryKeyColumns = append(plan.DDLPrimaryKeyColumns, col.Name)
 			}
 			// Collect column constraints for catalog persistence.
 			if strings.EqualFold(strings.TrimSpace(col.Type), "SERIAL") ||

@@ -4,6 +4,24 @@ All releases follow [Go module versioning](https://go.dev/doc/modules/version-nu
 
 ## Unreleased
 
+## 1.6.32 - 2026-12-10
+
+### Durable primary-key & column-constraint preservation across reopen and secondary DDL
+
+- Fixed `executeDDL` (`CREATE TABLE`) snapshotting `plan.DDLPrimaryKeyColumns` before the column loop and appending column-level non-`id` primary keys to the plan slice instead of `primaryKeyColumns`, which caused `WithPrimaryKeyColumns(...)` to be skipped for column-level non-`id` primary keys.
+- Enforced case-insensitive `id` detection, `ColFlagNotNull`, `VECTOR` primary-key rejection, and single-primary-key validation uniformly for column-level and table-level `PRIMARY KEY` declarations.
+- Hydrated `ColumnConstraints` and `PrimaryKeyColumns` from the durable SQL catalog into `CollectionConfig` in `loadExistingCollections` on database reopen.
+- Preserved existing durable catalog column flags in `registerCollectionInCatalog` when secondary DDL (`CREATE INDEX`, `ALTER TABLE ADD COLUMN`) republishes a collection whose config omits per-column constraints.
+- Updated `catalog.Builder.AddTable` to replace existing table entries in-place (preserving OID) instead of appending duplicate `TableDef` entries.
+- Added reopen + secondary-DDL regression tests covering column-level text PKs, table-level/composite PKs, `SERIAL` PKs, invalid PK declarations, and in-place catalog table replacement.
+
+## 1.6.31 - 2026-12-10
+
+### Classify non-vector SELECT with literal WHERE as relational
+
+- Updated the optimizer (`internal/optimizer/ecqo.go`) to classify non-vector `SELECT` plans with literal `WHERE` filters (such as `WHERE 1 = 1`) as `QueryKindRelational` before projection lowering, while preserving `QueryKindVectorProjection` promotion for projected vector distance expressions.
+- Added defensive metadata-only fallback in `executeKNN` and optimizer/SQL regression tests.
+
 ## 1.6.20 - 2026-10-25
 
 ### Ordered commit catalog recovery and remote commit refresh

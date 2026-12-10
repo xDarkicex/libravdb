@@ -565,23 +565,31 @@ func (db *Database) registerCollectionInCatalog(name string, config *CollectionC
 		Type:  catalog.TypeString,
 		Flags: catalog.ColFlagPrimaryKey | catalog.ColFlagNotNull,
 	}}
-	// Physical collection configs intentionally omit relational schema on
-	// reopen. Preserve the existing catalog columns when a DDL operation (for
-	// example CREATE/DROP JSON INDEX) republishes that collection; otherwise a
-	// harmless index change would erase all metadata columns.
-	if (config == nil || config.MetadataSchema == nil) && db.catalog != nil {
+	var existingFlags map[uint64]uint16
+	if db.catalog != nil {
 		if table, err := db.catalog.GetTable(catalog.HashIdentifier(name)); err == nil {
-			columns = columns[:0]
-			for _, existing := range db.catalog.AllColumns(table) {
-				columns = append(columns, catalog.ColumnInfo{Name: existing.Name, Type: existing.Type, Flags: existing.Flags})
+			existingCols := db.catalog.AllColumns(table)
+			existingFlags = make(map[uint64]uint16, len(existingCols))
+			for _, existing := range existingCols {
+				existingFlags[existing.NameHash] = existing.Flags
+			}
+			// Physical collection configs intentionally omit relational schema on
+			// reopen. Preserve the existing catalog columns when a DDL operation (for
+			// example CREATE/DROP JSON INDEX) republishes that collection; otherwise a
+			// harmless index change would erase all metadata columns.
+			if config == nil || config.MetadataSchema == nil {
+				columns = columns[:0]
+				for _, existing := range existingCols {
+					columns = append(columns, catalog.ColumnInfo{Name: existing.Name, Type: existing.Type, Flags: existing.Flags})
+				}
 			}
 		}
 	}
 	if config != nil && config.MetadataSchema != nil {
 		for fieldName, fieldType := range config.MetadataSchema {
-			var flags uint16
-			if config.ColumnConstraints != nil {
-				flags = config.ColumnConstraints[fieldName]
+			flags, hasExplicit := lookupColumnConstraint(config.ColumnConstraints, fieldName)
+			if !hasExplicit && existingFlags != nil {
+				flags = existingFlags[catalog.HashIdentifier(fieldName)]
 			}
 			// The physical record key is represented by the catalog's id
 			// column. If SQL declared an explicit type for id (for example
@@ -629,6 +637,86 @@ func (db *Database) registerCollectionInCatalog(name string, config *CollectionC
 		builder.ReplaceJSONIndexesForTable(name, jsonIndexes)
 	}
 	return db.publishCatalog(builder.Build())
+}
+
+func lookupColumnConstraint(constraints map[string]uint16, fieldName string) (uint16, bool) {
+	if constraints == nil {
+		return 0, false
+	}
+	if flags, ok := constraints[fieldName]; ok {
+		return flags, true
+	}
+	for name, flags := range constraints {
+		if strings.EqualFold(name, fieldName) {
+			return flags, true
+		}
+	}
+	return 0, false
+}
+
+func hydrateCollectionConfigFromCatalog(cat *catalog.Catalog, name string, cfg *CollectionConfig) {
+	if cat == nil || cfg == nil {
+		return
+	}
+	table, err := cat.GetTable(catalog.HashIdentifier(name))
+	if err != nil {
+		return
+	}
+	columns := cat.AllColumns(table)
+	hydrateJSONIndexesFromCatalog(cat, table.NameHash, columns, cfg)
+	hydrateConstraintsAndPKFromCatalog(cat, table.NameHash, columns, cfg)
+}
+
+func hydrateJSONIndexesFromCatalog(cat *catalog.Catalog, tableHash uint64, columns []catalog.ColumnView, cfg *CollectionConfig) {
+	for _, idx := range cat.JSONIndexesForTable(tableHash) {
+		columnName := findCatalogColumnName(columns, idx.ColumnHash)
+		if columnName == "" {
+			continue
+		}
+		cfg.JSONIndexes = append(cfg.JSONIndexes, JSONIndexDefinition{
+			Name:       cat.JSONIndexName(idx),
+			Column:     columnName,
+			Path:       cat.JSONIndexPath(idx),
+			TextResult: idx.TextResult != 0,
+		})
+	}
+}
+
+func hydrateConstraintsAndPKFromCatalog(cat *catalog.Catalog, tableHash uint64, columns []catalog.ColumnView, cfg *CollectionConfig) {
+	for _, col := range columns {
+		if col.Flags == 0 || col.Name == "" {
+			continue
+		}
+		if cfg.ColumnConstraints == nil {
+			cfg.ColumnConstraints = make(map[string]uint16, len(columns))
+		}
+		cfg.ColumnConstraints[col.Name] = col.Flags
+	}
+	pkHashes, err := cat.PrimaryKeyColumnHashes(tableHash)
+	if err != nil || len(pkHashes) == 0 {
+		return
+	}
+	pkCols := make([]string, 0, len(pkHashes))
+	for _, h := range pkHashes {
+		if colName := findCatalogColumnName(columns, h); colName != "" {
+			pkCols = append(pkCols, colName)
+		}
+	}
+	if len(pkCols) == 1 && strings.EqualFold(pkCols[0], "id") {
+		return
+	}
+	if len(pkCols) > 0 {
+		cfg.PrimaryKeyColumns = pkCols
+	}
+}
+
+func findCatalogColumnName(columns []catalog.ColumnView, nameHash uint64) string {
+	for _, col := range columns {
+		if col.NameHash == nameHash {
+			return col.Name
+		}
+	}
+	return ""
 }
 
 func (db *Database) publishCatalog(data []byte) error {
@@ -1368,31 +1456,11 @@ func (db *Database) loadExistingCollections(ctx context.Context, bridge *indexPe
 
 	db.mu.Lock()
 	for name, collection := range loadedCollections {
-		// JSON index definitions live in the durable catalog rather than the
-		// physical collection config. Hydrate them before the first query so the
-		// derived inverted postings can rebuild lazily from visible records.
-		if db.catalog != nil {
-			if table, err := db.catalog.GetTable(catalog.HashIdentifier(name)); err == nil {
-				columns := db.catalog.AllColumns(table)
-				for _, idx := range db.catalog.JSONIndexesForTable(table.NameHash) {
-					columnName := ""
-					for _, column := range columns {
-						if column.NameHash == idx.ColumnHash {
-							columnName = column.Name
-							break
-						}
-					}
-					if columnName == "" {
-						continue
-					}
-					collection.config.JSONIndexes = append(collection.config.JSONIndexes, JSONIndexDefinition{
-						Name:   db.catalog.JSONIndexName(idx),
-						Column: columnName,
-						Path:   db.catalog.JSONIndexPath(idx), TextResult: idx.TextResult != 0,
-					})
-				}
-			}
-		}
+		// SQL schema declarations (primary keys, column constraints, JSON
+		// indexes) live in the durable catalog rather than the physical
+		// collection config. Hydrate them before the first query or secondary
+		// DDL so reopened collections retain their full SQL semantics.
+		hydrateCollectionConfigFromCatalog(db.catalog, name, collection.config)
 		db.collections[name] = collection
 		// The persisted catalog is authoritative for SQL schema metadata. A
 		// storage collection config contains physical index settings but does
