@@ -6260,7 +6260,20 @@ func (e *Executor) executeGraphJoin(ctx context.Context, plan *optimizer.Physica
 		return nil, fmt.Errorf("JOIN MATCH left collection %q has no graph", plan.CollectionName)
 	}
 
-	// Acquire pooled off-heap buffers (reused across all rows and joins)
+	leftRecords, err := recordsVisibleInContext(ctx, leftCol)
+	if err != nil {
+		return nil, err
+	}
+	if len(leftRecords) == 0 || len(plan.GraphJoins) == 0 {
+		return &SearchResults{Columns: plan.Projections, ColumnTypes: graphProjectionColumnTypes(plan)}, nil
+	}
+	recordsByID := make(map[string]Record, len(leftRecords))
+	for i := range leftRecords {
+		recordsByID[leftRecords[i].ID] = leftRecords[i]
+	}
+
+	// Acquire pooled off-heap buffers only after loading visible rows and
+	// release immediately after traversal finishes.
 	bitset, err := g.GetBitset()
 	if err != nil {
 		return nil, err
@@ -6271,14 +6284,6 @@ func (e *Executor) executeGraphJoin(ctx context.Context, plan *optimizer.Physica
 		return nil, err
 	}
 	defer g.PutFrontierBuf(frontier)
-	leftRecords, err := recordsVisibleInContext(ctx, leftCol)
-	if err != nil {
-		return nil, err
-	}
-	recordsByID := make(map[string]Record, len(leftRecords))
-	for i := range leftRecords {
-		recordsByID[leftRecords[i].ID] = leftRecords[i]
-	}
 
 	var results []*SearchResult
 	for _, gjp := range plan.GraphJoins {
@@ -6412,6 +6417,8 @@ func (e *Executor) executeGraphJoin(ctx context.Context, plan *optimizer.Physica
 			break
 		}
 	}
+	g.PutBitset(bitset)
+	g.PutFrontierBuf(frontier)
 	out := &SearchResults{Results: results, Total: len(results), Columns: plan.Projections, ColumnTypes: graphProjectionColumnTypes(plan)}
 	if plan.Distinct {
 		out.Results = distinctSearchResults(out.Results, plan.Projections)

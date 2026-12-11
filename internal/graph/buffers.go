@@ -2,21 +2,34 @@ package graph
 
 import (
 	"unsafe"
+
+	"github.com/xDarkicex/memory"
+)
+
+const (
+	bitsetSlotSize        = 131072
+	frontierSlotSize      = 65536
+	scratchSlotHeaderSize = 64
 )
 
 // Bitset is an off-heap dense bitset for tracking visited nodes.
 type Bitset struct {
 	data []uint64
 	slot []byte
+	pool *memory.ShardedFreeList
 }
 
-func newBitset(slot []byte) *Bitset {
+func newBitset(slot []byte, pool *memory.ShardedFreeList) *Bitset {
 	// user data starts at offset 64
-	userData := slot[64:]
+	userData := slot[scratchSlotHeaderSize:]
 	// length of user data in uint64s
 	ptr := (*uint64)(unsafe.Pointer(&userData[0]))
 	data := unsafe.Slice(ptr, len(userData)/8)
-	return &Bitset{data: data, slot: slot}
+	return &Bitset{data: data, slot: slot, pool: pool}
+}
+
+func newHeapBitset() *Bitset {
+	return &Bitset{data: make([]uint64, (bitsetSlotSize-scratchSlotHeaderSize)/8)}
 }
 
 // Test returns true if the bit for nodeID is set.
@@ -76,17 +89,23 @@ type NodeDepth struct {
 type FrontierBuf struct {
 	data []NodeDepth
 	slot []byte
+	pool *memory.ShardedFreeList
 	head int
 	tail int
 }
 
-func newFrontierBuf(slot []byte) *FrontierBuf {
-	userData := slot[64:]
+func newFrontierBuf(slot []byte, pool *memory.ShardedFreeList) *FrontierBuf {
+	userData := slot[scratchSlotHeaderSize:]
 	ptr := (*NodeDepth)(unsafe.Pointer(&userData[0]))
 	// Calculate how many NodeDepth structs fit into userData
 	capacity := len(userData) / int(unsafe.Sizeof(NodeDepth{}))
 	data := unsafe.Slice(ptr, capacity)
-	return &FrontierBuf{data: data, slot: slot}
+	return &FrontierBuf{data: data, slot: slot, pool: pool}
+}
+
+func newHeapFrontierBuf() *FrontierBuf {
+	capacity := (frontierSlotSize - scratchSlotHeaderSize) / int(unsafe.Sizeof(NodeDepth{}))
+	return &FrontierBuf{data: make([]NodeDepth, capacity)}
 }
 
 // Push adds an item to the frontier queue.

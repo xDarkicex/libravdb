@@ -909,11 +909,11 @@ func newCollection(ctx context.Context, name string, storageEngine storage.Engin
 }
 
 // newCollectionFromStorage creates a collection instance from existing storage
-func newCollectionFromStorage(ctx context.Context, name string, storageCollection storage.Collection, metrics *obs.Metrics, engineConfig *storage.CollectionConfig, writes *writeController, cachedIndex index.Index, graphOverride Graph) (*Collection, error) {
+func newCollectionFromStorage(ctx context.Context, name string, storageCollection storage.Collection, metrics *obs.Metrics, engineConfig *storage.CollectionConfig, writes *writeController, cachedIndex index.Index, graphOverride Graph, graphCfg GraphConfig) (*Collection, error) {
 	graphLayer := graphOverride
 	if engineConfig.GraphEnabled && graphLayer == nil {
 		var err error
-		graphLayer, err = NewGraph(GraphConfig{})
+		graphLayer, err = NewGraph(graphCfg)
 		if err != nil {
 			return nil, fmt.Errorf("recreate graph for collection %q: %w", name, err)
 		}
@@ -1082,11 +1082,11 @@ func (p storageEntryProvider) IterateEntries(fn func(id string, ordinal uint32, 
 }
 
 // newShardedCollectionFromStorage creates a sharded collection from existing shard storages
-func newShardedCollectionFromStorage(ctx context.Context, name string, shardStorages []storage.Collection, engineConfig *storage.CollectionConfig, metrics *obs.Metrics, writes *writeController, graphOverride Graph) (*Collection, error) {
+func newShardedCollectionFromStorage(ctx context.Context, name string, shardStorages []storage.Collection, engineConfig *storage.CollectionConfig, metrics *obs.Metrics, writes *writeController, graphOverride Graph, graphCfg GraphConfig) (*Collection, error) {
 	graphLayer := graphOverride
 	if engineConfig.GraphEnabled && graphLayer == nil {
 		var err error
-		graphLayer, err = NewGraph(GraphConfig{})
+		graphLayer, err = NewGraph(graphCfg)
 		if err != nil {
 			return nil, fmt.Errorf("recreate graph for collection %q: %w", name, err)
 		}

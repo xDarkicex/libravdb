@@ -72,6 +72,7 @@ type Config struct {
 	Durability           DurabilityMode
 	Temporal             TemporalConfig
 	TemporalANN          TemporalANNConfig
+	Graph                GraphConfig
 	maxWritesExplicit    bool
 	writeQueueExplicit   bool
 }
@@ -331,7 +332,7 @@ func (db *Database) defaultGraphForCollection(collection string) (Graph, error) 
 	db.defaultGraphMu.Lock()
 	defer db.defaultGraphMu.Unlock()
 	if db.defaultGraph == nil {
-		g, err := NewGraph(GraphConfig{})
+		g, err := NewGraph(db.config.Graph)
 		if err != nil {
 			return nil, fmt.Errorf("create default graph namespace: %w", err)
 		}
@@ -1521,7 +1522,7 @@ func (db *Database) loadCollectionFromStorage(ctx context.Context, name string, 
 			}
 			return nil, overrideErr
 		}
-		collection, err := newShardedCollectionFromStorage(ctx, name, shardStorages, config, db.metrics, db.newWriteController(), graphOverride)
+		collection, err := newShardedCollectionFromStorage(ctx, name, shardStorages, config, db.metrics, db.newWriteController(), graphOverride, db.config.Graph)
 		if err != nil {
 			for j := 0; j < shardCount; j++ {
 				shardStorages[j].Close()
@@ -1557,7 +1558,7 @@ func (db *Database) loadCollectionFromStorage(ctx context.Context, name string, 
 		storageCollection.Close()
 		return nil, overrideErr
 	}
-	collection, err := newCollectionFromStorage(ctx, name, storageCollection, db.metrics, config, db.newWriteController(), cachedIndex, graphOverride)
+	collection, err := newCollectionFromStorage(ctx, name, storageCollection, db.metrics, config, db.newWriteController(), cachedIndex, graphOverride, db.config.Graph)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create collection from storage: %w", err)
 	}

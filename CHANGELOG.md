@@ -4,6 +4,17 @@ All releases follow [Go module versioning](https://go.dev/doc/modules/version-nu
 
 ## Unreleased
 
+## 1.6.34 - 2026-12-10
+
+### Elastic segmented off-heap graph scratch pools and WithGraphConfig
+
+- Replaced fixed 8-slot `bitsetPool` and `frontierPool` instances in `internal/graph` with segmented off-heap `scratchPool` allocators (`internal/graph/scratch_pool.go`) using lock-free active-segment fast paths, lazy exact-divisor slabs, and on-demand off-heap segment growth on `ErrFreelistExhausted`, eliminating concurrency-induced graph read failures while preserving zero-allocation steady-state BFS and keeping HNSW vector slabs untouched.
+- Added safe heap-backed fallback (`newHeapBitset` / `newHeapFrontierBuf`) if OS off-heap segment creation fails while the graph is live, while preserving `ErrGraphClosed` guarantees after `Close()` and idempotent segment-owned `PutBitset`/`PutFrontierBuf`.
+- Raised default per-segment `BitsetPoolSize` and `FrontierPoolSize` from `8` to `64` (lazily slab-mapped in 8-slot slabs) and exposed `BitsetPoolSegments`, `FrontierPoolSegments`, `BitsetPoolGrows`, `FrontierPoolGrows`, `BitsetFallbacks`, and `FrontierFallbacks` in `GraphStats`.
+- Added `WithGraphConfig(GraphConfig) Option` with non-negative validation and plumbed `db.config.Graph` into `defaultGraphForCollection`, `newCollectionFromStorage`, and `newShardedCollectionFromStorage`.
+- Narrowed the scratch lease window in `executeGraphJoin` to skip acquisition on empty inputs and release scratch buffers immediately after traversal finishes.
+- Added `internal/graph/scratch_pool_test.go` and `libravdb/graph_concurrency_test.go` covering slab sizing, multi-segment concurrent growth/reuse, injected segment-creation fallback, post-close safety, `WithGraphConfig` validation, and high-concurrency `JOIN MATCH` + reopen bursts.
+
 ## 1.6.33 - 2026-12-10
 
 ### Preserve unprojected ORDER BY columns through sorting

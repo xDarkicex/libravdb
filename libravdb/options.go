@@ -35,6 +35,40 @@ func WithStoragePath(path string) Option {
 	}
 }
 
+func validateGraphConfig(cfg GraphConfig) error {
+	fields := [...]struct {
+		name string
+		val  int
+	}{
+		{"edge slots", cfg.EdgeSlots},
+		{"edge slot size", cfg.EdgeSlotSize},
+		{"edge shards", cfg.EdgeShards},
+		{"page slots", cfg.PageSlots},
+		{"page shards", cfg.PageShards},
+		{"bitset pool size", cfg.BitsetPoolSize},
+		{"frontier pool size", cfg.FrontierPoolSize},
+		{"arena pages", cfg.ArenaPages},
+	}
+	for _, f := range fields {
+		if f.val < 0 {
+			return fmt.Errorf("graph %s must be non-negative", f.name)
+		}
+	}
+	return nil
+}
+
+// WithGraphConfig configures the default graph layer pools used by SQL graph
+// tables and collections reopened from storage. Zero fields retain defaults.
+func WithGraphConfig(cfg GraphConfig) Option {
+	return func(c *Config) error {
+		if err := validateGraphConfig(cfg); err != nil {
+			return err
+		}
+		c.Graph = cfg
+		return nil
+	}
+}
+
 // WithMetrics enables or disables metrics collection
 func WithMetrics(enabled bool) Option {
 	return func(c *Config) error {

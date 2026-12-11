@@ -611,8 +611,8 @@ type graphStore struct {
 	propertyOwners  map[*EdgePropertyPage]*memory.ShardedFreeList
 	ownersMu        sync.RWMutex
 	labelMu         sync.RWMutex
-	bitsetPool      *memory.ShardedFreeList
-	frontierPool    *memory.ShardedFreeList
+	bitsetPool      *scratchPool
+	frontierPool    *scratchPool
 	pageReg         *PageRegistry
 	propertyReg     *PropertyPageRegistry
 	index           *EdgeTableIndex
@@ -661,8 +661,20 @@ type edgeTemporalState struct {
 	Versions []edgeTemporalVersion // ascending BeginLSN, non-overlapping
 }
 
+func normalizeScratchPoolSizes(cfg GraphConfig) GraphConfig {
+	defaults := DefaultGraphConfig()
+	if cfg.BitsetPoolSize <= 0 {
+		cfg.BitsetPoolSize = defaults.BitsetPoolSize
+	}
+	if cfg.FrontierPoolSize <= 0 {
+		cfg.FrontierPoolSize = defaults.FrontierPoolSize
+	}
+	return cfg
+}
+
 // NewGraph initializes the Graph store with off-heap allocators.
 func NewGraph(cfg GraphConfig) (Graph, error) {
+	cfg = normalizeScratchPoolSizes(cfg)
 	edgePool, err := memory.NewShardedFreeList(memory.FreeListConfig{
 		PoolSize:  uint64(cfg.EdgeSlots * cfg.EdgeSlotSize),
 		SlotSize:  uint64(cfg.EdgeSlotSize),
@@ -685,31 +697,19 @@ func NewGraph(cfg GraphConfig) (Graph, error) {
 		return nil, freeGraphPools(err, edgePool)
 	}
 
-	bitsetPool, err := memory.NewShardedFreeList(memory.FreeListConfig{
-		PoolSize:  uint64(cfg.BitsetPoolSize * 131072),
-		SlotSize:  131072,
-		SlabSize:  uint64(cfg.BitsetPoolSize * 131072),
-		SlabCount: 2,
-		Prealloc:  false,
-	}, 64, 64)
+	bitsetPool, err := newScratchPool(bitsetSlotSize, cfg.BitsetPoolSize, 64)
 	if err != nil {
 		return nil, freeGraphPools(err, edgePool, pagePool0)
 	}
 
-	frontierPool, err := memory.NewShardedFreeList(memory.FreeListConfig{
-		PoolSize:  uint64(cfg.FrontierPoolSize * 65536),
-		SlotSize:  65536,
-		SlabSize:  uint64(cfg.FrontierPoolSize * 65536),
-		SlabCount: 2,
-		Prealloc:  false,
-	}, 64, 64)
+	frontierPool, err := newScratchPool(frontierSlotSize, cfg.FrontierPoolSize, 64)
 	if err != nil {
-		return nil, freeGraphPools(err, edgePool, pagePool0, bitsetPool)
+		return nil, errors.Join(freeGraphPools(err, edgePool, pagePool0), bitsetPool.free())
 	}
 
 	revIdx, err := newReverseIndex(cfg)
 	if err != nil {
-		return nil, freeGraphPools(err, edgePool, pagePool0, bitsetPool, frontierPool)
+		return nil, errors.Join(freeGraphPools(err, edgePool, pagePool0), bitsetPool.free(), frontierPool.free())
 	}
 
 	return &graphStore{
@@ -2067,8 +2067,10 @@ func (g *graphStore) Stats() GraphStats {
 	g.pagePoolsMu.RUnlock()
 	stats.OffHeapMemory = g.edgePool.Stats().Allocated +
 		pageAllocated +
-		g.bitsetPool.Stats().Allocated +
-		g.frontierPool.Stats().Allocated
+		g.bitsetPool.allocatedBytes() +
+		g.frontierPool.allocatedBytes()
+	stats.BitsetPoolSegments = g.bitsetPool.segmentCount()
+	stats.FrontierPoolSegments = g.frontierPool.segmentCount()
 	return stats
 }
 
@@ -2078,38 +2080,50 @@ func (g *graphStore) GetBitset() (*Bitset, error) {
 	}
 	g.lifecycleMu.RLock()
 	defer g.lifecycleMu.RUnlock()
-	if !g.graphAvailableUnlocked() {
+	if !g.graphAvailableUnlocked() || g.bitsetPool == nil {
 		return nil, ErrGraphClosed
 	}
-	slot, err := g.bitsetPool.Allocate()
-	if err != nil {
-		return nil, fmt.Errorf("Bitset Allocate failed: %w", err)
+	seg, slot, grew, err := g.bitsetPool.allocate()
+	if grew {
+		g.metrics.bitsetPoolGrows.Add(1)
 	}
-	if slot == nil {
-		return nil, fmt.Errorf("Bitset Allocate returned nil slot")
+	if err == nil && slot != nil {
+		return newBitset(slot, seg), nil
 	}
-	return newBitset(slot), nil
+	if errors.Is(err, ErrGraphClosed) {
+		return nil, ErrGraphClosed
+	}
+	g.metrics.bitsetFallbacks.Add(1)
+	return newHeapBitset(), nil
 }
 
 func (g *graphStore) PutBitset(b *Bitset) {
-	if b == nil || b.slot == nil {
+	if b == nil {
+		return
+	}
+	if b.slot == nil || b.pool == nil {
+		b.slot = nil
+		b.pool = nil
 		return
 	}
 	if g == nil {
 		b.slot = nil
+		b.pool = nil
 		return
 	}
 	g.lifecycleMu.RLock()
 	defer g.lifecycleMu.RUnlock()
 	if !g.graphAvailableUnlocked() || g.bitsetPool == nil {
 		b.slot = nil
+		b.pool = nil
 		return
 	}
 	// These buffers are caller-owned scratch space. No shared reader can retain
 	// a pointer after the BFS call returns, so ordinary Deallocate is the
 	// correct lifecycle and avoids putting short-lived buffers through Hyaline.
-	_ = g.bitsetPool.Deallocate(b.slot)
+	_ = b.pool.Deallocate(b.slot)
 	b.slot = nil
+	b.pool = nil
 }
 
 func (g *graphStore) GetFrontierBuf() (*FrontierBuf, error) {
@@ -2118,35 +2132,47 @@ func (g *graphStore) GetFrontierBuf() (*FrontierBuf, error) {
 	}
 	g.lifecycleMu.RLock()
 	defer g.lifecycleMu.RUnlock()
-	if !g.graphAvailableUnlocked() {
+	if !g.graphAvailableUnlocked() || g.frontierPool == nil {
 		return nil, ErrGraphClosed
 	}
-	slot, err := g.frontierPool.Allocate()
-	if err != nil {
-		return nil, fmt.Errorf("FrontierBuf Allocate failed: %w", err)
+	seg, slot, grew, err := g.frontierPool.allocate()
+	if grew {
+		g.metrics.frontierPoolGrows.Add(1)
 	}
-	if slot == nil {
-		return nil, fmt.Errorf("FrontierBuf Allocate returned nil slot")
+	if err == nil && slot != nil {
+		return newFrontierBuf(slot, seg), nil
 	}
-	return newFrontierBuf(slot), nil
+	if errors.Is(err, ErrGraphClosed) {
+		return nil, ErrGraphClosed
+	}
+	g.metrics.frontierFallbacks.Add(1)
+	return newHeapFrontierBuf(), nil
 }
 
 func (g *graphStore) PutFrontierBuf(f *FrontierBuf) {
-	if f == nil || f.slot == nil {
+	if f == nil {
+		return
+	}
+	if f.slot == nil || f.pool == nil {
+		f.slot = nil
+		f.pool = nil
 		return
 	}
 	if g == nil {
 		f.slot = nil
+		f.pool = nil
 		return
 	}
 	g.lifecycleMu.RLock()
 	defer g.lifecycleMu.RUnlock()
 	if !g.graphAvailableUnlocked() || g.frontierPool == nil {
 		f.slot = nil
+		f.pool = nil
 		return
 	}
-	_ = g.frontierPool.Deallocate(f.slot)
+	_ = f.pool.Deallocate(f.slot)
 	f.slot = nil
+	f.pool = nil
 }
 
 func (g *graphStore) Close() error {
@@ -2185,13 +2211,13 @@ func (g *graphStore) Close() error {
 		}
 	}
 	if g.bitsetPool != nil {
-		if err := g.bitsetPool.Free(); err != nil {
+		if err := g.bitsetPool.free(); err != nil {
 			closeErrs = append(closeErrs, fmt.Errorf("free bitset pool: %w", err))
 		}
 		g.bitsetPool = nil
 	}
 	if g.frontierPool != nil {
-		if err := g.frontierPool.Free(); err != nil {
+		if err := g.frontierPool.free(); err != nil {
 			closeErrs = append(closeErrs, fmt.Errorf("free frontier pool: %w", err))
 		}
 		g.frontierPool = nil

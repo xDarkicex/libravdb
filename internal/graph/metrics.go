@@ -7,15 +7,21 @@ import (
 
 // GraphStats exposes metrics for monitoring graph layer operations.
 type GraphStats struct {
-	EdgesAdded        uint64
-	EdgesRemoved      uint64
-	PagesAllocated    uint64
-	OverfullPages     uint64
-	ChainedPageReads  uint64
-	BFSCalls          uint64
-	BFSNodesVisited   uint64
-	WALReplayDuration time.Duration
-	OffHeapMemory     uint64
+	EdgesAdded           uint64
+	EdgesRemoved         uint64
+	PagesAllocated       uint64
+	OverfullPages        uint64
+	ChainedPageReads     uint64
+	BFSCalls             uint64
+	BFSNodesVisited      uint64
+	WALReplayDuration    time.Duration
+	OffHeapMemory        uint64
+	BitsetPoolSegments   uint64
+	FrontierPoolSegments uint64
+	BitsetPoolGrows      uint64
+	FrontierPoolGrows    uint64
+	BitsetFallbacks      uint64
+	FrontierFallbacks    uint64
 	// MutationGeneration increments after each successfully published graph
 	// mutation batch. Controllers use it to detect derived-metric staleness.
 	MutationGeneration uint64
@@ -40,6 +46,10 @@ type storeMetrics struct {
 	bfsNodesVisited        atomic.Uint64
 	walReplayDuration      atomic.Int64 // nanoseconds
 	offHeapMemory          atomic.Uint64
+	bitsetPoolGrows        atomic.Uint64
+	frontierPoolGrows      atomic.Uint64
+	bitsetFallbacks        atomic.Uint64
+	frontierFallbacks      atomic.Uint64
 	mutationGeneration     atomic.Uint64
 	lastPageRankGeneration atomic.Uint64
 	lastPageRankLSN        atomic.Uint64
@@ -61,6 +71,10 @@ func (m *storeMetrics) get() GraphStats {
 		BFSNodesVisited:        m.bfsNodesVisited.Load(),
 		WALReplayDuration:      time.Duration(m.walReplayDuration.Load()),
 		OffHeapMemory:          m.offHeapMemory.Load(),
+		BitsetPoolGrows:        m.bitsetPoolGrows.Load(),
+		FrontierPoolGrows:      m.frontierPoolGrows.Load(),
+		BitsetFallbacks:        m.bitsetFallbacks.Load(),
+		FrontierFallbacks:      m.frontierFallbacks.Load(),
 		MutationGeneration:     mutationGeneration,
 		LastPageRankGeneration: pageRankGeneration,
 		LastPageRankLSN:        m.lastPageRankLSN.Load(),
