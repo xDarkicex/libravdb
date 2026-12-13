@@ -2,6 +2,15 @@
 
 All releases follow [Go module versioning](https://go.dev/doc/modules/version-numbers). The Go module path is `github.com/xDarkicex/libravdb` (major version 1). Human release numbers are mapped to Go module versions below.
 
+## 1.6.36 - 2026-12-12
+
+### Grouped Cypher MATCH Stage 3 (opt-in)
+
+- Added named `GraphPath` values, per-path `shortestPath`, quantified relationships, native `OPTIONAL MATCH` null-extension, and WITH aggregation/ordering/pagination before another grouped MATCH.
+- Grouped MERGE buffers and budgets its full read prefix before writes and uses a savepoint for rollback inside a caller-owned epoch.
+- Added grouped `EXPLAIN`/`EXPLAIN ANALYZE`, bound/ID-first planner ordering, predicate pushdown, and width-charged work budgeting.
+- Added 20 Neo4j differential fixtures and Stage 3 tests/benchmarks; Stage 2 remains regression-free.
+
 ## 1.6.35 - 2026-12-12
 
 ### Grouped Cypher MATCH clause pipeline (opt-in)

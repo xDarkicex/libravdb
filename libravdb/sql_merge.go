@@ -2,8 +2,10 @@ package libravdb
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 
 	apexjson "github.com/xDarkicex/apexJSON/v2"
 	"github.com/xDarkicex/lexer"
@@ -58,24 +60,28 @@ type pendingMergeEdgeAssignment struct {
 }
 
 func (db *Database) executeSQLMerge(ctx context.Context, src []byte, doc *parser.QueryDoc, params *optimizer.ParameterSet, legacy QueryParams) (*SearchResults, error) {
-	if grouped, ok := any(doc).(interface{ HasGroupedMergeMatchPrefix() bool }); ok && grouped.HasGroupedMergeMatchPrefix() {
-		return nil, catalog.ErrMultiPathSourceUnsupported
-	}
 	if len(doc.MergeStmts) != 1 {
 		return nil, fmt.Errorf("MERGE currently requires exactly one graph pattern")
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	run := db.executeMergeInEpoch
+	if grouped, ok := any(doc).(interface{ HasGroupedMergeMatchPrefix() bool }); ok && grouped.HasGroupedMergeMatchPrefix() {
+		if db.config.cypherMultiPathWork <= 0 {
+			return nil, catalog.ErrMultiPathSourceUnsupported
+		}
+		run = db.executeGroupedMergeInEpoch
+	}
 	if epoch := epochFromContext(ctx); epoch != nil {
-		return db.executeMergeInEpoch(ctx, src, doc, &doc.MergeStmts[0], epoch, params, legacy)
+		return run(ctx, src, doc, &doc.MergeStmts[0], epoch, params, legacy)
 	}
 	epoch, err := db.BeginEpochTx(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("MERGE begin transaction: %w", err)
 	}
 	mergeCtx := epoch.Context(ctx)
-	result, err := db.executeMergeInEpoch(mergeCtx, src, doc, &doc.MergeStmts[0], epoch, params, legacy)
+	result, err := run(mergeCtx, src, doc, &doc.MergeStmts[0], epoch, params, legacy)
 	if err != nil {
 		_ = epoch.Rollback(ctx)
 		return nil, err
@@ -83,6 +89,86 @@ func (db *Database) executeSQLMerge(ctx context.Context, src []byte, doc *parser
 	if err := epoch.Commit(ctx); err != nil {
 		return nil, fmt.Errorf("MERGE commit: %w", err)
 	}
+	return result, nil
+}
+
+var groupedMergeSavepointID atomic.Uint64
+
+func (db *Database) executeGroupedMergeInEpoch(ctx context.Context, src []byte, doc *parser.QueryDoc, stmt *parser.MergeStmt, epoch *EpochTx, params *optimizer.ParameterSet, legacy QueryParams) (_ *SearchResults, err error) {
+	if _, pinned := querySnapshotLSN(ctx); pinned {
+		return nil, catalog.ErrMultiPathSourceUnsupported
+	}
+	epoch.mu.Lock()
+	pendingLabels := len(epoch.graphLabels) != 0
+	epoch.mu.Unlock()
+	if pendingLabels {
+		return nil, catalog.ErrMultiPathSourceUnsupported
+	}
+	q := cypherMultiPathQuery{
+		db: db, ctx: ctx, src: src, doc: doc, params: params, legacy: legacy, work: db.config.cypherMultiPathWork,
+		binding: cypherMatchBinding{nodes: make(map[string]uint64), vertices: make(map[string]Record), edges: make(map[string]cypherEdgeBinding)},
+	}
+	builder := q.planBuilder()
+	var wheres []parser.NodeRef
+	if source, ok := any(doc).(interface{ MultiPathMergeMatchWheres(int32) []parser.NodeRef }); ok {
+		wheres = source.MultiPathMergeMatchWheres(stmt.ID)
+	}
+	if wheres == nil {
+		wheres = make([]parser.NodeRef, len(stmt.PrefixClauseEnds))
+	}
+	if err := builder.addClauses(stmt.PrefixMatchPaths, stmt.PrefixClauseEnds, wheres, nil); err != nil {
+		return nil, err
+	}
+	collection, err := db.cypherMatchCollectionForElements(doc, src, builder.vertices, builder.edges, builder.keys)
+	if err != nil {
+		return nil, err
+	}
+	q.stages = builder.stages
+	var prefixes []map[string]mergePrefixBinding
+	q.onBinding = func(binding cypherMatchBinding) error {
+		prefix := make(map[string]mergePrefixBinding, len(binding.vertices))
+		for alias, record := range binding.vertices {
+			prefix[alias] = mergePrefixBinding{collection: collection, record: record}
+		}
+		prefixes = append(prefixes, prefix)
+		return nil
+	}
+	if err := q.prepareGraph(collection, epoch); err != nil {
+		return nil, err
+	}
+	if err := q.runPipeline(); err != nil {
+		return nil, err
+	}
+	if len(prefixes) == 0 {
+		return &SearchResults{}, nil
+	}
+
+	// The whole prefix is materialized before any mutation. The savepoint
+	// also makes the mutation phase atomic inside a caller-owned epoch.
+	savepoint := fmt.Sprintf("_libravdb_grouped_merge_%d", groupedMergeSavepointID.Add(1))
+	if err := epoch.Savepoint(savepoint); err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, epoch.RollbackTo(savepoint), epoch.ReleaseSavepoint(savepoint))
+		} else if releaseErr := epoch.ReleaseSavepoint(savepoint); releaseErr != nil {
+			err = errors.Join(releaseErr, epoch.RollbackTo(savepoint), epoch.ReleaseSavepoint(savepoint))
+		}
+	}()
+	result := &SearchResults{}
+	for _, prefix := range prefixes {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		out, err := db.mergeWithPrefixBindings(ctx, src, doc, stmt, epoch, params, legacy, prefix)
+		if err != nil {
+			return nil, err
+		}
+		result.Columns, result.ColumnTypes = out.Columns, out.ColumnTypes
+		result.Results = append(result.Results, out.Results...)
+	}
+	result.Total = len(result.Results)
 	return result, nil
 }
 
@@ -138,6 +224,20 @@ func (db *Database) resolveMergePrefixBindings(ctx context.Context, src []byte, 
 }
 
 func (db *Database) executeMergeInEpoch(ctx context.Context, src []byte, doc *parser.QueryDoc, stmt *parser.MergeStmt, epoch *EpochTx, params *optimizer.ParameterSet, legacy QueryParams) (*SearchResults, error) {
+	if stmt == nil {
+		return nil, fmt.Errorf("MERGE requires a valid graph pattern")
+	}
+	prefixBindings, matched, err := db.resolveMergePrefixBindings(ctx, src, doc, stmt.PrefixMatchPaths, epoch, params, legacy)
+	if err != nil {
+		return nil, err
+	}
+	if !matched {
+		return &SearchResults{}, nil
+	}
+	return db.mergeWithPrefixBindings(ctx, src, doc, stmt, epoch, params, legacy, prefixBindings)
+}
+
+func (db *Database) mergeWithPrefixBindings(ctx context.Context, src []byte, doc *parser.QueryDoc, stmt *parser.MergeStmt, epoch *EpochTx, params *optimizer.ParameterSet, legacy QueryParams, prefixBindings map[string]mergePrefixBinding) (*SearchResults, error) {
 	if stmt == nil || stmt.MatchPath.Kind != parser.NodeKindMatchPath || stmt.MatchPath.ID < 0 || int(stmt.MatchPath.ID) >= len(doc.MatchPaths) {
 		return nil, fmt.Errorf("MERGE requires a valid graph pattern")
 	}
@@ -147,13 +247,7 @@ func (db *Database) executeMergeInEpoch(ctx context.Context, src []byte, doc *pa
 		return nil, fmt.Errorf("MERGE requires a connected graph pattern")
 	}
 
-	prefixBindings, matched, err := db.resolveMergePrefixBindings(ctx, src, doc, stmt.PrefixMatchPaths, epoch, params, legacy)
-	if err != nil {
-		return nil, err
-	}
-	if !matched {
-		return &SearchResults{}, nil
-	}
+	var err error
 	recordsByCollection := make(map[string][]Record)
 	loadRecords := func(collection *Collection) ([]Record, error) {
 		if records, ok := recordsByCollection[collection.name]; ok {

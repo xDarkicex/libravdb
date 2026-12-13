@@ -26,6 +26,13 @@ type cypherMatchBinding struct {
 	edges    map[string]cypherEdgeBinding
 }
 
+func (b *cypherMatchBinding) setCypherValue(name string, value interface{}) {
+	if b.base.Values == nil {
+		b.base.Values = make(map[string]interface{})
+	}
+	b.base.Values[name] = value
+}
+
 func (db *Database) executeSQLCypherDelete(ctx context.Context, src []byte, doc *parser.QueryDoc, params *optimizer.ParameterSet, legacy QueryParams) (*SearchResults, error) {
 	if len(doc.DeleteStmts) != 1 || !doc.DeleteStmts[0].Cypher {
 		return nil, fmt.Errorf("invalid Cypher DELETE")
@@ -153,6 +160,9 @@ func (db *Database) cypherMatchCollectionForElements(doc *parser.QueryDoc, src [
 	if len(names) == 0 {
 		return nil, fmt.Errorf("no graph-enabled collection found for implicit MATCH source")
 	}
+	if len(names) == 1 {
+		return db.GetCollection(names[0])
+	}
 	candidates := make([]*Collection, 0, len(names))
 	for _, name := range names {
 		collection, getErr := db.GetCollection(name)
@@ -188,6 +198,7 @@ func (db *Database) cypherMatchCollectionForElements(doc *parser.QueryDoc, src [
 		if !matched {
 			continue
 		}
+		var checkedKinds graph.KindSet
 		for _, ref := range edges {
 			if ref.ID < 0 || int(ref.ID) >= len(doc.Edges) {
 				continue
@@ -197,13 +208,14 @@ func (db *Database) cypherMatchCollectionForElements(doc *parser.QueryDoc, src [
 				continue
 			}
 			kind := ResolveEdgeKind(sourceSpan(src, edge.TypeStart, edge.TypeEnd))
-			if kind == 0 {
+			if kind == 0 || checkedKinds.Has(kind) {
 				continue
 			}
 			if !graphCollectionHasEdgeOriginForDatabase(db, collection, kind) {
 				matched = false
 				break
 			}
+			checkedKinds.Set(kind)
 		}
 		if matched {
 			candidates = append(candidates, collection)

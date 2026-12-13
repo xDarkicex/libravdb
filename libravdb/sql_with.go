@@ -446,6 +446,9 @@ func applyCypherOrderTerms(ctx context.Context, src []byte, doc *parser.QueryDoc
 	if len(terms) == 0 {
 		return rows, nil
 	}
+	if ctx != nil && ctx.Value(cypherMatchPropertyScopeKey{}) != nil {
+		return applyGroupedCypherOrderTerms(ctx, src, doc, terms, rows, params, legacy, db)
+	}
 	type ordered struct {
 		row   virtualSQLRow
 		value interface{}

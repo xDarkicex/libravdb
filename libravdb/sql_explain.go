@@ -33,13 +33,27 @@ func (db *Database) executeSQLExplain(ctx context.Context, src []byte, doc *pars
 	if doc == nil || !doc.Explain {
 		return nil, fmt.Errorf("invalid EXPLAIN query")
 	}
-	if !doc.ExplainAnalyze {
-		return nil, fmt.Errorf("EXPLAIN without ANALYZE is not supported; use EXPLAIN ANALYZE")
-	}
 	if doc.ExplainQueryStart >= uint32(len(src)) || doc.ExplainQueryEnd <= doc.ExplainQueryStart || doc.ExplainQueryEnd > uint32(len(src)) {
 		return nil, fmt.Errorf("invalid EXPLAIN query span")
 	}
 	strategy, anchor, graph := explainGraphShape(src, doc)
+	if strategy == "graph_grouped_match" {
+		if _, pinned := querySnapshotLSN(ctx); db.config.cypherMultiPathWork <= 0 || pinned || len(doc.SelectStmts) != 1 {
+			return nil, catalog.ErrMultiPathSourceUnsupported
+		}
+		if !doc.ExplainAnalyze {
+			query := cypherMultiPathQuery{
+				db: db, ctx: ctx, src: src, doc: doc, stmt: &doc.SelectStmts[0], params: boundParams, legacy: legacyParams,
+			}
+			if _, err := query.plan(); err != nil {
+				return nil, err
+			}
+			return sqlExplainResult(SQLExplainPlan{Strategy: strategy}, 0), nil
+		}
+	}
+	if !doc.ExplainAnalyze {
+		return nil, fmt.Errorf("EXPLAIN without ANALYZE is not supported; use EXPLAIN ANALYZE")
+	}
 	if !graph {
 		return nil, fmt.Errorf("EXPLAIN ANALYZE currently supports graph queries only")
 	}
@@ -74,13 +88,17 @@ func (db *Database) executeSQLExplain(ctx context.Context, src []byte, doc *pars
 		ExecutionTimeNanos:  uint64(maxDurationNanos(elapsed)),
 		PlanReused:          after.planCacheHits > before.planCacheHits,
 	}
+	return sqlExplainResult(plan, elapsed), nil
+}
+
+func sqlExplainResult(plan SQLExplainPlan, elapsed time.Duration) *SearchResults {
 	return &SearchResults{
 		Results:     []*SearchResult{{ID: "1", Score: 1, Metadata: map[string]interface{}{sqlExplainColumn: plan}}},
 		Took:        elapsed,
 		Total:       1,
 		Columns:     []string{sqlExplainColumn},
 		ColumnTypes: []uint16{catalog.TypeJSONB},
-	}, nil
+	}
 }
 
 type sqlTrackerSnapshotValue struct {
@@ -112,6 +130,9 @@ func maxDurationNanos(duration time.Duration) int64 {
 func explainGraphShape(src []byte, doc *parser.QueryDoc) (strategy, anchor string, graph bool) {
 	if doc == nil {
 		return "", "", false
+	}
+	if source, ok := any(doc).(interface{ HasMultiPathMatchSource() bool }); ok && source.HasMultiPathMatchSource() {
+		return "graph_grouped_match", "", true
 	}
 	for i := range doc.SelectStmts {
 		stmt := &doc.SelectStmts[i]

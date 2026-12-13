@@ -69,8 +69,8 @@ func WithGraphConfig(cfg GraphConfig) Option {
 	}
 }
 
-// WithCypherMultiPathMatch enables grouped fixed-length Cypher MATCH.
-// maxWork bounds candidate visits and intermediate bindings per query.
+// WithCypherMultiPathMatch enables grouped Cypher MATCH and MERGE prefixes.
+// maxWork bounds candidate visits and buffered bindings per query.
 // A zero budget disables multi-path execution.
 func WithCypherMultiPathMatch(maxWork int) Option {
 	return func(c *Config) error {

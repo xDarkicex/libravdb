@@ -149,10 +149,14 @@ The graph-backed collection is resolved from the graph pattern and its labels,
 property schema, and relationship type. This form is intended for graph-first
 queries where the pattern is the primary source relation.
 
-### Fixed-length grouped MATCH (opt-in)
+### Grouped MATCH (opt-in)
 
-With a lexer that supports grouped MATCH, open the database with
-`libravdb.WithCypherMultiPathMatch(maxWork)` and a positive work budget:
+Open the database with `libravdb.WithCypherMultiPathMatch(maxWork)` and a
+positive work budget. Lexer v0.1.15 is the minimum version for the full
+grouped surface: consecutive MATCH clauses, per-clause WHERE, grouped MATCH
+after WITH, native OPTIONAL MATCH, native MATCH EXPLAIN, unbounded star hop
+bounds, named or shortest paths after WITH, and WHERE on grouped MERGE
+prefixes. Lexer v0.1.14 supports the Stage 2 subset.
 
 ```cypher
 MATCH (a:Person)-[:FOLLOWS]->(b), (b)-[:FOLLOWS]->(c)
@@ -163,21 +167,37 @@ RETURN b.id AS intermediate, d.id AS target
 ORDER BY target
 ```
 
-Within the clause, shared vertex aliases bind to the same graph node.
-Disjoint paths form a Cartesian product, and each relationship can appear
-only once per clause, in either traversal direction. Consecutive clauses
-consume the preceding bindings and may reuse relationships. Each clause's
-`WHERE` runs before the next clause and can use aliases bound up to that point.
-A grouped MATCH after `WITH` receives the projected aliases, including renamed
-vertices and relationships. The same work budget counts candidate visits and
-intermediate bindings across the pipeline. Exhaustion returns SQLSTATE
-`54000` before any results are returned.
+Shared vertex aliases bind to the same graph node. Disjoint paths form a
+Cartesian product. Ordinary paths use each relationship at most once per
+clause, including in reverse traversal and across quantified bands.
+Consecutive clauses consume the preceding bindings and may reuse relationships.
+Each clause's WHERE can use aliases bound through that clause. OPTIONAL
+MATCH null-extends the aliases introduced by the entire clause when it finds
+no match.
 
-This stage uses one graph collection with unquantified relationships, scalar
-projections, and basic WHERE comparisons. Final ORDER BY uses projected names.
-The grouped pipeline supports plain WITH projections. Named paths, shortest
-paths, WITH aggregation or pagination, and grouped MERGE execution require
-separate support.
+Named paths return `GraphPath` values with node IDs, relationship types,
+and weights in traversal order. Legacy `shortestPath()` selects one shortest
+route per endpoint pair and can share a relationship with an ordinary path
+in the same clause. It accepts one relationship pattern with a lower bound
+of zero or one. Quantified relationship aliases return ordered lists.
+
+WITH can rename or drop bindings, aggregate, order, and paginate before a
+subsequent grouped MATCH. Grouped WITH supports COUNT, SUM, AVG, MIN, and
+MAX. Final ORDER BY uses projected names. Grouped execution uses a single
+graph collection and supports basic scalar WHERE comparisons.
+
+Grouped MERGE evaluates and buffers its prefix matches before writing. It
+uses the same clause boundaries, relationship uniqueness rules, and budget
+as the read pipeline. In a caller-owned epoch, a failed mutation rolls back
+to a savepoint. With the option disabled, grouped MERGE fails before writing.
+
+The pipeline visits bound or ID-constrained patterns first when possible and
+evaluates WHERE conjuncts once their aliases are available. One budget
+covers candidate vertex and relationship visits, rows crossing clauses, and
+buffered bindings. Buffered bindings are charged by estimated width in
+256-byte units. Exhaustion returns SQLSTATE `54000` before returning any rows
+or starting grouped MERGE writes. EXPLAIN reports the grouped plan without
+executing it. EXPLAIN ANALYZE runs it and reports actual rows and graph work.
 
 ### SQL `JOIN MATCH` and `OPTIONAL MATCH`
 
