@@ -149,6 +149,29 @@ The graph-backed collection is resolved from the graph pattern and its labels,
 property schema, and relationship type. This form is intended for graph-first
 queries where the pattern is the primary source relation.
 
+### Fixed-length comma-separated MATCH (opt-in)
+
+With a lexer that supports grouped MATCH, open the database with
+`libravdb.WithCypherMultiPathMatch(maxWork)` and a positive work budget:
+
+```cypher
+MATCH (a:Person)-[:FOLLOWS]->(b), (b)-[:FOLLOWS]->(c)
+WHERE a.id = $person_id
+RETURN b.id AS intermediate, c.id AS target
+ORDER BY target
+```
+
+Within the clause, shared vertex aliases bind to the same graph node.
+Disjoint paths form a Cartesian product, and each relationship can appear
+only once per result, in either traversal direction. The work budget caps
+candidate visits and returns an error when exhausted.
+
+This stage supports a single MATCH clause over one graph collection with
+unquantified relationships, scalar projections, and basic WHERE comparisons.
+ORDER BY uses projected names. Consecutive clauses, named paths, shortest
+paths, WITH pipelines, and grouped MATCH prefixes for MERGE require separate
+support.
+
 ### SQL `JOIN MATCH` and `OPTIONAL MATCH`
 
 SQL can use an ordinary table or collection as the source relation:

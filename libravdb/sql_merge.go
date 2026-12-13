@@ -8,6 +8,7 @@ import (
 	apexjson "github.com/xDarkicex/apexJSON/v2"
 	"github.com/xDarkicex/lexer"
 	"github.com/xDarkicex/lexer/parser"
+	"github.com/xDarkicex/libravdb/internal/catalog"
 	"github.com/xDarkicex/libravdb/internal/graph"
 	"github.com/xDarkicex/libravdb/internal/optimizer"
 	"github.com/xDarkicex/libravdb/internal/util"
@@ -57,6 +58,9 @@ type pendingMergeEdgeAssignment struct {
 }
 
 func (db *Database) executeSQLMerge(ctx context.Context, src []byte, doc *parser.QueryDoc, params *optimizer.ParameterSet, legacy QueryParams) (*SearchResults, error) {
+	if grouped, ok := any(doc).(interface{ HasGroupedMergeMatchPrefix() bool }); ok && grouped.HasGroupedMergeMatchPrefix() {
+		return nil, catalog.ErrMultiPathSourceUnsupported
+	}
 	if len(doc.MergeStmts) != 1 {
 		return nil, fmt.Errorf("MERGE currently requires exactly one graph pattern")
 	}

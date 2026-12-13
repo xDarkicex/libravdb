@@ -128,6 +128,11 @@ func (db *Database) queryWithBoundParamsAndConfigInternal(ctx context.Context, s
 	if err := parser.Parse(src, doc); err != nil {
 		return nil, fmt.Errorf("parse error: %w", err)
 	}
+	if db.config.cypherMultiPathWork > 0 {
+		if source, ok := any(doc).(interface{ HasMultiPathMatchSource() bool }); ok && source.HasMultiPathMatchSource() {
+			return db.executeCypherMultiPath(ctx, src, doc, boundParams, legacyParams)
+		}
+	}
 	if doc.Explain {
 		return db.executeSQLExplain(ctx, src, doc, boundParams, legacyParams, sessionConfig, tracker)
 	}
@@ -152,6 +157,9 @@ func (db *Database) queryWithBoundParamsAndConfigInternal(ctx context.Context, s
 		}
 	}
 	if root := rootSelectIndex(doc); root >= 0 && root < len(doc.SelectStmts) && doc.SelectStmts[root].PipeWithCount > 0 {
+		if source, ok := any(doc).(interface{ HasMultiPathMatchSource() bool }); ok && source.HasMultiPathMatchSource() {
+			return nil, catalog.ErrMultiPathSourceUnsupported
+		}
 		return db.executeCypherPipe(ctx, src, doc, &doc.SelectStmts[root], boundParams, legacyParams)
 	}
 

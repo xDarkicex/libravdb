@@ -73,6 +73,7 @@ type Config struct {
 	Temporal             TemporalConfig
 	TemporalANN          TemporalANNConfig
 	Graph                GraphConfig
+	cypherMultiPathWork  int
 	maxWritesExplicit    bool
 	writeQueueExplicit   bool
 }

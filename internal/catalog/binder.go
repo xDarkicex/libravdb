@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 
 	"github.com/xDarkicex/lexer"
@@ -21,9 +22,16 @@ func NewBinder(cat *Catalog, src []byte) *Binder {
 	}
 }
 
+var ErrMultiPathSourceUnsupported = errors.New("multi-path source unsupported")
+
 // Bind modifies the doc in-place, filling in TableOID and ColumnOID for Identifiers.
 // It returns an error if any identifier fails to resolve against the catalog.
 func (b *Binder) Bind(doc *parser.QueryDoc) error {
+	// Older lexer versions cannot produce a grouped MATCH source.
+	if match, ok := any(doc).(interface{ HasMultiPathMatchSource() bool }); ok && match.HasMultiPathMatchSource() {
+		return ErrMultiPathSourceUnsupported
+	}
+
 	var scope []*TableDef
 	// aliasScope maps qualifier name → TableDef for qualified identifiers
 	// (s.owner_id). Both the raw table name and any FROM alias resolve here.

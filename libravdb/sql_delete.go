@@ -144,12 +144,15 @@ func (db *Database) executeCypherDeleteInEpoch(ctx context.Context, src []byte, 
 // order. MERGE keeps its stricter ambiguity checks because writes must never
 // silently choose a destination relation.
 func (db *Database) cypherMatchGraphCollection(doc *parser.QueryDoc, src []byte, path *parser.MatchPath) (*Collection, error) {
+	vertices, edges := mergePathElements(doc, path)
+	return db.cypherMatchCollectionForElements(doc, src, vertices, edges, mergePathPropertyKeys(doc, src, path))
+}
+
+func (db *Database) cypherMatchCollectionForElements(doc *parser.QueryDoc, src []byte, vertices, edges []parser.NodeRef, keys map[string]struct{}) (*Collection, error) {
 	names := db.graphCollectionNames("")
 	if len(names) == 0 {
 		return nil, fmt.Errorf("no graph-enabled collection found for implicit MATCH source")
 	}
-	vertices, edges := mergePathElements(doc, path)
-	keys := mergePathPropertyKeys(doc, src, path)
 	candidates := make([]*Collection, 0, len(names))
 	for _, name := range names {
 		collection, getErr := db.GetCollection(name)

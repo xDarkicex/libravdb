@@ -69,6 +69,22 @@ func WithGraphConfig(cfg GraphConfig) Option {
 	}
 }
 
+// WithCypherMultiPathMatch enables fixed-length comma-separated Cypher MATCH.
+// maxWork bounds the number of candidate vertices and relationships examined
+// per query. A zero budget disables multi-path execution.
+func WithCypherMultiPathMatch(maxWork int) Option {
+	return func(c *Config) error {
+		if maxWork < 0 {
+			return fmt.Errorf("Cypher multi-path work budget must be non-negative")
+		}
+		if maxWork > 0 && !lexerSupportsCypherMultiPath() {
+			return fmt.Errorf("Cypher multi-path MATCH requires a lexer with grouped MATCH support")
+		}
+		c.cypherMultiPathWork = maxWork
+		return nil
+	}
+}
+
 // WithMetrics enables or disables metrics collection
 func WithMetrics(enabled bool) Option {
 	return func(c *Config) error {
