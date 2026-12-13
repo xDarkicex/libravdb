@@ -3,6 +3,8 @@ package libravdb
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -22,10 +24,14 @@ func TestSQLMultiPathMatchReportsUnsupportedSource(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = db.Close() })
 
-	for _, query := range []string{
+	queries := []string{
 		"MATCH (a), (b)-->(c) RETURN c",
 		"MATCH (a) MATCH (b) RETURN b",
-	} {
+	}
+	if _, ok := any(&doc).(cypherMatchClauseSource); ok {
+		queries = append(queries, "MATCH (a) WITH a MATCH (a), (b) RETURN b")
+	}
+	for _, query := range queries {
 		t.Run(query, func(t *testing.T) {
 			_, err := db.Query(context.Background(), query)
 			if err == nil || !strings.Contains(err.Error(), "multi-path source unsupported") {
@@ -35,7 +41,7 @@ func TestSQLMultiPathMatchReportsUnsupportedSource(t *testing.T) {
 	}
 }
 
-func seedMultiPathMatch(t *testing.T, workBudget int) *Database {
+func seedMultiPathMatch(t testing.TB, workBudget int) *Database {
 	t.Helper()
 	if !lexerSupportsCypherMultiPath() {
 		t.Skip("lexer dependency predates grouped MATCH execution")
@@ -104,13 +110,11 @@ func TestSQLMultiPathMatchUnsupportedShapes(t *testing.T) {
 	db := seedMultiPathMatch(t, 10000)
 	ctx := context.Background()
 	for _, sql := range []string{
-		"MATCH (a) MATCH (b) RETURN b",
 		"MATCH (a), p = shortestPath((b)-->(c)) RETURN p",
 		"MATCH (a), (b)-[r*1..3]->(c) RETURN c",
 		"MATCH (a), (b)-[r*0..0]->(c) RETURN c",
-		"MATCH (a), (b) WITH a RETURN a",
-		"MATCH (a), (b) RETURN missing.id",
 		"MATCH (a), (b) MERGE (a)-[:MULTIPATH_LINK]->(b)",
+		"MATCH (a), (b) WITH DISTINCT a RETURN a",
 	} {
 		if _, err := db.Query(ctx, sql); err == nil || !strings.Contains(err.Error(), "multi-path source unsupported") {
 			t.Errorf("%q: got %v, want unsupported source error", sql, err)
@@ -120,8 +124,9 @@ func TestSQLMultiPathMatchUnsupportedShapes(t *testing.T) {
 
 func TestSQLMultiPathMatchWorkBudget(t *testing.T) {
 	db := seedMultiPathMatch(t, 10)
-	if _, err := db.Query(context.Background(), "MATCH (a), (b), (c) RETURN a"); err == nil || !strings.Contains(err.Error(), "work budget exceeded") {
-		t.Fatalf("got %v, want work budget error", err)
+	result, err := db.Query(context.Background(), "MATCH (a), (b), (c) RETURN a")
+	if result != nil || !errors.Is(err, ErrCypherMultiPathWorkBudget) || AsSQLError(err).SQLState != "54000" {
+		t.Fatalf("got result=%+v err=%v, want typed work budget error and no output", result, err)
 	}
 }
 
@@ -131,6 +136,7 @@ func TestSQLMultiPathMatchSinglePathPlansStayStable(t *testing.T) {
 	optedIn := seedMultiPathMatch(t, 10000)
 	for _, query := range []string{
 		"MATCH (a {id: 'a'})-[:MULTIPATH_LINK]->(b) RETURN b.id AS target",
+		"MATCH (a {id: 'a'})-[:MULTIPATH_LINK]->(b) WHERE b.id = 'c' RETURN b.id AS target",
 		"EXPLAIN ANALYZE SELECT b.id AS target FROM mp_vertices a JOIN MATCH (a)-[:MULTIPATH_LINK]->(b) WHERE a.id = 'a'",
 	} {
 		run := func(db *Database) string {
@@ -166,12 +172,132 @@ func TestSQLMultiPathMatchRespectsTraversalFilter(t *testing.T) {
 	config.GraphTraversalFilter = func(collection string, record *Record) bool {
 		return collection == "mp_vertices" && record.ID != "b"
 	}
-	results, err := db.QueryWithBoundParamsAndSessionConfig(context.Background(),
-		"MATCH (a {id: 'a'})-[:MULTIPATH_LINK]->(b)-[:MULTIPATH_LINK]->(c {id: 'a'}), (x {id: 'c'}) RETURN b.id AS middle", nil, &config)
-	if err != nil {
-		t.Fatal(err)
+	queries := []string{
+		"MATCH (a {id: 'a'})-[:MULTIPATH_LINK]->(b)-[:MULTIPATH_LINK]->(c {id: 'a'}), (x {id: 'c'}) RETURN b.id AS middle",
 	}
-	if len(results.Results) != 1 || results.Results[0].Metadata["middle"] != "c" {
-		t.Fatalf("unexpected scoped rows: %+v", results.Results)
+	if _, ok := any(&parser.QueryDoc{}).(cypherMatchClauseSource); ok {
+		queries = append(queries, "MATCH (a {id: 'a'}) MATCH (a)-[:MULTIPATH_LINK]->(b)-[:MULTIPATH_LINK]->(c {id: 'a'}) RETURN b.id AS middle")
+	}
+	for _, query := range queries {
+		results, err := db.QueryWithBoundParamsAndSessionConfig(context.Background(), query, nil, &config)
+		if err != nil {
+			t.Fatalf("%s: %v", query, err)
+		}
+		if len(results.Results) != 1 || results.Results[0].Metadata["middle"] != "c" {
+			t.Fatalf("%s: unexpected scoped rows: %+v", query, results.Results)
+		}
+	}
+}
+
+type cypherClauseFixture struct {
+	name, query string
+	want        []string
+}
+
+// The same fixtures are suitable for Neo4j with mp_vertices represented by
+// nodes carrying the same id values and directed MULTIPATH_LINK edges.
+var cypherClauseFixtures = []cypherClauseFixture{
+	{"shared vertex and per-clause WHERE", "MATCH (a)-[:MULTIPATH_LINK]->(b) WHERE a.id = 'a' AND b.id = 'b' MATCH (b)-[:MULTIPATH_LINK]->(c) WHERE c.id = 'c' RETURN b.id AS b, c.id AS c", []string{"b/c"}},
+	{"bound relationship reused in reverse", "MATCH (a {id:'a'})-[r:MULTIPATH_LINK]->(b {id:'b'}) MATCH (b)<-[r]-(a) RETURN b.id AS b, a.id AS c", []string{"b/a"}},
+	{"bound relationship cannot rebind", "MATCH (a {id:'a'})-[r:MULTIPATH_LINK]->(b {id:'b'}) MATCH (b)-[r]->(c) RETURN b.id AS b, c.id AS c", nil},
+	{"missing relationship property is null", "MATCH (a {id:'a'})-[r:MULTIPATH_LINK]->(b {id:'b'}) WHERE r.id IS NULL MATCH (b) RETURN a.id AS b, b.id AS c", []string{"a/b"}},
+	{"anonymous relationship reused across clauses", "MATCH (a {id:'a'})-[:MULTIPATH_LINK]->(b {id:'b'}) MATCH (b)<-[:MULTIPATH_LINK]-(a) RETURN b.id AS b, a.id AS c", []string{"b/a"}},
+	{"anonymous relationship still unique within a clause", "MATCH (a {id:'a'})-[:MULTIPATH_LINK]->(b {id:'b'}) MATCH (a)-[:MULTIPATH_LINK]->(b), (b)<-[:MULTIPATH_LINK]-(a) RETURN b.id AS b, a.id AS c", nil},
+	{"empty first clause", "MATCH (a) WHERE a.id = 'absent' MATCH (b) RETURN a.id AS b, b.id AS c", nil},
+	{"grouped WITH keeps renamed nodes, relationships and scalars", "MATCH (a {id:'a'})-[r:MULTIPATH_LINK]->(b {id:'b'}) WITH a AS origin, b, r AS prior, b.id AS key MATCH (b)<-[prior]-(origin), (b)-[:MULTIPATH_LINK]->(c) WHERE c.id = 'c' RETURN key AS b, c.id AS c", []string{"b/c"}},
+	{"chained WITH and pagination", "MATCH (a {id:'a'}) WITH a AS origin WITH origin AS x MATCH (x)-[:MULTIPATH_LINK]->(c), (y {id:'a'}) RETURN y.id AS b, c.id AS c ORDER BY c SKIP 1 LIMIT 1", []string{"a/c"}},
+}
+
+func requireCypherMatchClauses(t testing.TB) {
+	t.Helper()
+	if _, ok := any(&parser.QueryDoc{}).(cypherMatchClauseSource); !ok {
+		t.Skip("lexer dependency predates MATCH clause predicates and grouped WITH")
+	}
+}
+
+func TestSQLMultiPathMatchClausePipeline(t *testing.T) {
+	requireCypherMatchClauses(t)
+	db := seedMultiPathMatch(t, 10000)
+	for _, tc := range cypherClauseFixtures {
+		t.Run(tc.name, func(t *testing.T) {
+			results, err := db.Query(context.Background(), tc.query)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for _, row := range results.Results {
+				got = append(got, fmt.Sprintf("%s/%s", row.Metadata["b"], row.Metadata["c"]))
+			}
+			slices.Sort(got)
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("rows = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSQLMultiPathMatchClauseScope(t *testing.T) {
+	requireCypherMatchClauses(t)
+	db := seedMultiPathMatch(t, 10000)
+	for _, sql := range []string{
+		"MATCH (a) WHERE b.id = 'b' MATCH (b) RETURN b",
+		"MATCH (a)-[:MULTIPATH_LINK]->(b) WITH a MATCH (a), (c) WHERE b.id = c.id RETURN c",
+		"MATCH (a)-[:MULTIPATH_LINK]->(b) WITH a MATCH (a), (c) RETURN b.id",
+	} {
+		_, err := db.Query(context.Background(), sql)
+		if err == nil || AsSQLError(err).Code != SQLErrorUndefinedColumn || !strings.Contains(err.Error(), "is not in scope") {
+			t.Errorf("%q: got %v, want bind scope error", sql, err)
+		}
+	}
+}
+
+func TestSQLMultiPathMatchEmptyClauseSkipsLaterWork(t *testing.T) {
+	requireCypherMatchClauses(t)
+	db := seedMultiPathMatch(t, 6)
+	result, err := db.Query(context.Background(), "MATCH (a) WHERE a.id = 'absent' MATCH (b), (c) RETURN a")
+	if err != nil || result == nil || len(result.Results) != 0 {
+		t.Fatalf("got %+v, err=%v, want an empty result within budget", result, err)
+	}
+}
+
+func TestSQLMultiPathMatchClauseBudget(t *testing.T) {
+	requireCypherMatchClauses(t)
+	db := seedMultiPathMatch(t, 10)
+	result, err := db.Query(context.Background(), "MATCH (a) MATCH (b), (c) RETURN a")
+	if result != nil || !errors.Is(err, ErrCypherMultiPathWorkBudget) {
+		t.Fatalf("got result=%+v err=%v, want shared budget error and no rows", result, err)
+	}
+}
+
+func TestSQLMultiPathMergeFailureLeavesStorageUnchanged(t *testing.T) {
+	ctx := context.Background()
+	db := seedMultiPathMatch(t, 1)
+	_, err := db.Query(ctx, "MATCH (a {id:'a'}), (b {id:'b'}) MERGE (a)-[:MULTIPATH_LINK]->(z {id:'absent'})")
+	if err == nil || !strings.Contains(err.Error(), "multi-path source unsupported") {
+		t.Fatalf("got %v, want unsupported grouped MERGE prefix", err)
+	}
+	result, err := db.Query(ctx, "SELECT id FROM mp_vertices WHERE id = 'absent'")
+	if err != nil || result == nil || len(result.Results) != 0 {
+		t.Fatalf("grouped MERGE changed storage: %+v, err=%v", result, err)
+	}
+}
+
+func BenchmarkSQLMultiPathClausePipeline(b *testing.B) {
+	requireCypherMatchClauses(b)
+	db := seedMultiPathMatch(b, 100000)
+	for _, tc := range []struct{ name, query string }{
+		{"single_group", "MATCH (a {id:'a'})-[:MULTIPATH_LINK]->(b), (b)-[:MULTIPATH_LINK]->(c) RETURN c.id AS target"},
+		{"consecutive", "MATCH (a {id:'a'})-[:MULTIPATH_LINK]->(b) MATCH (b)-[:MULTIPATH_LINK]->(c) RETURN c.id AS target"},
+		{"group_after_with", "MATCH (a {id:'a'})-[:MULTIPATH_LINK]->(b) WITH a, b MATCH (b)-[:MULTIPATH_LINK]->(c), (a) RETURN c.id AS target"},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			ctx := context.Background()
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := db.Query(ctx, tc.query); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }

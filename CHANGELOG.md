@@ -2,7 +2,14 @@
 
 All releases follow [Go module versioning](https://go.dev/doc/modules/version-numbers). The Go module path is `github.com/xDarkicex/libravdb` (major version 1). Human release numbers are mapped to Go module versions below.
 
-## Unreleased
+## 1.6.35 - 2026-12-12
+
+### Grouped Cypher MATCH clause pipeline (opt-in)
+
+- Extended `WithCypherMultiPathMatch(maxWork)` to execute consecutive `MATCH` clauses: bindings carry forward, each clause's `WHERE` sees only aliases bound up to that point, and relationship uniqueness resets at clause boundaries.
+- Added grouped `MATCH` after plain `WITH`, including renamed vertex, relationship, and scalar projections.
+- The shared work budget spans clauses and returns SQLSTATE `54000` before emitting rows; grouped `MERGE` prefixes remain fail-closed and leave storage unchanged.
+- Added Stage 2 fixtures (shared aliases, clause-boundary reuse, per-clause filters, scope errors, empty clauses, chained WITH/pagination), Neo4j-differential checks, and clause-pipeline benchmarks.
 
 ## 1.6.34 - 2026-12-10
 

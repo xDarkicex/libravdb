@@ -17,6 +17,7 @@ const (
 	SQLErrorUndefinedTable         = "sql.undefined_table"
 	SQLErrorUndefinedColumn        = "sql.undefined_column"
 	SQLErrorInvalidParameter       = "sql.invalid_parameter"
+	SQLErrorProgramLimitExceeded   = "sql.program_limit_exceeded"
 	SQLErrorStorage                = "sql.storage_error"
 	SQLErrorIntegrity              = "sql.integrity_violation"
 )
@@ -71,6 +72,9 @@ func normalizeSQLError(err error) error {
 	var structured *SQLError
 	if errors.As(err, &structured) {
 		return err
+	}
+	if errors.Is(err, ErrCypherMultiPathWorkBudget) {
+		return newSQLError(SQLErrorProgramLimitExceeded, "54000", err)
 	}
 	if errors.Is(err, catalog.ErrTableNotFound) || strings.Contains(err.Error(), "table ") && strings.Contains(err.Error(), "not found") {
 		return newSQLError(SQLErrorUndefinedTable, "42P01", err)

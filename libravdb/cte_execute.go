@@ -294,16 +294,7 @@ func virtualColumnRequirementsForSelect(src []byte, doc *parser.QueryDoc, stmt *
 
 func (row virtualSQLRow) lookup(qualifier, name string) (interface{}, bool) {
 	if qualifier != "" {
-		for _, scope := range row.Scopes {
-			if !strings.EqualFold(scope.Alias, qualifier) {
-				continue
-			}
-			if value, ok := lookupVirtualMapValue(scope.Values, name); ok {
-				return value, true
-			}
-		}
-		qualified := qualifier + "." + name
-		if value, ok := lookupVirtualMapValue(row.Values, qualified); ok {
+		if value, ok := row.lookupQualified(qualifier, name); ok {
 			return value, true
 		}
 	}
@@ -316,6 +307,17 @@ func (row virtualSQLRow) lookup(qualifier, name string) (interface{}, bool) {
 		return value, true
 	}
 	return nil, false
+}
+
+func (row virtualSQLRow) lookupQualified(qualifier, name string) (interface{}, bool) {
+	for _, scope := range row.Scopes {
+		if strings.EqualFold(scope.Alias, qualifier) {
+			if value, ok := lookupVirtualMapValue(scope.Values, name); ok {
+				return value, true
+			}
+		}
+	}
+	return lookupVirtualMapValue(row.Values, qualifier+"."+name)
 }
 
 func lookupVirtualMapValue(values map[string]interface{}, name string) (interface{}, bool) {
@@ -2863,7 +2865,7 @@ func (db *Database) virtualExprValue(ctx context.Context, src []byte, doc *parse
 				return virtualScalarInterface(value), true, nil
 			}
 		}
-		value, ok := virtualIdentifierValue(src, id, row)
+		value, ok := resolveVirtualIdentifier(ctx, src, id, row)
 		return value, ok, nil
 	case parser.NodeKindString:
 		literal := &doc.Strings[ref.ID]
@@ -3389,11 +3391,19 @@ func sqlValueEqual(left, right interface{}) bool {
 }
 
 func virtualIdentifierValue(src []byte, id *parser.Identifier, row virtualSQLRow) (interface{}, bool) {
+	return resolveVirtualIdentifier(nil, src, id, row)
+}
+
+func resolveVirtualIdentifier(ctx context.Context, src []byte, id *parser.Identifier, row virtualSQLRow) (interface{}, bool) {
 	name := sourceSpan(src, id.Start, id.End)
 	if id.QualEnd > id.QualStart {
 		qualifier := sourceSpan(src, id.QualStart, id.QualEnd)
-		if value, ok := row.lookup(qualifier, name); ok {
+		if value, ok := row.lookupQualified(qualifier, name); ok {
 			return value, true
+		}
+		if ctx != nil && ctx.Value(cypherMatchPropertyScopeKey{}) != nil {
+			// A missing Cypher property is null in the referenced binding.
+			return nil, true
 		}
 	}
 	return row.lookup("", name)
