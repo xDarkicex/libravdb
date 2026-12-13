@@ -67,6 +67,83 @@ All releases follow [Go module versioning](https://go.dev/doc/modules/version-nu
 - Added `normalizeCommitCatalogLocked` to repair previously misordered catalogs upon loading.
 - Recorded remote commits during disk refresh (`refreshFromDiskLocked`).
 
+## 1.6.21 - 2026-12-03
+
+### SQL constraints and Cypher compatibility
+
+- Added table-level composite `UNIQUE` constraints.
+- Expanded Cypher parsing and execution for keyword relationship types, parameterized `GRAPH_EDGES` properties, and pipe-OR pattern predicates.
+- Updated optimizer and dispatcher handling for these query shapes and added regression coverage.
+
+## 1.6.22 - 2026-12-04
+
+### Temporal graph paths and traversal configuration
+
+- Added `QueryAtLSN` support for temporal graph-path execution against a historical snapshot.
+- Added opt-in `GraphTraversalFilter` configuration and `SQLSession.RegisterVertexLabel` for controlling graph traversal and label registration.
+- Added temporal path and Graphiti-shaped SQL regression tests.
+
+## 1.6.23 - 2026-12-04
+
+### Epoch transaction deadlock fix
+
+- Fixed a collection read-lock re-entry deadlock during `EpochTx` WAL refresh and index persistence checkpoints, including multi-process writes.
+- Added concurrent-write regression coverage.
+
+## 1.6.24 - 2026-12-04
+
+### Index recovery and graph-kind isolation
+
+- Hardened HNSW persistence and restore configuration, and improved recovery when persisted index state is invalid.
+- Isolated graph edge kinds across graph runtimes and fixed conjunction handling for SQL `id` predicates.
+- Updated optimizer scalar handling and CI/lint configuration; added restore, graph isolation, and SQL regression tests.
+
+## 1.6.25 - 2026-12-04
+
+### Faster SQL plan-cache hits
+
+- Added exact SQL-text cache keys and a pre-parse cache-hit path, avoiding repeated parsing for identical cached statements.
+- Added plan-cache regression tests.
+
+## 1.6.26 - 2026-12-05
+
+### Storage, scan, and change-feed hardening
+
+- Hardened single-file compaction replacement safety and metadata validation, including migration fencing and replacement reload checks.
+- Added Windows locking, atomic replacement, and upgrade fencing for single-file storage.
+- Improved change-feed cold-reopen decoding and snapshot handling, and widened slab offsets for large feeds.
+- Reduced SQL scan lock time and allocations, and detached caller and hook metadata to prevent mutation after publication.
+- Avoided redundant string-decoding allocations and added filtered scan and concurrent writer benchmarks.
+
+## 1.6.27 - 2026-12-05
+
+### WAL and query error handling fixes
+
+- Fixed ambiguous WAL arena cleanup and corrected vector-score error handling in the optimizer.
+- Audited unchecked errors and removed unused code.
+
+## 1.6.28 - 2026-12-05
+
+### Flat index generation compaction
+
+- Compacted flat-index generation chains geometrically and aligned validation metadata, limiting chain growth while preserving validation behavior.
+
+## 1.6.29 - 2026-12-06
+
+### Incremental B-tree epoch commits
+
+- Added a copy-on-write delta index for scalar B-tree epoch commits, reducing the work required to publish updates.
+- Hardened B-tree split bounds, deep-tree collapse, cursor guards, and commit/abort locking.
+- Preserved wide keys and concurrent epoch index publication; added delta-index tests and benchmarks.
+
+## 1.6.30 - 2026-12-06
+
+### Durable `DROP COLUMN`
+
+- Added SQL `DROP COLUMN` with catalog and WAL persistence so schema changes survive recovery and reopen.
+- Preserved catalog changes across concurrent handles and coordinated schema validation with backup locking.
+- Added recovery, concurrent-handle, and catalog regression coverage.
+
 ## 1.6.19 - 2026-10-25
 
 ### Single-file database-level locking and compaction transfer
@@ -88,6 +165,27 @@ All releases follow [Go module versioning](https://go.dev/doc/modules/version-nu
 - Refreshed file header page 0, active metapage pointers, and epoch numbers when reading from disk.
 - Retained uncommitted and pending transaction frames across disk refresh passes.
 - Handled store compaction during live reading and returned an error on unexpected file truncation.
+
+## 1.6.17 - 2026-10-24
+
+### Lower-allocation JSON null encoding
+
+- Added direct JSON encoding for the JSON-null sentinel, avoiding a copy of documents to replace sentinel values before serialization.
+- Reduced allocations and encoded bytes for large pgwire JSON results, with regression and performance coverage.
+
+## 1.6.16 - 2026-10-24
+
+### Pooled JSON encoding buffers
+
+- Encoded JSON values into pooled scratch buffers, avoiding a fresh result allocation and an extra string conversion for each value.
+- Reduced allocations and bytes for large pgwire JSON results.
+
+## 1.6.15 - 2026-10-23
+
+### Epoch snapshot cleanup and conditional updates
+
+- Released an epoch's temporal snapshot pin on commit, preventing committed epochs from blocking history compaction.
+- Added `EpochTx.UpdateIfVersion` for conditional updates validated against the transaction's base snapshot.
 
 ## 1.6.14 - 2026-10-22
 
