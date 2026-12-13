@@ -21,9 +21,13 @@ import (
 // ErrCypherMultiPathWorkBudget marks an exhausted candidate budget.
 var ErrCypherMultiPathWorkBudget = errors.New("Cypher multi-path MATCH work budget exceeded")
 
+// ErrHistoricalGraphIdentity marks a retained record without its original node identity.
+var ErrHistoricalGraphIdentity = errors.New("historical graph node identity is unavailable")
+
 type cypherMatchPropertyScopeKey struct{}
 
 type cypherMultiPathStage struct {
+	call    *cypherCallStage
 	paths   []cypherMultiPathPlan
 	where   parser.NodeRef
 	with    []cypherWithProjection
@@ -74,6 +78,7 @@ type cypherMultiPathEdge struct {
 }
 
 type cypherMultiPathVertex struct {
+	dynamic    []graphPropertyValue
 	alias      string
 	labels     []string
 	properties map[string]interface{}
@@ -85,37 +90,46 @@ type cypherRelationshipID struct {
 	kind     uint8
 }
 
+type graphRecordOwner struct{ collection, id string }
+
 type cypherMultiPathQuery struct {
-	db             *Database
-	ctx            context.Context
-	src            []byte
-	doc            *parser.QueryDoc
-	stmt           *parser.SelectStmt
-	params         *optimizer.ParameterSet
-	legacy         QueryParams
-	graph          Graph
-	txn            *graph.Txn
-	stages         []cypherMultiPathStage
-	nodes          []uint64
-	records        map[uint64]Record
-	byRecordID     map[string]uint64
-	duplicateIDs   map[string][]uint64
-	wideVertices   map[uint64]int
-	binding        cypherMatchBinding
-	rows           []virtualSQLRow
-	vectorName     string
-	collectionName string
-	work           int
-	pathColumns    []int
-	boundaryRows   []virtualSQLRow
-	onBinding      func(cypherMatchBinding) error
-	edgeVisits     uint64
-	rejected       uint64
-	pathDetails    bool
-	kindNames      map[uint8][]string
-	pendingLabels  map[uint64]map[string]struct{}
-	write          *cypherWritePlan
-	explain        []SQLExplainStage
+	graphCollectionOverride string
+	optionalSQLMatch        bool
+	mixedRead               *mixedGraphRead
+	outerScope              map[string]cypherMatchAlias
+	nodesByOwner            map[graphRecordOwner]uint64
+	nodeOwners              map[uint64]string
+	graphOwners             []string
+	db                      *Database
+	ctx                     context.Context
+	src                     []byte
+	doc                     *parser.QueryDoc
+	stmt                    *parser.SelectStmt
+	params                  *optimizer.ParameterSet
+	legacy                  QueryParams
+	graph                   Graph
+	txn                     *graph.Txn
+	stages                  []cypherMultiPathStage
+	nodes                   []uint64
+	records                 map[uint64]Record
+	byRecordID              map[string]uint64
+	duplicateIDs            map[string][]uint64
+	wideVertices            map[uint64]int
+	binding                 cypherMatchBinding
+	rows                    []virtualSQLRow
+	vectorName              string
+	collectionName          string
+	work                    int
+	pathColumns             []int
+	boundaryRows            []virtualSQLRow
+	onBinding               func(cypherMatchBinding) error
+	edgeVisits              uint64
+	rejected                uint64
+	pathDetails             bool
+	kindNames               map[uint8][]string
+	pendingLabels           map[uint64]map[string]struct{}
+	write                   *cypherWritePlan
+	explain                 []SQLExplainStage
 }
 
 type cypherMultiPathSource interface {
@@ -241,9 +255,15 @@ func (q *cypherMultiPathQuery) prepareGraph(collection *Collection, epoch *Epoch
 	q.txn = txn
 
 	q.records = make(map[uint64]Record)
+	if q.mixedRead != nil {
+		q.nodesByOwner = make(map[graphRecordOwner]uint64)
+		q.nodeOwners = make(map[uint64]string)
+	} else if q.write != nil || q.onBinding != nil || len(q.doc.VectorFuncs) != 0 {
+		q.nodeOwners = make(map[uint64]string)
+	}
 	for _, stage := range q.stages {
 		for _, path := range stage.paths {
-			if _, keyed := path.vertices[0].properties["id"].(string); keyed {
+			if _, keyed := path.vertices[0].properties["id"].(string); keyed || len(path.vertices[0].dynamic) > 0 {
 				q.byRecordID = make(map[string]uint64)
 				break
 			}
@@ -255,7 +275,7 @@ func (q *cypherMultiPathQuery) prepareGraph(collection *Collection, epoch *Epoch
 	if err := q.loadVertices(epoch, collection); err != nil {
 		return err
 	}
-	if owner, shared := q.graph.(*collectionGraph); q.write == nil && q.onBinding == nil && shared {
+	if owner, shared := q.graph.(*collectionGraph); q.graphCollectionOverride == "" && shared {
 		for _, name := range q.db.graphCollectionNames(collection.name) {
 			if name == collection.name {
 				continue
@@ -265,11 +285,16 @@ func (q *cypherMultiPathQuery) prepareGraph(collection *Collection, epoch *Epoch
 				return err
 			}
 			if candidate, ok := other.GetGraph().(*collectionGraph); ok && candidate.Graph == owner.Graph {
+				q.graphOwners = append(q.graphOwners, other.name)
 				if err := q.loadVertices(epoch, other); err != nil {
 					return err
 				}
 			}
 		}
+	}
+	q.txn, err = q.readGraphOverlay(epoch)
+	if err != nil {
+		return err
 	}
 	epoch.mu.Lock()
 	labels := append([]epochGraphLabel(nil), epoch.graphLabels...)
@@ -297,6 +322,7 @@ func (q *cypherMultiPathQuery) prepareGraph(collection *Collection, epoch *Epoch
 }
 
 type cypherMatchPlanBuilder struct {
+	mixed       bool
 	db          *Database
 	ctx         context.Context
 	src         []byte
@@ -318,7 +344,7 @@ func (q *cypherMultiPathQuery) planBuilder() cypherMatchPlanBuilder {
 	cat := q.db.catalog
 	q.db.mu.RUnlock()
 	return cypherMatchPlanBuilder{
-		db: q.db, ctx: q.ctx, src: q.src, doc: q.doc, stmt: q.stmt, params: q.params, legacy: q.legacy,
+		mixed: q.mixedRead != nil, db: q.db, ctx: q.ctx, src: q.src, doc: q.doc, stmt: q.stmt, params: q.params, legacy: q.legacy,
 		opt: *optimizer.NewOptimizer(cat), scope: make(map[string]cypherMatchAlias), keys: make(map[string]struct{}),
 	}
 }
@@ -337,6 +363,9 @@ func (q *cypherMultiPathQuery) plan() (*Collection, error) {
 		}
 	}
 	b := q.planBuilder()
+	for name, kind := range q.outerScope {
+		b.scope[name] = kind
+	}
 	if n := int(q.stmt.PipeWithCount); n > 0 {
 		b.stages = make([]cypherMultiPathStage, 0, 1+2*min(n, 256))
 	}
@@ -345,13 +374,17 @@ func (q *cypherMultiPathQuery) plan() (*Collection, error) {
 		if err := b.addClause([]parser.NodeRef{table.MatchPath}, q.stmt.WhereExpr, false); err != nil {
 			return nil, err
 		}
+	} else if q.stmt.FromTable.Kind == parser.NodeKindMatchPath && q.mixedRead != nil {
+		if err := b.addClause([]parser.NodeRef{q.stmt.FromTable}, q.stmt.WhereExpr, q.optionalSQLMatch); err != nil {
+			return nil, err
+		}
 	} else if source, ok := any(q.doc).(cypherMultiPathSource); ok {
 		paths, _ := source.MultiPathMatchSource(q.stmt.FromTable)
 		if len(paths) > 0 {
 			if err := b.addGroup(q.stmt.FromTable, q.stmt.WhereExpr); err != nil {
 				return nil, err
 			}
-		} else if q.stmt.PipeWithCount == 0 {
+		} else if q.stmt.PipeWithCount == 0 && len(cypherCreateRefs(q.doc, q.stmt)) == 0 {
 			return nil, catalog.ErrMultiPathSourceUnsupported
 		}
 	} else {
@@ -366,7 +399,11 @@ func (q *cypherMultiPathQuery) plan() (*Collection, error) {
 		}
 		clauseID := q.stmt.PipeWithStart + i
 		clause := &q.doc.WithClauses[clauseID]
-		if rich, ok := any(q.doc).(cypherExpressionSource); ok {
+		if call := cypherCallRef(q.doc, clauseID); call.Kind != parser.NodeKindUnknown {
+			if err := b.addCall(call); err != nil {
+				return nil, err
+			}
+		} else if rich, ok := any(q.doc).(cypherExpressionSource); ok {
 			expr, alias := rich.CypherUnwind(clauseID)
 			if expr.Kind != parser.NodeKindUnknown {
 				if err := b.addUnwind(expr, alias); err != nil {
@@ -388,12 +425,12 @@ func (q *cypherMultiPathQuery) plan() (*Collection, error) {
 			}
 		}
 	}
-	if err := b.validateReturn(); err != nil {
-		return nil, err
-	}
 	var err error
 	q.write, err = b.planWrite()
 	if err != nil {
+		return nil, err
+	}
+	if err := b.validateReturn(); err != nil {
 		return nil, err
 	}
 	q.stages = b.stages
@@ -408,6 +445,9 @@ func (q *cypherMultiPathQuery) plan() (*Collection, error) {
 }
 
 func (q *cypherMultiPathQuery) matchCollection(vertices, edges []parser.NodeRef, keys map[string]struct{}) (*Collection, error) {
+	if q.graphCollectionOverride != "" {
+		return q.db.GetCollection(q.graphCollectionOverride)
+	}
 	if len(vertices) == 0 {
 		return nil, nil
 	}
@@ -465,7 +505,7 @@ func (b *cypherMatchPlanBuilder) addClause(refs []parser.NodeRef, where parser.N
 		stage.match = &cypherMatchOptions{optional: true}
 	}
 	incoming := make(map[string]cypherMatchAlias)
-	if len(refs) > 1 {
+	if len(refs) > 1 || b.mixed {
 		for alias, kind := range b.scope {
 			incoming[alias] = kind
 		}
@@ -515,13 +555,8 @@ func (b *cypherMatchPlanBuilder) addClause(refs []parser.NodeRef, where parser.N
 				if !isMultiPathFilter(b.src, b.doc, v.Predicate, nil, 0) {
 					return catalog.ErrMultiPathSourceUnsupported
 				}
-				properties, err := b.db.mergePropertyMap(b.ctx, b.src, b.doc, v.Predicate, b.params, b.legacy)
-				if err != nil {
-					return fmt.Errorf("%w: %v", catalog.ErrMultiPathSourceUnsupported, err)
-				}
-				vertex.properties = properties
-				for key := range properties {
-					b.keys[key] = struct{}{}
+				if err := b.planVertexProperties(v.Predicate, &vertex, incoming); err != nil {
+					return err
 				}
 			}
 			plan.vertices = append(plan.vertices, vertex)
@@ -704,7 +739,6 @@ func matchAliasLookup(scope map[string]cypherMatchAlias, missing *string) func(s
 }
 
 func (b *cypherMatchPlanBuilder) validateReturn() error {
-	names := make(map[string]struct{}, b.stmt.ProjectionsCount)
 	for i := int32(0); i < b.stmt.ProjectionsCount; i++ {
 		projection := b.doc.Projections[b.stmt.ProjectionsStart+i]
 		if err := b.validateProjection(projection.Expr, "RETURN"); err != nil {
@@ -724,15 +758,10 @@ func (b *cypherMatchPlanBuilder) validateReturn() error {
 		if b.valueKind(projection.Expr) == cypherVertexAlias || b.valueKind(projection.Expr) == cypherVertexListAlias || op == "list" || op == "slice" || op == "map" || op == "comprehension" || fn == "nodes" || fn == "relationships" || fn == "collect" {
 			b.pathColumns = append(b.pathColumns, int(i))
 		}
-		names[strings.ToLower(cypherProjectionName(b.src, b.doc, projection))] = struct{}{}
 	}
-	for _, term := range b.stmt.OrderTerms {
-		if term.Expr.Kind != parser.NodeKindIdentifier {
-			return catalog.ErrMultiPathSourceUnsupported
-		}
-		id := b.doc.Identifiers[term.Expr.ID]
-		if _, projected := names[strings.ToLower(sourceSpan(b.src, id.Start, id.End))]; !projected || id.QualEnd > id.QualStart {
-			return catalog.ErrMultiPathSourceUnsupported
+	if len(b.stmt.OrderTerms) > 0 {
+		if _, err := cypherReturnOrderNames(b.src, b.doc, b.stmt); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -744,7 +773,7 @@ func (q *cypherMultiPathQuery) loadVertices(epoch *EpochTx, collection *Collecti
 		return err
 	}
 	repository, temporalIDs := q.db.storage.(interface {
-		GraphNodeIDForRecordVersion(collection, id string, ordinal uint32) (uint64, error)
+		GraphNodeIDForRecordVersion(collection, id string, ordinal uint32, snapshot uint64) (uint64, error)
 	})
 	filter := graphTraversalFilter(q.ctx)
 	for _, record := range records {
@@ -758,13 +787,13 @@ func (q *cypherMultiPathQuery) loadVertices(epoch *EpochTx, collection *Collecti
 			if collection.shards != nil {
 				physical = collection.getShard(record.ID).name
 			}
-			node, err = repository.GraphNodeIDForRecordVersion(physical, record.ID, record.Ordinal)
+			node, err = repository.GraphNodeIDForRecordVersion(physical, record.ID, record.Ordinal, epoch.SnapshotLSN())
 		} else {
 			node, err = q.vertexNodeID(epoch, collection, record)
 		}
 		if err != nil {
 			if _, historical := querySnapshotLSN(q.ctx); historical {
-				return fmt.Errorf("resolve historical graph node %s/%s: %w", collection.name, record.ID, err)
+				return fmt.Errorf("%w for %s/%s: %w", ErrHistoricalGraphIdentity, collection.name, record.ID, err)
 			}
 			if errors.Is(err, ErrRecordNotFound) {
 				continue
@@ -773,6 +802,12 @@ func (q *cypherMultiPathQuery) loadVertices(epoch *EpochTx, collection *Collecti
 		}
 		q.nodes = append(q.nodes, node)
 		q.records[node] = record
+		if q.nodesByOwner != nil {
+			q.nodesByOwner[graphRecordOwner{collection.name, record.ID}] = node
+		}
+		if q.nodeOwners != nil {
+			q.nodeOwners[node] = collection.name
+		}
 		if q.byRecordID != nil {
 			if first := q.byRecordID[record.ID]; first != 0 {
 				if q.duplicateIDs == nil {
@@ -809,6 +844,29 @@ func (q *cypherMultiPathQuery) vertexNodeID(epoch *EpochTx, collection *Collecti
 	return collection.LookupNodeID(q.ctx, record.ID)
 }
 
+func (q *cypherMultiPathQuery) readGraphOverlay(epoch *EpochTx) (*graph.Txn, error) {
+	base, err := epoch.GraphTxn(q.collectionName)
+	if err != nil || len(q.graphOwners) == 0 {
+		return base, err
+	}
+	epoch.mu.Lock()
+	defer epoch.mu.Unlock()
+	var peers []*graph.Txn
+	for _, name := range q.graphOwners {
+		if peer := epoch.graphs[name]; peer != nil {
+			peers = append(peers, peer)
+		}
+	}
+	return base.ReadOverlay(peers)
+}
+
+func (q *cypherMultiPathQuery) graphOwnerName(node uint64) string {
+	if owner := q.nodeOwners[node]; owner != "" {
+		return owner
+	}
+	return q.collectionName
+}
+
 func (q *cypherMultiPathQuery) matchesLabels(node uint64, labels []string) bool {
 	if len(q.pendingLabels) == 0 {
 		return graphLabelsMatch(q.graph, node, labels)
@@ -824,17 +882,31 @@ func (q *cypherMultiPathQuery) matchesLabels(node uint64, labels []string) bool 
 	return true
 }
 
-func (q *cypherMultiPathQuery) startingNodes(vertex cypherMultiPathVertex) []uint64 {
-	if id, ok := vertex.properties["id"].(string); ok {
+func (q *cypherMultiPathQuery) startingNodes(vertex cypherMultiPathVertex) ([]uint64, error) {
+	id, keyed := vertex.properties["id"].(string)
+	if !keyed {
+		for _, property := range vertex.dynamic {
+			if !strings.EqualFold(property.name, "id") {
+				continue
+			}
+			value, err := q.graphPropertyValue(property)
+			if err != nil || value == nil {
+				return nil, err
+			}
+			id, keyed = value.(string)
+			break
+		}
+	}
+	if keyed {
 		if duplicates := q.duplicateIDs[id]; duplicates != nil {
-			return duplicates
+			return duplicates, nil
 		}
 		if node := q.byRecordID[id]; node != 0 {
-			return []uint64{node}
+			return []uint64{node}, nil
 		}
-		return nil
+		return nil, nil
 	}
-	return q.nodes
+	return q.nodes, nil
 }
 
 func (q *cypherMultiPathQuery) charge() error {
@@ -842,6 +914,9 @@ func (q *cypherMultiPathQuery) charge() error {
 }
 
 func (q *cypherMultiPathQuery) chargeWork(units int) error {
+	if q.mixedRead != nil {
+		return q.mixedRead.charge(q.ctx, units)
+	}
 	if err := q.ctx.Err(); err != nil {
 		return err
 	}
@@ -896,6 +971,9 @@ func (q *cypherMultiPathQuery) runStage(i int) error {
 		q.explain[i].InputRows++
 	}
 	stage := &q.stages[i]
+	if stage.call != nil {
+		return q.runCall(i, stage.call)
+	}
 	if stage.unwind != nil {
 		return q.runUnwind(i, *stage.unwind)
 	}
@@ -1067,7 +1145,11 @@ func (q *cypherMultiPathQuery) matchPath(stageIndex, pathIndex int, used map[cyp
 	if node, ok := q.binding.nodes[path.vertices[0].alias]; ok {
 		return q.visitVertex(stageIndex, pathIndex, 0, node, used, trail)
 	}
-	for _, node := range q.startingNodes(path.vertices[0]) {
+	starts, err := q.startingNodes(path.vertices[0])
+	if err != nil {
+		return err
+	}
+	for _, node := range starts {
 		if err := q.visitVertex(stageIndex, pathIndex, 0, node, used, trail); err != nil {
 			return err
 		}
@@ -1082,8 +1164,12 @@ func (q *cypherMultiPathQuery) visitVertex(stageIndex, pathIndex, position int, 
 	path := &q.stages[stageIndex].paths[pathIndex]
 	vertex := path.vertices[position]
 	record, exists := q.records[node]
-	if !exists || q.nullAlias(vertex.alias) || !q.matchesLabels(node, vertex.labels) || !mergeRecordMatches(&record, vertex.properties) {
+	if !exists || q.nullAlias(vertex.alias) {
 		return nil
+	}
+	passes, err := q.matchesVertex(node, record, vertex)
+	if err != nil || !passes {
+		return err
 	}
 	if vertex.alias != "" {
 		if previous, bound := q.binding.nodes[vertex.alias]; bound {
@@ -1244,7 +1330,7 @@ func checkCypherScalar(src []byte, doc *parser.QueryDoc, ref parser.NodeRef, has
 				}
 			}
 			return true
-		case "list", "index", "slice", "in", "not_in":
+		case "list", "index", "slice", "in", "not_in", "starts", "ends", "contains", "regex", "concat":
 			for _, arg := range args {
 				if arg.Kind != parser.NodeKindUnknown && !check(arg) {
 					return false
@@ -1269,7 +1355,7 @@ func checkCypherScalar(src []byte, doc *parser.QueryDoc, ref parser.NodeRef, has
 		case "null", "true", "false":
 			return true
 		}
-		return (len(name) > 0 && (name[0] == '$' || name[0] == '@')) || hasAlias(name)
+		return (len(name) > 0 && (name[0] == '$' || name[0] == '@' || name[0] == '[')) || hasAlias(name)
 	case parser.NodeKindNumber:
 		return true
 	case parser.NodeKindString:
@@ -1278,7 +1364,7 @@ func checkCypherScalar(src []byte, doc *parser.QueryDoc, ref parser.NodeRef, has
 		return !literal.Escape && !strings.ContainsRune(value, 92) && !strings.Contains(value, "''")
 	case parser.NodeKindFunctionExpr:
 		name, args := cypherFunction(src, doc, ref)
-		if name == "" || name == "collect" || name != "coalesce" && len(args) != 1 || len(args) == 0 {
+		if !cypherScalarArity(name, len(args)) {
 			return false
 		}
 		for _, arg := range args {
@@ -1301,6 +1387,24 @@ func checkCypherScalar(src []byte, doc *parser.QueryDoc, ref parser.NodeRef, has
 			}
 		}
 		return true
+	case parser.NodeKindCaseExpr:
+		choice := doc.CaseExprs[ref.ID]
+		operand := cypherCaseOperand(choice)
+		if operand.Kind != parser.NodeKindUnknown && !check(operand) {
+			return false
+		}
+		for _, branch := range doc.CaseWhens[choice.WhensStart : choice.WhensStart+choice.WhensCount] {
+			if !check(branch.Condition) || !check(branch.Value) {
+				return false
+			}
+		}
+		return !choice.HasElse || check(choice.Else)
+	case parser.NodeKindSubqueryExpr:
+		mode, _ := graphSubquery(doc, ref)
+		return mode != ""
+	case parser.NodeKindVectorFunc:
+		vf := doc.VectorFuncs[ref.ID]
+		return check(vf.VectorA) && check(vf.VectorB)
 	case parser.NodeKindUnaryExpr:
 		un := doc.UnaryExprs[ref.ID]
 		return lexer.Kind(un.Operator) == lexer.KindNot && check(un.Expr)

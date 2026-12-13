@@ -9,7 +9,7 @@ import (
 	"github.com/xDarkicex/libravdb/internal/optimizer"
 )
 
-func applyGroupedCypherOrderTerms(ctx context.Context, src []byte, doc *parser.QueryDoc, terms []parser.OrderTerm, rows []virtualSQLRow, params *optimizer.ParameterSet, legacy QueryParams, db *Database) ([]virtualSQLRow, error) {
+func applyGroupedCypherOrderTerms(ctx context.Context, src []byte, doc *parser.QueryDoc, terms []parser.OrderTerm, rows []virtualSQLRow, params *optimizer.ParameterSet, legacy QueryParams, db *Database, returnNames ...string) ([]virtualSQLRow, error) {
 	type orderedRow struct {
 		row  virtualSQLRow
 		keys []interface{}
@@ -18,6 +18,10 @@ func applyGroupedCypherOrderTerms(ctx context.Context, src []byte, doc *parser.Q
 	for i, row := range rows {
 		keys := make([]interface{}, len(terms))
 		for j, term := range terms {
+			if len(returnNames) != 0 {
+				keys[j], _ = lookupVirtualMapValue(row.Values, returnNames[j])
+				continue
+			}
 			value, _, err := db.virtualExprValue(ctx, src, doc, term.Expr, row, params, legacy)
 			if err != nil {
 				return nil, err
@@ -48,7 +52,11 @@ func applyGroupedCypherOrderTerms(ctx context.Context, src []byte, doc *parser.Q
 }
 
 func (q *cypherMultiPathQuery) runPipeline() error {
-	if err := q.runStage(0); err != nil {
+	return q.runPipelineFrom(func() error { return q.runStage(0) })
+}
+
+func (q *cypherMultiPathQuery) runPipelineFrom(seed func() error) error {
+	if err := seed(); err != nil {
 		return err
 	}
 	var nodeIDs map[string]uint64

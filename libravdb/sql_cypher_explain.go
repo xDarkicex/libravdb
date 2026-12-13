@@ -2,11 +2,12 @@ package libravdb
 
 // SQLExplainStage identifies a grouped Cypher pipeline stage and its paths.
 type SQLExplainStage struct {
-	Strategy        string           `json:"strategy"`
-	InputRows       uint64           `json:"input_rows"`
-	OutputRows      uint64           `json:"output_rows"`
-	GraphExpansions uint64           `json:"graph_expansions"`
-	Paths           []SQLExplainPath `json:"paths,omitempty"`
+	Strategy        string            `json:"strategy"`
+	InputRows       uint64            `json:"input_rows"`
+	OutputRows      uint64            `json:"output_rows"`
+	GraphExpansions uint64            `json:"graph_expansions"`
+	Paths           []SQLExplainPath  `json:"paths,omitempty"`
+	Children        []SQLExplainStage `json:"children,omitempty"`
 }
 
 // SQLExplainPath identifies the traversal chosen for a path in execution order.
@@ -24,6 +25,8 @@ func (q *cypherMultiPathQuery) explainStages() []SQLExplainStage {
 		stage := &q.stages[i]
 		summary := SQLExplainStage{Strategy: "match"}
 		switch {
+		case stage.call != nil:
+			summary.Strategy = "call"
 		case stage.unwind != nil:
 			summary.Strategy = "unwind"
 		case stage.barrier != nil:
@@ -50,7 +53,12 @@ func (q *cypherMultiPathQuery) explainStages() []SQLExplainStage {
 		stages = append(stages, summary)
 	}
 	if q.write != nil {
-		stages = append(stages, SQLExplainStage{Strategy: "write"})
+		if len(q.write.creates) > 0 {
+			stages = append(stages, SQLExplainStage{Strategy: "create"})
+		}
+		if len(q.write.assignments) > 0 || len(q.write.deletes) > 0 {
+			stages = append(stages, SQLExplainStage{Strategy: "write"})
+		}
 	}
 	return stages
 }

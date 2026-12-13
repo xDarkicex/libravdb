@@ -2,6 +2,15 @@
 
 All releases follow [Go module versioning](https://go.dev/doc/modules/version-numbers). The Go module path is `github.com/xDarkicex/libravdb` (major version 1). Human release numbers are mapped to Go module versions below.
 
+## 1.6.38 - 2026-12-13
+
+### SQL and native Cypher parity (Stage 5, opt-in)
+
+- Added correlated EXISTS/COUNT and read-only CALL to SQL and native Cypher, with UNION inside graph blocks; grouped JOIN MATCH and GRAPH_TABLE reuse the native traversal operator.
+- Added three-valued logic, scalar/list/map functions, optional null propagation through WITH, sorting, and aggregation, terminal CREATE/REMOVE/map SET, and cross-collection/sharded writes with rollback, conflict, and reopen checks.
+- Added the SQL/Cypher parity matrix, shared-snapshot and work-budget execution, grouped plan/EXPLAIN coverage, pgwire parity fixtures, and a CI paired-lexer parity job.
+- Bumped the lexer dependency to v0.1.17.
+
 ## 1.6.37 - 2026-12-12
 
 ### Grouped Cypher MATCH Stage 4 (opt-in)

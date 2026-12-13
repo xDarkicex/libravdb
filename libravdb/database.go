@@ -1431,9 +1431,10 @@ func (db *Database) loadExistingCollections(ctx context.Context, bridge *indexPe
 	loadedCollections := make(map[string]*Collection)
 
 	for _, name := range names {
-		// Skip shard collection names - they are loaded as part of the parent
-		if _, _, ok := parseShardName(name); ok {
-			continue
+		// A sharded collection may have only physical shard entries on disk.
+		// Recover its parent once so implicit graph queries can see it after reopen.
+		if parent, _, shard := parseShardName(name); shard {
+			name = parent
 		}
 
 		// Skip if already loaded as a parent (from a previous shard entry)

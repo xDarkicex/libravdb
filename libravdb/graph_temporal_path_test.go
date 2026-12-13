@@ -50,7 +50,7 @@ func openScopedTemporalGraphFixture(t *testing.T) (*Database, uint64) {
 	return db, lsn
 }
 
-func mustExecSQL(t *testing.T, db *Database, sql string) {
+func mustExecSQL(t testing.TB, db *Database, sql string) {
 	t.Helper()
 	if _, err := db.Query(context.Background(), sql); err != nil {
 		t.Fatalf("exec %q: %v", sql, err)

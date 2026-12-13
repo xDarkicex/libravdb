@@ -14,9 +14,15 @@ import (
 )
 
 type cypherWritePlan struct {
-	assignments []parser.MergeAssignment
+	creates     []cypherCreatePath
+	assignments []cypherSetPlan
 	deletes     []string
 	detach      bool
+}
+
+type cypherSetPlan struct {
+	alias, field, mode string
+	value              parser.NodeRef
 }
 
 func (b *cypherMatchPlanBuilder) planWrite() (*cypherWritePlan, error) {
@@ -27,19 +33,36 @@ func (b *cypherMatchPlanBuilder) planWrite() (*cypherWritePlan, error) {
 		return nil, nil
 	}
 	start, count, targets, detach := source.CypherPipelineWrite(b.stmt.ID)
-	if count == 0 && len(targets) == 0 {
+	creates := cypherCreateRefs(b.doc, b.stmt)
+	if count == 0 && len(targets) == 0 && len(creates) == 0 {
 		return nil, nil
 	}
-	plan := &cypherWritePlan{assignments: b.doc.MergeAssignments[start : start+count], detach: detach}
-	for _, assignment := range plan.assignments {
+	plan := &cypherWritePlan{detach: detach}
+	if err := b.planCreates(creates, plan); err != nil {
+		return nil, err
+	}
+	for _, assignment := range b.doc.MergeAssignments[start : start+count] {
 		column := b.doc.Identifiers[assignment.Column.ID]
-		alias := strings.ToLower(sourceSpan(b.src, column.QualStart, column.QualEnd))
-		if kind := b.scope[alias]; kind != cypherVertexAlias && kind != cypherEdgeAlias {
-			return nil, fmt.Errorf("SET target %q is not a graph alias in scope", alias)
+		item := cypherSetPlan{
+			alias: strings.ToLower(sourceSpan(b.src, column.QualStart, column.QualEnd)),
+			field: sourceSpan(b.src, column.Start, column.End),
+			value: assignment.Value,
 		}
-		if err := b.validateScalar(assignment.Value, "SET"); err != nil {
-			return nil, err
+		if mode, ok := any(assignment).(interface{ CypherAssignmentMode() string }); ok {
+			item.mode = mode.CypherAssignmentMode()
 		}
+		if item.alias == "" && (item.mode == "merge_map" || item.mode == "replace_map") {
+			item.alias, item.field = strings.ToLower(item.field), ""
+		}
+		if kind := b.scope[item.alias]; kind != cypherVertexAlias && kind != cypherEdgeAlias {
+			return nil, fmt.Errorf("SET target %q is not a graph alias in scope", item.alias)
+		}
+		if item.mode != "remove" {
+			if err := b.validateScalar(item.value, "SET"); err != nil {
+				return nil, err
+			}
+		}
+		plan.assignments = append(plan.assignments, item)
 	}
 	for _, ref := range targets {
 		name := strings.ToLower(cypherIdentifierName(b.src, b.doc, ref))
@@ -85,11 +108,15 @@ func (q *cypherMultiPathQuery) executeWrite(collection *Collection, epoch *Epoch
 		bindings = append(bindings, cloneCypherBinding(binding))
 		return nil
 	}
-	if err := q.runPipeline(); err != nil {
+	if len(q.stages) == 0 {
+		if err := q.onBinding(q.binding); err != nil {
+			return nil, err
+		}
+	} else if err := q.runPipeline(); err != nil {
 		return nil, err
 	}
 	return withCypherWriteSavepoint(epoch, func() (*SearchResults, error) {
-		if err := q.writeBindings(collection, epoch, bindings); err != nil {
+		if err := q.writeBindings(epoch, bindings); err != nil {
 			return nil, err
 		}
 		if q.stmt.ProjectionsCount == 0 {
@@ -99,7 +126,7 @@ func (q *cypherMultiPathQuery) executeWrite(collection *Collection, epoch *Epoch
 	})
 }
 
-func (q *cypherMultiPathQuery) writeBindings(collection *Collection, epoch *EpochTx, bindings []cypherMatchBinding) error {
+func (q *cypherMultiPathQuery) writeBindings(epoch *EpochTx, bindings []cypherMatchBinding) error {
 	var vertices map[uint64]Record
 	var edges map[cypherRelationshipID]struct{}
 	if len(q.write.deletes) != 0 {
@@ -109,12 +136,17 @@ func (q *cypherMultiPathQuery) writeBindings(collection *Collection, epoch *Epoc
 	changedNodes := make(map[uint64]Record)
 	changedEdges := make(map[cypherRelationshipID]cypherEdgeBinding)
 	for _, binding := range bindings {
+		for _, path := range q.write.creates {
+			if err := q.stageCreate(epoch, path, binding); err != nil {
+				return err
+			}
+		}
 		for _, assignment := range q.write.assignments {
 			if err := q.charge(); err != nil {
 				return err
 			}
 			refreshCypherWriteBinding(binding, changedNodes, changedEdges)
-			if err := q.applyCypherSet(collection, epoch, binding, assignment, changedNodes, changedEdges); err != nil {
+			if err := q.applyCypherSet(epoch, binding, assignment, changedNodes, changedEdges); err != nil {
 				return err
 			}
 		}
@@ -148,10 +180,11 @@ func (q *cypherMultiPathQuery) writeBindings(collection *Collection, epoch *Epoc
 		return left.kind < right.kind
 	})
 	for _, edge := range edgeIDs {
-		if err := epoch.expectCypherRelationship(collection.name, edge.from, edge.to, edge.kind); err != nil {
+		owner := q.graphOwnerName(edge.from)
+		if err := epoch.expectCypherRelationship(owner, edge.from, edge.to, edge.kind); err != nil {
 			return err
 		}
-		if err := epoch.RemoveGraphEdge(collection.name, edge.from, edge.to, edge.kind); err != nil {
+		if err := epoch.RemoveGraphEdge(owner, edge.from, edge.to, edge.kind); err != nil {
 			return err
 		}
 	}
@@ -161,7 +194,7 @@ func (q *cypherMultiPathQuery) writeBindings(collection *Collection, epoch *Epoc
 	}
 	sort.Slice(nodeIDs, func(i, j int) bool { return nodeIDs[i] < nodeIDs[j] })
 	for _, node := range nodeIDs {
-		if err := q.deleteCypherVertex(epoch, collection, node, vertices[node]); err != nil {
+		if err := q.deleteCypherVertex(epoch, node, vertices[node]); err != nil {
 			return err
 		}
 	}
@@ -191,17 +224,22 @@ func refreshCypherWriteBinding(binding cypherMatchBinding, nodes map[uint64]Reco
 	}
 }
 
-func (q *cypherMultiPathQuery) deleteCypherVertex(epoch *EpochTx, collection *Collection, node uint64, record Record) error {
+func (q *cypherMultiPathQuery) deleteCypherVertex(epoch *EpochTx, node uint64, record Record) error {
+	owner := q.graphOwnerName(node)
 	if q.write.detach {
-		if err := epoch.DropGraphNodeEdges(collection.name, node); err != nil {
+		if err := epoch.DropGraphNodeEdges(owner, node); err != nil {
 			return err
 		}
 	} else {
-		out, err := q.txn.NeighborsOverlay(node)
+		current, err := q.readGraphOverlay(epoch)
 		if err != nil {
 			return err
 		}
-		in, err := q.txn.InboundNeighborsOverlay(node)
+		out, err := current.NeighborsOverlay(node)
+		if err != nil {
+			return err
+		}
+		in, err := current.InboundNeighborsOverlay(node)
 		if err != nil {
 			return err
 		}
@@ -209,77 +247,111 @@ func (q *cypherMultiPathQuery) deleteCypherVertex(epoch *EpochTx, collection *Co
 			return fmt.Errorf("cannot delete graph vertex %q with incident edges; use DETACH DELETE", record.ID)
 		}
 	}
-	return epoch.delete(q.ctx, collection.name, record.ID, record.Version)
+	return epoch.delete(q.ctx, owner, record.ID, record.Version)
 }
 
-func (q *cypherMultiPathQuery) applyCypherSet(collection *Collection, epoch *EpochTx, binding cypherMatchBinding, assignment parser.MergeAssignment, nodes map[uint64]Record, edges map[cypherRelationshipID]cypherEdgeBinding) error {
-	column := q.doc.Identifiers[assignment.Column.ID]
-	alias := strings.ToLower(sourceSpan(q.src, column.QualStart, column.QualEnd))
-	field := sourceSpan(q.src, column.Start, column.End)
+func (q *cypherMultiPathQuery) applyCypherSet(epoch *EpochTx, binding cypherMatchBinding, assignment cypherSetPlan, nodes map[uint64]Record, edges map[cypherRelationshipID]cypherEdgeBinding) error {
+	alias := assignment.alias
 	vertex, nodeBound := binding.vertices[alias]
 	edge, edgeBound := binding.edges[alias]
 	if !nodeBound && !edgeBound {
 		return nil // SET on an optional null binding is a no-op.
 	}
-	value, _, err := q.db.virtualExprValue(q.ctx, q.src, q.doc, assignment.Value, q.bindingRow(binding), q.params, q.legacy)
-	if err != nil {
-		return err
+	var value interface{}
+	if assignment.mode != "remove" {
+		var err error
+		value, _, err = q.db.virtualExprValue(q.ctx, q.src, q.doc, assignment.value, q.bindingRow(binding), q.params, q.legacy)
+		if err != nil {
+			return err
+		}
+		value, _ = publicCypherValue(value)
+		value, err = q.materializeCypherValue(value)
+		if err != nil {
+			return err
+		}
 	}
-	value, _ = publicCypherValue(value)
-	value = materializeSQLJSONValue(value)
+	changes := map[string]interface{}{assignment.field: value}
+	if assignment.mode == "merge_map" || assignment.mode == "replace_map" {
+		object, ok := value.(map[string]interface{})
+		if !ok {
+			return fmt.Errorf("SET %s expects a property map", alias)
+		}
+		if err := q.chargeWork(len(object)); err != nil {
+			return err
+		}
+		changes = object
+	}
 	if nodeBound {
-		if strings.EqualFold(field, "id") {
-			return fmt.Errorf("SET cannot update the graph record id")
+		node := binding.nodes[alias]
+		collection, err := q.db.GetCollection(q.graphOwnerName(node))
+		if err != nil {
+			return err
+		}
+		fields := make(map[string]interface{}, len(vertex.Metadata)+len(changes))
+		if assignment.mode != "replace_map" {
+			maps.Copy(fields, vertex.Metadata)
 		}
 		var vector []float32
-		var delta map[string]interface{}
-		if q.db.mergeUsesVectorColumn(collection, field) {
-			vector, err = mergeVectorAssignment(value, collection.Dimension())
-			if err != nil {
-				return err
+		for field, value := range changes {
+			if strings.EqualFold(field, "id") {
+				return fmt.Errorf("SET cannot update the graph record id")
 			}
+			if q.db.mergeUsesVectorColumn(collection, field) {
+				vector, err = mergeVectorAssignment(value, collection.Dimension())
+				if err != nil {
+					return err
+				}
+				continue
+			}
+			if value == nil {
+				delete(fields, field)
+			} else {
+				fields[field] = value
+			}
+		}
+		if err := epoch.replaceProperties(q.ctx, collection.name, vertex.ID, vector, fields, vertex.Version); err != nil {
+			return err
+		}
+		if vector != nil {
 			vertex.Vector = vector
+		}
+		vertex.Metadata = fields
+		nodes[node] = vertex
+		return nil
+	}
+	fields := make(map[string]interface{}, len(edge.properties)+len(changes))
+	if assignment.mode != "replace_map" {
+		maps.Copy(fields, edge.properties)
+	}
+	for field, value := range changes {
+		switch strings.ToLower(field) {
+		case "source_id", "target_id", "edge_type", "edge_weight":
+			return fmt.Errorf("SET cannot update relationship identity or synthetic fields")
+		case "weight":
+			weight, ok := toFloat(value)
+			if !ok {
+				return fmt.Errorf("relationship weight must be numeric")
+			}
+			edge.weight = float32(weight)
+		}
+		if value == nil {
+			delete(fields, field)
 		} else {
-			delta = map[string]interface{}{field: value}
-			fields := make(map[string]interface{}, len(vertex.Metadata)+1)
-			maps.Copy(fields, vertex.Metadata)
 			fields[field] = value
-			vertex.Metadata = fields
 		}
-		if vertex.Version == 0 {
-			err = epoch.Update(q.ctx, collection.name, vertex.ID, vector, delta)
-		} else {
-			err = epoch.UpdateIfVersion(q.ctx, collection.name, vertex.ID, vector, delta, vertex.Version)
-		}
-		if err == nil {
-			nodes[binding.nodes[alias]] = vertex
-		}
-		return err
 	}
-	switch strings.ToLower(field) {
-	case "source_id", "target_id", "edge_type", "edge_weight":
-		return fmt.Errorf("SET cannot update relationship identity or synthetic fields")
-	case "weight":
-		weight, ok := toFloat(value)
-		if !ok {
-			return fmt.Errorf("relationship weight must be numeric")
-		}
-		edge.weight = float32(weight)
-	}
-	fields := make(map[string]interface{}, len(edge.properties)+1)
-	maps.Copy(fields, edge.properties)
-	fields[field] = value
 	encoded, err := apexjson.Marshal(fields)
 	if err != nil {
 		return err
 	}
-	if err := epoch.expectCypherRelationship(collection.name, edge.from, edge.target, edge.kind); err != nil {
+	owner := q.graphOwnerName(edge.from)
+	if err := epoch.expectCypherRelationship(owner, edge.from, edge.target, edge.kind); err != nil {
 		return err
 	}
-	if err := epoch.RemoveGraphEdge(collection.name, edge.from, edge.target, edge.kind); err != nil {
+	if err := epoch.RemoveGraphEdge(owner, edge.from, edge.target, edge.kind); err != nil {
 		return err
 	}
-	if err := epoch.AddGraphEdgeWithPropertiesJSON(collection.name, edge.from, edge.target, edge.weight, edge.kind, encoded); err != nil {
+	if err := epoch.AddGraphEdgeWithPropertiesJSON(owner, edge.from, edge.target, edge.weight, edge.kind, encoded); err != nil {
 		return err
 	}
 	edge.properties = fields

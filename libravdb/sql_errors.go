@@ -11,16 +11,17 @@ import (
 // human-readable message remains available through Error and is intentionally
 // kept separate from this machine-readable classification.
 const (
-	SQLErrorSyntax                 = "sql.syntax_error"
-	SQLErrorUnsupported            = "sql.unsupported_feature"
-	SQLErrorUnsupportedTemporalAgg = "sql.unsupported_temporal_aggregate"
-	SQLErrorUndefinedTable         = "sql.undefined_table"
-	SQLErrorUndefinedColumn        = "sql.undefined_column"
-	SQLErrorInvalidParameter       = "sql.invalid_parameter"
-	SQLErrorProgramLimitExceeded   = "sql.program_limit_exceeded"
-	SQLErrorStorage                = "sql.storage_error"
-	SQLErrorSerialization          = "sql.serialization_failure"
-	SQLErrorIntegrity              = "sql.integrity_violation"
+	SQLErrorSyntax                  = "sql.syntax_error"
+	SQLErrorUnsupported             = "sql.unsupported_feature"
+	SQLErrorUnsupportedTemporalAgg  = "sql.unsupported_temporal_aggregate"
+	SQLErrorUndefinedTable          = "sql.undefined_table"
+	SQLErrorUndefinedColumn         = "sql.undefined_column"
+	SQLErrorInvalidParameter        = "sql.invalid_parameter"
+	SQLErrorProgramLimitExceeded    = "sql.program_limit_exceeded"
+	SQLErrorStorage                 = "sql.storage_error"
+	SQLErrorSerialization           = "sql.serialization_failure"
+	SQLErrorHistoricalGraphIdentity = "sql.historical_graph_identity"
+	SQLErrorIntegrity               = "sql.integrity_violation"
 )
 
 // SQLError is the additive, structured error returned by Database.Query and
@@ -73,6 +74,12 @@ func normalizeSQLError(err error) error {
 	var structured *SQLError
 	if errors.As(err, &structured) {
 		return err
+	}
+	if errors.Is(err, ErrHistoricalGraphIdentity) {
+		return newSQLError(SQLErrorHistoricalGraphIdentity, "55000", err)
+	}
+	if errors.Is(err, ErrEpochSnapshotMismatch) {
+		return newSQLError(SQLErrorInvalidParameter, "22023", err)
 	}
 	if errors.Is(err, ErrGraphWriteConflict) || errors.Is(err, ErrVersionConflict) {
 		return newSQLError(SQLErrorSerialization, "40001", err)

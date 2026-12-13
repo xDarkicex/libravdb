@@ -8,7 +8,7 @@ and Graphiti-style entity and relationship management.
 This document is the authoritative reference for LibraVDB's Cypher-style
 syntax. It describes the implemented surface; it is not a claim of complete
 openCypher, GQL, or Neo4j compatibility. SQL and PostgreSQL compatibility are
-described separately in [Supported SQL](sql-supported.md).
+described separately in [Supported SQL](sql-supported.md). The [SQL and native Cypher parity matrix](sql-cypher-parity.md) tracks mixed read and write shapes and their runtime boundaries.
 
 ## Execution model
 
@@ -152,9 +152,10 @@ queries where the pattern is the primary source relation.
 ### Grouped MATCH (opt-in)
 
 Open the database with `libravdb.WithCypherMultiPathMatch(maxWork)` and a
-positive work budget. Lexer v0.1.16 is the minimum version for the full
-grouped surface, including Stage 4 collection expressions and write clauses.
-Lexer v0.1.15 supports the Stage 3 subset; v0.1.14 supports Stage 2.
+positive work budget. Lexer v0.1.17 is the minimum version for the full
+grouped surface, including Stage 4 collection expressions/write clauses and
+Stage 5 mixed SQL/Cypher graph subqueries. Lexer v0.1.16 supports Stage 4;
+v0.1.15 supports Stage 3; v0.1.14 supports Stage 2.
 
 ```cypher
 MATCH (a:Person)-[:FOLLOWS]->(b), (b)-[:FOLLOWS]->(c)
@@ -204,8 +205,10 @@ Grouped reads can traverse collections in the same SQL graph namespace and
 read sharded records. `QueryAtLSN` uses the retained record and relationship
 snapshot. It reports an error if storage cannot resolve an older incarnation's
 graph identity, such as a record ID deleted and recreated with a new node ID.
-Graph names and labels use the current graph catalog. Grouped write prefixes
-use the selected graph collection.
+Graph names and labels use the current graph catalog. With the Stage 5
+lexer, native MATCH also accepts `AS OF LSN` and `AS OF TIMESTAMP`.
+Grouped writes use the collection of each bound record or relationship in
+the shared SQL graph namespace, including sharded collections.
 
 Grouped `MERGE` buffers its full read prefix before writing. `ON CREATE` and
 `ON MATCH` choose a branch for the whole pattern. Grouped `SET`, `DELETE`, and
@@ -226,7 +229,8 @@ memory. `EXPLAIN` describes each grouped clause and traversal. `EXPLAIN ANALYZE`
 reports per-stage graph work for reads. Plain `EXPLAIN` also accepts grouped
 `MERGE`.
 
-The collection expressions and write clauses require lexer v0.1.16.
+The collection expressions, write clauses, and mixed SQL/Cypher graph
+subqueries require lexer v0.1.17.
 
 ### SQL `JOIN MATCH` and `OPTIONAL MATCH`
 
@@ -559,9 +563,9 @@ DETACH DELETE person;
 ```
 
 Relationship deletion leaves both endpoint records intact. A failed delete
-does not partially mutate the graph or record state. The current native
-Cypher delete surface accepts one matched graph pattern per statement; ordinary
-relational `DELETE FROM ...` remains available for SQL tables.
+rolls back the statement. Native `DELETE` and `DETACH DELETE` accept grouped
+bindings when the grouped execution option is enabled. Relational
+`DELETE FROM ...` remains available for SQL tables.
 
 ## Common-neighbor and semijoin queries
 
@@ -610,8 +614,7 @@ Graph queries executed inside an epoch transaction see the transaction's
 record and graph overlay. Record and graph mutations performed through the
 same supported transaction path are published together after durable commit.
 
-Historical graph reads are expressed through the SQL/PGQ relation form, where
-the source relation carries the snapshot clause:
+The SQL/PGQ relation form places the snapshot clause on the source relation:
 
 ```sql
 SELECT source.id, target.id
@@ -622,14 +625,14 @@ JOIN MATCH (source)-[:FOLLOWS]->(target);
 `AS OF TIMESTAMP` is also supported. The graph traversal, record predicates,
 vector projections, aggregates, CTEs, and semijoins in the statement use the
 same resolved snapshot when the query shape supports historical execution.
-Exact LSN reads are preferred when several independent reads must observe one
-commit boundary.
+Mixed statements and native `MATCH ... AS OF` use one snapshot for the
+statement. Exact LSN reads let several independent statements observe the
+same commit boundary.
 
 ## Explain and observability
 
-`EXPLAIN ANALYZE` is supported for graph queries. Plain `EXPLAIN` is not a
-supported execution form; use `EXPLAIN ANALYZE` when query-local measurements
-are required.
+Grouped and mixed graph queries support plain `EXPLAIN`. Use
+`EXPLAIN ANALYZE` for query-local work and row counts on supported reads.
 
 ```sql
 EXPLAIN ANALYZE
@@ -663,12 +666,13 @@ The following boundaries are deliberate:
 
 - The implementation is a focused Cypher-style surface, not complete
   openCypher or GQL.
-- Native top-level graph statements start with `MATCH` and require `RETURN`,
-  `DELETE`, or `DETACH DELETE`; `MERGE` is the separate top-level upsert form.
-- `OPTIONAL MATCH` is supported in the SQL `FROM ... OPTIONAL MATCH` form;
-  standalone top-level `OPTIONAL MATCH` is not a separate entry statement.
-- General arbitrary clause reordering, such as `MATCH ... MERGE ...`, is not
-  implied by standalone `MATCH` and standalone `MERGE` support.
+- Native read pipelines start with `MATCH`, `OPTIONAL MATCH`, or `UNWIND`.
+  `CREATE` and `MERGE` can also start a mutation statement. See the
+  [parity matrix](sql-cypher-parity.md) for supported mutation sequences.
+- SQL `FROM ... OPTIONAL MATCH` and native grouped `OPTIONAL MATCH`
+  preserve the input row when the clause has no match.
+- Grouped writes accept a read prefix and operate inside one statement
+  savepoint. Read stages after a write clause require separate statements.
 - SQL `DELETE FROM` and SQL `INSERT INTO GRAPH_EDGES` remain the SQL mutation
   forms; native graph deletion uses `MATCH ... DELETE` or `DETACH DELETE`.
 - Relationship type names are registered graph kinds and are not arbitrary

@@ -4,11 +4,14 @@ import (
 	"context"
 	"database/sql"
 	"net"
+	"os"
 	"strings"
 	"testing"
+	"time"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
 	apexjson "github.com/xDarkicex/apexJSON/v2"
+	"github.com/xDarkicex/lexer/parser"
 	"github.com/xDarkicex/libravdb/libravdb"
 )
 
@@ -484,5 +487,66 @@ RETURN [(a)-[:PGWIRE_CYPHER_REL]->(b) | b.id] AS friends`)
 	}
 	if !strings.Contains(string(friends), "bob") || !strings.Contains(string(friends), "carol") {
 		t.Fatalf("pattern comprehension JSON=%q", friends)
+	}
+}
+
+func TestPGWireSQLGraphParitySnapshotParameters(t *testing.T) {
+	if _, ok := any(&parser.QueryDoc{}).(interface {
+		GraphSubquery(parser.NodeRef) (string, parser.NodeRef)
+	}); !ok {
+		if os.Getenv("LIBRAVDB_REQUIRE_STAGE5_LEXER") == "1" {
+			t.Fatal("the paired lexer must expose Stage 5 graph subquery metadata")
+		}
+		t.Skip("requires the lexer with relational MATCH and graph subquery blocks")
+	}
+	ctx := context.Background()
+	db, err := libravdb.Open(libravdb.WithStoragePath(t.TempDir()+"/mixed.libravdb"), libravdb.WithCypherMultiPathMatch(10000))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, query := range []string{
+		"CREATE GRAPH TABLE docs (id TEXT PRIMARY KEY, pk TEXT, vec VECTOR(2), tenant TEXT, kind TEXT)",
+		"CREATE EDGE TYPE PGWIRE_PARITY_LINK",
+		"INSERT INTO docs (id,pk,vec,tenant,kind) VALUES ('a','a','[1,0]','local','anchor'), ('b','b','[1,0]','local','invoice')",
+		"INSERT INTO GRAPH_EDGES VALUES ('a','PGWIRE_PARITY_LINK','b')",
+	} {
+		if _, err := db.Query(ctx, query); err != nil {
+			t.Fatalf("%s: %v", query, err)
+		}
+	}
+	lsn, err := db.LatestCommitLSN(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := db.SnapshotAtLSN(ctx, lsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snapshot.Close()
+	if _, err := db.Query(ctx, "UPDATE docs SET vec = '[0,1]', kind = 'updated' WHERE pk = 'b'"); err != nil {
+		t.Fatal(err)
+	}
+	srv := startTestServer(t, db)
+	defer srv.Close()
+	client, err := sql.Open("pgx", "postgres://test:test@"+srv.Addr()+"/test?sslmode=disable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	var anchor, target string
+	query := `WITH recent AS (SELECT pk, vec FROM docs AS OF LSN $1 WHERE tenant = $2)
+		MATCH (n {id:recent.pk})-[:PGWIRE_PARITY_LINK*1..2]->(m)
+		WHERE vector_distance(m.vec,recent.vec) < 0.3
+		RETURN recent.pk, m.id ORDER BY m.id LIMIT 50`
+	if err := client.QueryRowContext(ctx, query, int64(lsn), "local").Scan(&anchor, &target); err != nil || anchor != "a" || target != "b" {
+		t.Fatalf("mixed vector and graph snapshot: (%s, %s), %v", anchor, target, err)
+	}
+	query = `SELECT d.pk FROM docs d AS OF TIMESTAMP $1
+		WHERE EXISTS { MATCH (d)-[:PGWIRE_PARITY_LINK*1..2]->(m)
+		WHERE m.tenant = d.tenant AND m.kind = 'invoice' }`
+	if err := client.QueryRowContext(ctx, query, snapshot.Timestamp.Format(time.RFC3339Nano)).Scan(&anchor); err != nil || anchor != "a" {
+		t.Fatalf("graph subquery snapshot: (%s), %v", anchor, err)
 	}
 }

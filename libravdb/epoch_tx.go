@@ -393,7 +393,11 @@ func (e *EpochTx) LookupNodeID(ctx context.Context, collection, id string) (uint
 	if !visible {
 		return 0, fmt.Errorf("%w: %s", ErrRecordNotFound, id)
 	}
-	return e.db.GetNodeID(ctx, collection, id)
+	owner, err := e.db.GetCollection(collection)
+	if err != nil {
+		return 0, err
+	}
+	return owner.LookupNodeID(ctx, id)
 }
 
 // RegisterVertexLabel stages a label assignment in the same WAL transaction
@@ -440,6 +444,11 @@ func (e *EpochTx) ResolveNodeID(ctx context.Context, nodeID uint64) (string, str
 	if err != nil {
 		return "", "", err
 	}
+	if parent, _, shard := parseShardName(collection); shard {
+		if _, err := e.db.GetCollection(parent); err == nil {
+			collection = parent
+		}
+	}
 	visible, err := e.recordVisible(ctx, collection, id)
 	if err != nil {
 		return "", "", err
@@ -479,6 +488,26 @@ func (e *EpochTx) UpdateIfVersion(ctx context.Context, collection, id string, ve
 	}
 	epochCtx := e.Context(ctx)
 	if err := tx.UpdateIfVersion(epochCtx, collection, id, vector, metadata, expectedVersion); err != nil {
+		return err
+	}
+	e.mu.Lock()
+	e.generation++
+	e.mu.Unlock()
+	return nil
+}
+
+// replaceProperties stages a complete property image with the same optimistic
+// version checks and constraints as a delta update.
+func (e *EpochTx) replaceProperties(ctx context.Context, collection, id string, vector []float32, metadata map[string]interface{}, version uint64) error {
+	tx, err := e.RecordTx()
+	if err != nil {
+		return err
+	}
+	record, ok := tx.(*transaction)
+	if !ok {
+		return ErrTxEngineUnsupported
+	}
+	if err := record.stageUpdate(e.Context(ctx), collection, id, vector, metadata, version, version != 0, true); err != nil {
 		return err
 	}
 	e.mu.Lock()
@@ -765,7 +794,15 @@ func (e *EpochTx) listRecords(ctx context.Context, collection string, charge fun
 		switch op.kind {
 		case txMutationDelete:
 			delete(byID, op.id)
-		case txMutationInsert, txMutationUpdate, txMutationUpsert:
+		case txMutationUpdate:
+			if current, ok := byID[op.id]; ok {
+				if op.vector != nil {
+					current.Vector = cloneVector(op.vector)
+				}
+				current.Metadata = op.updatedMetadata(current.Metadata)
+				byID[op.id] = current
+			}
+		case txMutationInsert, txMutationUpsert:
 			if _, exists := byID[op.id]; !exists {
 				order = append(order, op.id)
 			}
@@ -1021,6 +1058,25 @@ func (e *EpochTx) Commit(ctx context.Context) error {
 	edgeChecks := append([]storage.TxOperation(nil), e.graphEdgeChecks...)
 	e.mu.Unlock()
 
+	// The record transaction reserves committed IDs using physical shard
+	// names. The epoch exposes provisional IDs under logical collection names.
+	routedProvisional := make(map[string]uint64, len(provisionalCopy))
+	for key, id := range provisionalCopy {
+		parts := splitCompositeKey(key)
+		if len(parts) != 2 {
+			continue
+		}
+		collection, err := e.db.GetCollection(parts[0])
+		if err != nil {
+			return err
+		}
+		if collection.shards != nil {
+			physical := collection.getShard(parts[1]).name
+			routedProvisional[physical+"\x00"+parts[1]] = id
+		} else {
+			routedProvisional[key] = id
+		}
+	}
 	labelOps, err := e.stageGraphLabelOps(labels, recordTx.ops)
 	if err != nil {
 		return err
@@ -1035,7 +1091,7 @@ func (e *EpochTx) Commit(ctx context.Context) error {
 			// provisionalCopy maps compositeKey → provisionalID.
 			// reservedIDs maps compositeKey → committedID.
 			for compositeKey, committedID := range reservedIDs {
-				if provisionalID, ok := provisionalCopy[compositeKey]; ok {
+				if provisionalID, ok := routedProvisional[compositeKey]; ok {
 					remap[provisionalID] = committedID
 				}
 			}

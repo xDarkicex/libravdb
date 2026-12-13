@@ -126,7 +126,11 @@ func (db *Database) executeGroupedMergeInEpoch(ctx context.Context, src []byte, 
 			}
 			prefix := make(map[string]mergePrefixBinding, len(binding.vertices))
 			for alias, record := range binding.vertices {
-				prefix[alias] = mergePrefixBinding{collection: collection, record: record}
+				owner, err := db.GetCollection(q.graphOwnerName(binding.nodes[alias]))
+				if err != nil {
+					return nil, err
+				}
+				prefix[alias] = mergePrefixBinding{collection: owner, record: record}
 			}
 			out, err := db.mergeWithPrefixBindings(q.ctx, src, doc, stmt, epoch, params, legacy, prefix, &binding)
 			if err != nil {
@@ -654,7 +658,7 @@ func (db *Database) mergeWithPrefixBindings(ctx context.Context, src []byte, doc
 	}
 	if grouped != nil {
 		for alias, edge := range grouped.edges {
-			owner := groupedCypherQuery(ctx).collectionName
+			owner := groupedCypherQuery(ctx).graphOwnerName(edge.from)
 			if state := edgesByAlias[alias]; state != nil {
 				if state.from != edge.from || state.target != edge.target || state.kind != edge.kind {
 					return nil, fmt.Errorf("MERGE relationship %q does not match its preceding MATCH binding", alias)

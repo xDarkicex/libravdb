@@ -277,6 +277,8 @@ github.com/xDarkicex/lexer v0.1.15 h1:rrXvo5Fp1KMVug8ims+g1jz5p3tgZk+7WcMb2YyVgs
 github.com/xDarkicex/lexer v0.1.15/go.mod h1:qCiyjrL4pD0LFBduHw9l7mmuZk10ERpdgOXdO+50dCc=
 github.com/xDarkicex/lexer v0.1.16 h1:595lrQpw3WsiSJEPMBWHUuboX+fST2PVpGIE7F3khGg=
 github.com/xDarkicex/lexer v0.1.16/go.mod h1:qCiyjrL4pD0LFBduHw9l7mmuZk10ERpdgOXdO+50dCc=
+github.com/xDarkicex/lexer v0.1.17 h1:K6rbgCA9lsxKsTb2wD3YZSALRvBdetdVbUWBwDt41tU=
+github.com/xDarkicex/lexer v0.1.17/go.mod h1:qCiyjrL4pD0LFBduHw9l7mmuZk10ERpdgOXdO+50dCc=
 github.com/xDarkicex/memory v1.2.9 h1:qFCugJbwf47bA/gcua5AfscR+6950qeipefjkljDtUw=
 github.com/xDarkicex/memory v1.2.9/go.mod h1:ucTTiUZMrWXY/nDFkyLMlQ7BnO3qCmG2P2BMJKOSdGc=
 github.com/yuin/goldmark v1.1.25/go.mod h1:3hX8gzYuyVAZsxl0MRgGTJEmQBFcNTphYh9decYSb74=

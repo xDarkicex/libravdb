@@ -154,6 +154,14 @@ type txMutation struct {
 	expectedVersion    uint64
 	kind               txMutationKind
 	hasExpectedVersion bool
+	replaceMetadata    bool
+}
+
+func (op txMutation) updatedMetadata(base map[string]interface{}) map[string]interface{} {
+	if op.replaceMetadata {
+		return cloneMetadata(op.metadata)
+	}
+	return mergeMetadata(base, op.metadata)
 }
 
 type transaction struct {
@@ -488,7 +496,7 @@ func (tx *transaction) currentRecord(ctx context.Context, collection, id string)
 				if op.vector != nil {
 					rec.Vector = cloneVector(op.vector)
 				}
-				rec.Metadata = mergeMetadata(rec.Metadata, op.metadata)
+				rec.Metadata = op.updatedMetadata(rec.Metadata)
 			}
 		case txMutationRename:
 			if op.oldID == id {
@@ -550,16 +558,7 @@ func (tx *transaction) visibleRecords(ctx context.Context, collection string) ([
 			if op.vector != nil {
 				current.Vector = cloneVector(op.vector)
 			}
-			if op.metadata != nil {
-				merged := cloneMetadata(current.Metadata)
-				if merged == nil {
-					merged = make(map[string]interface{}, len(op.metadata))
-				}
-				for key, value := range op.metadata {
-					merged[key] = value
-				}
-				current.Metadata = merged
-			}
+			current.Metadata = op.updatedMetadata(current.Metadata)
 			byID[op.id] = current
 		case txMutationRename:
 			delete(byID, op.oldID)
@@ -584,6 +583,10 @@ func (tx *transaction) UpdateIfVersion(ctx context.Context, collection, id strin
 }
 
 func (tx *transaction) update(ctx context.Context, collection, id string, vector []float32, metadata map[string]interface{}, expectedVersion uint64, hasExpectedVersion bool) error {
+	return tx.stageUpdate(ctx, collection, id, vector, metadata, expectedVersion, hasExpectedVersion, false)
+}
+
+func (tx *transaction) stageUpdate(ctx context.Context, collection, id string, vector []float32, metadata map[string]interface{}, expectedVersion uint64, hasExpectedVersion, replaceMetadata bool) error {
 	ctx = withTransactionContext(ctx, tx)
 	if err := tx.validateStage(ctx, collection, id, vector, false); err != nil {
 		return err
@@ -596,13 +599,8 @@ func (tx *transaction) update(ctx context.Context, collection, id string, vector
 	if err != nil {
 		return err
 	}
-	merged := cloneMetadata(existing.Metadata)
-	for k, v := range metadata {
-		if merged == nil {
-			merged = make(map[string]interface{})
-		}
-		merged[k] = cloneMetadataValue(v)
-	}
+	merged := txMutation{metadata: metadata, replaceMetadata: replaceMetadata}.updatedMetadata(existing.Metadata)
+
 	if err := coll.validateNotNullConstraints(merged); err != nil {
 		return err
 	}
@@ -629,6 +627,7 @@ func (tx *transaction) update(ctx context.Context, collection, id string, vector
 		id:                 id,
 		vector:             cloneVector(vector),
 		metadata:           preparedDelta,
+		replaceMetadata:    replaceMetadata,
 		hasExpectedVersion: hasExpectedVersion,
 		expectedVersion:    expectedVersion,
 	}); err != nil {
@@ -924,16 +923,7 @@ func (tx *transaction) ListByMetadata(ctx context.Context, collection, field str
 			if op.vector != nil {
 				updated.Vector = cloneVector(op.vector)
 			}
-			if op.metadata != nil {
-				merged := cloneMetadata(current.Metadata)
-				if merged == nil {
-					merged = make(map[string]interface{}, len(op.metadata))
-				}
-				for k, v := range op.metadata {
-					merged[k] = v
-				}
-				updated.Metadata = merged
-			}
+			updated.Metadata = op.updatedMetadata(current.Metadata)
 			working[op.id] = updated
 		case txMutationDelete:
 			delete(working, op.id)
@@ -1835,18 +1825,7 @@ func (s *flatTxCollectionState) apply(ctx context.Context, collection *Collectio
 		if op.vector != nil {
 			updated.Vector = cloneVector(op.vector)
 		}
-		if op.metadata == nil {
-			updated.Metadata = cloneMetadata(entry.current.Metadata)
-		} else {
-			merged := cloneMetadata(entry.current.Metadata)
-			if merged == nil {
-				merged = make(map[string]interface{}, len(op.metadata))
-			}
-			for k, v := range op.metadata {
-				merged[k] = v
-			}
-			updated.Metadata = merged
-		}
+		updated.Metadata = op.updatedMetadata(entry.current.Metadata)
 		entry.current = updated
 	case txMutationDelete:
 		if entry.current == nil {
@@ -1994,18 +1973,7 @@ func (s *txCommitState) apply(ctx context.Context, ops []txMutation) error {
 			if op.vector != nil {
 				updated.Vector = cloneVector(op.vector)
 			}
-			if op.metadata == nil {
-				updated.Metadata = cloneMetadata(current.Metadata)
-			} else {
-				merged := cloneMetadata(current.Metadata)
-				if merged == nil {
-					merged = make(map[string]interface{}, len(op.metadata))
-				}
-				for k, v := range op.metadata {
-					merged[k] = v
-				}
-				updated.Metadata = merged
-			}
+			updated.Metadata = op.updatedMetadata(current.Metadata)
 			state.working[op.id] = updated
 		case txMutationDelete:
 			if _, exists := state.working[op.id]; !exists {

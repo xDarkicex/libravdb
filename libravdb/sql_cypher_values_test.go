@@ -216,3 +216,23 @@ func BenchmarkSQLCypherValuePipeline(b *testing.B) {
 		})
 	}
 }
+
+func TestSQLReleasedLexerStage4Capability(t *testing.T) {
+	var doc parser.QueryDoc
+	query := "UNWIND [1,2] AS value WITH value MATCH (n) SET n.note = value RETURN value"
+	if err := parser.Parse([]byte(query), &doc); err != nil {
+		t.Fatalf("the released lexer must parse Stage 4 grammar: %v", err)
+	}
+	expressions, hasExpressions := any(&doc).(cypherExpressionSource)
+	writes, hasWrites := any(&doc).(interface {
+		CypherPipelineWrite(int32) (int32, int32, []parser.NodeRef, bool)
+	})
+	if !hasExpressions || !hasWrites || len(doc.WithClauses) < 2 || len(doc.SelectStmts) == 0 {
+		t.Fatal("the released lexer must expose Stage 4 write and UNWIND metadata")
+	}
+	expr, alias := expressions.CypherUnwind(0)
+	_, count, _, _ := writes.CypherPipelineWrite(doc.SelectStmts[0].ID)
+	if expr.Kind == parser.NodeKindUnknown || alias.Kind != parser.NodeKindIdentifier || count != 1 {
+		t.Fatalf("Stage 4 metadata missing: expr=%v alias=%v assignments=%d", expr, alias, count)
+	}
+}

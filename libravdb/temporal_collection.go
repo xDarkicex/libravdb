@@ -17,7 +17,11 @@ func (c *Collection) GetAtLSN(ctx context.Context, id string, snapshotLSN uint64
 	if !ok {
 		return nil, fmt.Errorf("storage engine does not support temporal reads")
 	}
-	tr, err := te.GetRecordAtLSN(c.name, id, snapshotLSN)
+	physical := c.name
+	if c.shards != nil {
+		physical = c.getShard(id).name
+	}
+	tr, err := te.GetRecordAtLSN(physical, id, snapshotLSN)
 	if err != nil {
 		return nil, err
 	}

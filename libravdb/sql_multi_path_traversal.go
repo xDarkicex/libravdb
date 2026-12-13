@@ -129,7 +129,11 @@ func (q *cypherMultiPathQuery) matchShortestPath(stageIndex, pathIndex int, used
 	if start, bound := q.binding.nodes[path.vertices[0].alias]; bound {
 		return q.searchShortestFrom(stageIndex, pathIndex, start, used)
 	}
-	for _, start := range q.startingNodes(path.vertices[0]) {
+	starts, err := q.startingNodes(path.vertices[0])
+	if err != nil {
+		return err
+	}
+	for _, start := range starts {
 		if err := q.searchShortestFrom(stageIndex, pathIndex, start, used); err != nil {
 			return err
 		}
@@ -257,8 +261,8 @@ func (q *cypherMultiPathQuery) searchShortestFrom(stageIndex, pathIndex int, sta
 	path := &q.stages[stageIndex].paths[pathIndex]
 	startVertex, endVertex := path.vertices[0], path.vertices[1]
 	startRecord := q.records[start]
-	if !q.matchesLabels(start, startVertex.labels) || !mergeRecordMatches(&startRecord, startVertex.properties) {
-		return nil
+	if passes, err := q.matchesVertex(start, startRecord, startVertex); err != nil || !passes {
+		return err
 	}
 	if startVertex.alias != "" {
 		if _, bound := q.binding.nodes[startVertex.alias]; !bound {
@@ -272,9 +276,14 @@ func (q *cypherMultiPathQuery) searchShortestFrom(stageIndex, pathIndex int, sta
 	band := edge.traversal
 	relationship, relationshipBound := q.binding.edges[edge.alias]
 	end, endBound := q.binding.nodes[endVertex.alias]
-	if (endBound && end == start || !endBound && band.Min != 0) &&
-		q.matchesLabels(start, endVertex.labels) && mergeRecordMatches(&startRecord, endVertex.properties) {
-		return fmt.Errorf("%w: shortestPath cannot use the same node as both endpoints", catalog.ErrMultiPathSourceUnsupported)
+	if endBound && end == start || !endBound && band.Min != 0 {
+		passes, err := q.matchesVertex(start, startRecord, endVertex)
+		if err != nil {
+			return err
+		}
+		if passes {
+			return fmt.Errorf("%w: shortestPath cannot use the same node as both endpoints", catalog.ErrMultiPathSourceUnsupported)
+		}
 	}
 
 	// Legacy shortestPath selects one route per endpoint pair. The visited
@@ -286,7 +295,11 @@ func (q *cypherMultiPathQuery) searchShortestFrom(stageIndex, pathIndex int, sta
 		step := steps[i]
 		if step.depth >= band.Min && (!endBound || end == step.node) {
 			record := q.records[step.node]
-			if q.matchesLabels(step.node, endVertex.labels) && mergeRecordMatches(&record, endVertex.properties) {
+			passes, err := q.matchesVertex(step.node, record, endVertex)
+			if err != nil {
+				return err
+			}
+			if passes {
 				if err := q.emitShortestPath(stageIndex, pathIndex, endVertex.alias, endBound, steps, i, used); err != nil || endBound {
 					return err
 				}

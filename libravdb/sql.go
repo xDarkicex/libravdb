@@ -131,6 +131,12 @@ func (db *Database) queryWithBoundParamsAndConfigInternal(ctx context.Context, s
 	if doc.Explain {
 		return db.executeSQLExplain(ctx, src, doc, boundParams, legacyParams, sessionConfig, tracker)
 	}
+	if root := rootSelectIndex(doc); root >= 0 && root < len(doc.SelectStmts) {
+		stmt := &doc.SelectStmts[root]
+		if isMixedGraphRead(doc, stmt) {
+			return db.executeMixedGraphRead(ctx, src, doc, stmt, boundParams, legacyParams, sessionConfig)
+		}
+	}
 	if len(doc.MergeStmts) > 0 {
 		return db.executeSQLMerge(ctx, src, doc, boundParams, legacyParams)
 	}

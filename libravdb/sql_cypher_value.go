@@ -63,7 +63,7 @@ func cypherFunction(src []byte, doc *parser.QueryDoc, ref parser.NodeRef) (strin
 	}
 	name := strings.ToLower(sourceSpan(src, fn.NameStart, fn.NameEnd))
 	switch name {
-	case "nodes", "relationships", "length", "size", "type", "coalesce", "collect":
+	case "nodes", "relationships", "length", "size", "type", "coalesce", "collect", "range", "keys", "head", "last", "tostring", "tointeger", "tofloat":
 		return name, doc.FunctionArgs[fn.ArgsStart : fn.ArgsStart+fn.ArgsCount]
 	default:
 		return "", nil
@@ -135,6 +135,9 @@ func (e cypherValueEvaluator) evaluate(ref parser.NodeRef, row virtualSQLRow) (i
 				}
 			}
 		}
+	case parser.NodeKindCaseExpr:
+		value, err := e.caseValue(e.doc.CaseExprs[ref.ID], row)
+		return value, true, err
 	case parser.NodeKindInExpr:
 		in := e.doc.InExprs[ref.ID]
 		if !in.HasSubquery {
@@ -167,34 +170,24 @@ func (e cypherValueEvaluator) evaluate(ref parser.NodeRef, row virtualSQLRow) (i
 			value, err := e.logical(op, be, row)
 			return value, true, err
 		}
+		switch lexer.Kind(be.Operator) {
+		case lexer.KindEquals, lexer.KindNotEqual, lexer.KindLessThan, lexer.KindLessEqual,
+			lexer.KindGreaterThan, lexer.KindGreaterEqual, lexer.KindPlus:
+			value, err := e.compareOrAdd(be, row)
+			return value, true, err
+		}
 	}
 	return nil, false, nil
 }
 
 func (e cypherValueEvaluator) logical(op lexer.Kind, be parser.BinaryExpr, row virtualSQLRow) (interface{}, error) {
-	decisive := op == lexer.KindOr
-	unknown := false
-	for _, ref := range [...]parser.NodeRef{be.Left, be.Right} {
-		value, err := e.value(ref, row)
-		if err != nil {
-			return nil, err
-		}
-		if value == nil {
-			unknown = true
-			continue
-		}
-		b, ok := value.(bool)
-		if !ok {
-			return nil, fmt.Errorf("logical operator expects booleans")
-		}
-		if b == decisive {
-			return b, nil
-		}
+	left, err := e.value(be.Left, row)
+	if err != nil {
+		return nil, err
 	}
-	if unknown {
-		return nil, nil
-	}
-	return !decisive, nil
+	return threeValuedLogic(op == lexer.KindAnd, left, func() (interface{}, error) {
+		return e.value(be.Right, row)
+	})
 }
 
 func (e cypherValueEvaluator) function(name string, args []parser.NodeRef, row virtualSQLRow) (interface{}, error) {
@@ -206,6 +199,9 @@ func (e cypherValueEvaluator) function(name string, args []parser.NodeRef, row v
 		}
 		return nil, nil
 	}
+	if name == "range" {
+		return e.rangeValues(args, row)
+	}
 	if len(args) != 1 {
 		return nil, fmt.Errorf("%s() expects one argument", name)
 	}
@@ -214,6 +210,20 @@ func (e cypherValueEvaluator) function(name string, args []parser.NodeRef, row v
 		return nil, err
 	}
 	switch name {
+	case "head", "last":
+		if list, ok := cypherList(value); ok {
+			if list.Len() == 0 {
+				return nil, nil
+			}
+			if name == "head" {
+				return list.Index(0).Interface(), nil
+			}
+			return list.Index(list.Len() - 1).Interface(), nil
+		}
+	case "keys":
+		return e.mapKeys(value)
+	case "tostring", "tointeger", "tofloat":
+		return cypherConvert(name, value)
 	case "size":
 		if s, ok := value.(string); ok {
 			return int64(utf8.RuneCountInString(s)), nil
@@ -273,6 +283,8 @@ func (e cypherValueEvaluator) expression(op string, args []parser.NodeRef, row v
 		return fields, nil
 	case "comprehension":
 		return e.comprehension(args, row)
+	case "starts", "ends", "contains", "regex", "concat":
+		return e.stringOrListOperator(op, args, row)
 	case "in", "not_in":
 		return e.includes(args[0], args[1:], true, op == "not_in", row)
 	case "property", "index", "slice":
@@ -315,9 +327,9 @@ func (e cypherValueEvaluator) includes(needle parser.NodeRef, input []parser.Nod
 				return nil, err
 			}
 		}
-		if value == nil || candidate == nil {
+		if equal, known := cypherEqual(value, candidate); !known {
 			unknown = true
-		} else if sqlValueEqual(value, candidate) {
+		} else if equal {
 			return !negated, nil
 		}
 	}
@@ -603,7 +615,9 @@ func (q *cypherMultiPathQuery) kindName(kind uint8) string {
 }
 
 func (q *cypherMultiPathQuery) bindingRow(binding cypherMatchBinding) virtualSQLRow {
-	return q.db.cypherBindingRowWithKinds(binding, q.vectorName, q.kindNames)
+	row := q.db.cypherBindingRowWithKinds(binding, q.vectorName, q.kindNames)
+	q.annotateMixedGraphRow(&row)
+	return row
 }
 
 func groupedCypherQuery(ctx context.Context) *cypherMultiPathQuery {

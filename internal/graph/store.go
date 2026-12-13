@@ -2332,3 +2332,44 @@ func (g *graphStore) ForEachVertexLabel(fn func(nodeID uint64, label string) boo
 		}
 	}
 }
+
+// ReadOverlay composes the staged changes of transactions over one graph
+// snapshot. A relationship changed through two owners has no defined write
+// order, so fail instead of choosing one of them.
+func (t *Txn) ReadOverlay(peers []*Txn) (*Txn, error) {
+	if len(peers) == 0 {
+		return t, nil
+	}
+	out := &Txn{store: t.store, epochLSN: t.epochLSN, collection: t.collection}
+	owners := make(map[edgeTemporalKey]*Txn)
+	claim := func(tx *Txn, source, target uint64, kind uint8) error {
+		if t.store.isUndirectedKind(kind) && source > target {
+			source, target = target, source
+		}
+		key := edgeTemporalKey{Src: source, Tgt: target, Kind: kind}
+		if previous := owners[key]; previous != nil && previous != tx {
+			return fmt.Errorf("unsupported overlapping relationship changes across graph owners")
+		}
+		owners[key] = tx
+		return nil
+	}
+	for _, tx := range append([]*Txn{t}, peers...) {
+		if tx == nil || tx.closed || tx.store != t.store || tx.epochLSN != t.epochLSN {
+			return nil, fmt.Errorf("incompatible graph transaction overlay")
+		}
+		for _, add := range tx.adds {
+			if err := claim(tx, add.Src, add.Tgt, add.Kind); err != nil {
+				return nil, err
+			}
+		}
+		for _, remove := range tx.removes {
+			if err := claim(tx, remove.Src, remove.Tgt, remove.Kind); err != nil {
+				return nil, err
+			}
+		}
+		out.adds = append(out.adds, tx.adds...)
+		out.removes = append(out.removes, tx.removes...)
+		out.nodeDrops = append(out.nodeDrops, tx.nodeDrops...)
+	}
+	return out, nil
+}

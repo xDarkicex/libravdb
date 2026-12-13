@@ -1464,19 +1464,35 @@ func (e *Engine) GetNodeID(ctx context.Context, collection, id string) (uint64, 
 	return rec.GraphNodeID, nil
 }
 
-// GraphNodeIDForRecordVersion resolves a visible record's retained identity,
-// including a deleted record whose current entry is a tombstone. The ordinal
-// prevents an older incarnation from resolving to a recreated node.
-func (e *Engine) GraphNodeIDForRecordVersion(collection, id string, ordinal uint32) (uint64, error) {
+// GraphNodeIDForRecordVersion resolves the identity of a visible record version.
+// A deletion gap separates incarnations even when storage reuses the ordinal.
+func (e *Engine) GraphNodeIDForRecordVersion(collection, id string, ordinal uint32, snapshot uint64) (uint64, error) {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	col := e.state.Collections[collection]
-	if col != nil && !col.Deleted {
-		if record := col.Records[id]; record != nil && record.Ordinal == ordinal && record.GraphNodeID != 0 {
-			return record.GraphNodeID, nil
-		}
+	if col == nil || col.Deleted {
+		return 0, storage.ErrUnknownGraphNodeID
 	}
-	return 0, storage.ErrUnknownGraphNodeID
+	record := col.Records[id]
+	if record == nil || record.Ordinal != ordinal || record.GraphNodeID == 0 {
+		return 0, storage.ErrUnknownGraphNodeID
+	}
+	begin := record.CreatedLSN
+	versions := col.HistoricalVersions[id]
+	if record.Deleted && len(versions) != 0 && versions[len(versions)-1].BeginLSN == begin {
+		// The last archived version is also represented by the tombstone.
+		versions = versions[:len(versions)-1]
+	}
+	for i := len(versions) - 1; snapshot < begin && i >= 0; i-- {
+		if versions[i].EndLSN != begin {
+			return 0, storage.ErrUnknownGraphNodeID
+		}
+		begin = versions[i].BeginLSN
+	}
+	if snapshot < begin {
+		return 0, storage.ErrUnknownGraphNodeID
+	}
+	return record.GraphNodeID, nil
 }
 
 func metaPageNumber(meta *metaPage) uint64 {
@@ -2662,6 +2678,8 @@ func (e *Engine) applyRecordPutFields(collectionName, id string, ordinal uint32,
 		collection.LiveCount++
 	} else if current.Deleted {
 		current.Deleted = false
+		current.CreatedLSN = lsn
+		current.Version++
 		collection.LiveCount++
 	} else {
 		// Archive the current version as a historical snapshot before
@@ -5851,7 +5869,13 @@ func (e *Engine) commitTx(ctx context.Context, ops []storage.TxOperation, receip
 
 		collection := e.state.Collections[op.Collection]
 		if collection == nil || collection.Deleted {
-			return fmt.Errorf("collection %s not found", op.Collection)
+			// A sharded graph's logical owner is a registered WAL replay
+			// target. Its records live in physical shard collections.
+			graphOwner := op.Type == storage.TxOperationGraphEdgeAdd ||
+				op.Type == storage.TxOperationGraphEdgeRemove || op.Type == storage.TxOperationGraphNodeDrop
+			if !graphOwner || e.graphRecoveryTargets[op.Collection] == nil {
+				return fmt.Errorf("collection %s not found", op.Collection)
+			}
 		}
 
 		lsn := e.nextLSN()

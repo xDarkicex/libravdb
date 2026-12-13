@@ -163,6 +163,12 @@ func resultValue(result *libravdb.SearchResult, name string) (interface{}, bool)
 	}
 	switch name {
 	case "id", "ID":
+		if value, ok := result.Metadata[name]; ok {
+			return value, true
+		}
+		if value, ok := result.Metadata["id"]; ok {
+			return value, true
+		}
 		return result.ID, true
 	case "score", "SCORE":
 		// A collection may legitimately declare metadata named `score`.
@@ -650,16 +656,18 @@ func sendResultsWithFormats(w io.Writer, results *libravdb.SearchResults, column
 }
 
 // buildResultRow constructs a row of string values from a SearchResult.
-// Each element is a *string: nil means SQL NULL. Built-in columns (id, score,
-// version, ordinal) are always non-NULL. Metadata columns map nil or missing
-// values to SQL NULL, preserving the distinction between NULL and empty string.
+// Each element is a *string: nil means SQL NULL. Projected columns can
+// override built-in values. A projected null remains distinct from an empty
+// string or an absent projection.
 func buildResultRow(r *libravdb.SearchResult, columns []ColumnMeta) []*string {
 	vals := make([]*string, len(columns))
 	for i, col := range columns {
 		switch col.Name {
 		case "id", "ID":
-			s := r.ID
-			vals[i] = &s
+			if value, _ := resultValue(r, col.Name); value != nil {
+				s := metadataValueToText(value, col.TypeOID)
+				vals[i] = &s
+			}
 		case "score", "SCORE":
 			value := interface{}(r.Score)
 			builtInScore := true

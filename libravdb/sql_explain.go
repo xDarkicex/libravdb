@@ -27,6 +27,7 @@ type SQLExplainPlan struct {
 	IndexHits           uint64            `json:"index_hits"`
 	ExecutionTimeNanos  uint64            `json:"execution_time_ns"`
 	PlanReused          bool              `json:"plan_reused"`
+	SnapshotLSN         uint64            `json:"snapshot_lsn,omitempty"`
 	Stages              []SQLExplainStage `json:"stages,omitempty"`
 }
 
@@ -39,6 +40,23 @@ func (db *Database) executeSQLExplain(ctx context.Context, src []byte, doc *pars
 	}
 	strategy, anchor, graph := explainGraphShape(src, doc)
 	var stages []SQLExplainStage
+	var snapshot uint64
+	if strategy == "mixed_graph_read" {
+		if db.config.cypherMultiPathWork <= 0 {
+			return nil, catalog.ErrMultiPathSourceUnsupported
+		}
+		if !doc.ExplainAnalyze {
+			epoch, closeRead, err := db.mixedReadEpoch(ctx, src, doc, boundParams)
+			if err != nil {
+				return nil, err
+			}
+			defer closeRead()
+			stages = []SQLExplainStage{{Strategy: "relational_scan"}, {Strategy: "graph_pipeline"}}
+			return sqlExplainResult(SQLExplainPlan{Strategy: strategy, Stages: stages, SnapshotLSN: epoch.SnapshotLSN()}, 0), nil
+		}
+		ctx = context.WithValue(ctx, cypherExplainStagesKey{}, &stages)
+		ctx = context.WithValue(ctx, mixedExplainSnapshotKey{}, &snapshot)
+	}
 	if strategy == "graph_grouped_match" || strategy == "graph_grouped_merge" {
 		if db.config.cypherMultiPathWork <= 0 {
 			return nil, catalog.ErrMultiPathSourceUnsupported
@@ -98,6 +116,7 @@ func (db *Database) executeSQLExplain(ctx context.Context, src []byte, doc *pars
 	plan := SQLExplainPlan{
 		Strategy:            strategy,
 		Stages:              stages,
+		SnapshotLSN:         snapshot,
 		Anchor:              anchor,
 		ActualRows:          actualRows,
 		GraphExpansions:     after.graphExpansions - before.graphExpansions,
@@ -148,6 +167,9 @@ func maxDurationNanos(duration time.Duration) int64 {
 func explainGraphShape(src []byte, doc *parser.QueryDoc) (strategy, anchor string, graph bool) {
 	if doc == nil {
 		return "", "", false
+	}
+	if root := rootSelectIndex(doc); root >= 0 && root < len(doc.SelectStmts) && isMixedGraphRead(doc, &doc.SelectStmts[root]) {
+		return "mixed_graph_read", "", true
 	}
 	if grouped, ok := any(doc).(interface{ HasGroupedMergeMatchPrefix() bool }); ok && grouped.HasGroupedMergeMatchPrefix() && len(doc.MergeStmts) == 1 {
 		return "graph_grouped_merge", "", true

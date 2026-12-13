@@ -263,7 +263,15 @@ func (db *Database) projectCypherReturn(ctx context.Context, src []byte, doc *pa
 	}
 	if len(stmt.OrderTerms) > 0 {
 		var err error
-		out, err = applyCypherOrderTerms(ctx, src, doc, stmt.OrderTerms, out, params, legacy, db)
+		if groupedCypherQuery(ctx) != nil {
+			names, orderErr := cypherReturnOrderNames(src, doc, stmt)
+			if orderErr != nil {
+				return nil, nil, orderErr
+			}
+			out, err = applyGroupedCypherOrderTerms(ctx, src, doc, stmt.OrderTerms, out, params, legacy, db, names...)
+		} else {
+			out, err = applyCypherOrderTerms(ctx, src, doc, stmt.OrderTerms, out, params, legacy, db)
+		}
 		if err != nil {
 			return nil, nil, err
 		}
