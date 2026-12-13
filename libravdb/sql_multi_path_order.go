@@ -72,7 +72,10 @@ func cypherPathPriority(path *cypherMultiPathPlan, bound map[string]cypherMatchA
 	}
 	for _, edge := range path.edges {
 		if edge.quantified {
-			score -= 4
+			score -= 4 + min(edge.traversal.Max, 32)
+			if edge.traversal.Min == 0 {
+				score--
+			}
 		}
 		if bound[edge.alias] != 0 {
 			score += 2
@@ -82,9 +85,71 @@ func cypherPathPriority(path *cypherMultiPathPlan, bound map[string]cypherMatchA
 }
 
 func (b *cypherMatchPlanBuilder) matchConjuncts(ref parser.NodeRef, out []parser.NodeRef) []parser.NodeRef {
-	expr := b.doc.BinaryExprs[ref.ID]
-	if lexer.Kind(expr.Operator) == lexer.KindAnd {
+	if ref.Kind == parser.NodeKindBinaryExpr && lexer.Kind(b.doc.BinaryExprs[ref.ID].Operator) == lexer.KindAnd {
+		expr := b.doc.BinaryExprs[ref.ID]
 		return b.matchConjuncts(expr.Right, b.matchConjuncts(expr.Left, out))
 	}
 	return append(out, ref)
+}
+
+// A literal or bound string equality on id is also a candidate restriction.
+// Keep the original WHERE predicate for OPTIONAL MATCH and comparison semantics.
+func (b *cypherMatchPlanBuilder) applyCypherAnchorFilters(stage *cypherMultiPathStage) {
+	if stage.where.Kind != parser.NodeKindBinaryExpr {
+		return
+	}
+	for _, ref := range b.matchConjuncts(stage.where, nil) {
+		if ref.Kind != parser.NodeKindBinaryExpr {
+			continue
+		}
+		expr := b.doc.BinaryExprs[ref.ID]
+		if lexer.Kind(expr.Operator) != lexer.KindEquals {
+			continue
+		}
+		alias, id, ok := b.cypherAnchorEquality(expr.Left, expr.Right)
+		if !ok {
+			alias, id, ok = b.cypherAnchorEquality(expr.Right, expr.Left)
+		}
+		if !ok {
+			continue
+		}
+		for i := range stage.paths {
+			for j := range stage.paths[i].vertices {
+				vertex := &stage.paths[i].vertices[j]
+				if vertex.alias != alias {
+					continue
+				}
+				if vertex.properties == nil {
+					vertex.properties = make(map[string]interface{}, 1)
+				}
+				if _, constrained := vertex.properties["id"]; !constrained {
+					vertex.properties["id"] = id
+				}
+			}
+		}
+	}
+}
+
+func (b *cypherMatchPlanBuilder) cypherAnchorEquality(key, value parser.NodeRef) (string, string, bool) {
+	if key.Kind != parser.NodeKindIdentifier {
+		return "", "", false
+	}
+	property := b.doc.Identifiers[key.ID]
+	if property.QualEnd <= property.QualStart || !strings.EqualFold(sourceSpan(b.src, property.Start, property.End), "id") {
+		return "", "", false
+	}
+	switch value.Kind {
+	case parser.NodeKindIdentifier:
+		argument := b.doc.Identifiers[value.ID]
+		name := sourceSpan(b.src, argument.Start, argument.End)
+		if argument.QualEnd > argument.QualStart || len(name) == 0 || name[0] != '$' && name[0] != '@' {
+			return "", "", false
+		}
+	case parser.NodeKindString:
+	default:
+		return "", "", false
+	}
+	resolved, _, err := b.db.virtualExprValue(b.ctx, b.src, b.doc, value, virtualSQLRow{}, b.params, b.legacy)
+	id, ok := resolved.(string)
+	return strings.ToLower(sourceSpan(b.src, property.QualStart, property.QualEnd)), id, ok && err == nil
 }

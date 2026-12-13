@@ -148,6 +148,7 @@ const (
 var (
 	ErrMemoryLimitExceeded   = errors.New("memory limit exceeded")
 	ErrUnknownGraphNodeID    = errors.New("unknown graph node ID")
+	ErrGraphWriteConflict    = errors.New("graph relationship changed after the transaction snapshot")
 	ErrTombstonedGraphNodeID = errors.New("tombstoned graph node ID")
 )
 
@@ -160,11 +161,13 @@ type WriteStatsProvider interface {
 type TxOperationType uint8
 
 const (
-	TxOperationPut             TxOperationType = iota // record insert/update
-	TxOperationDelete                                 // record delete
-	TxOperationGraphEdgeAdd                           // graph edge add
-	TxOperationGraphEdgeRemove                        // graph edge remove
-	TxOperationGraphNodeDrop                          // graph node drop (all edges)
+	TxOperationPut              TxOperationType = iota // record insert/update
+	TxOperationDelete                                  // record delete
+	TxOperationGraphEdgeAdd                            // graph edge add
+	TxOperationGraphEdgeRemove                         // graph edge remove
+	TxOperationGraphNodeDrop                           // graph node drop (all edges)
+	TxOperationGraphVertexLabel                        // graph label assignment
+	TxOperationGraphEdgeCheck                          // validate the edge snapshot before writing
 )
 
 // TxOperation represents one row-level or graph mutation in a transactional batch.
@@ -187,6 +190,11 @@ type TxOperation struct {
 	// EdgeProperties is the versioned JSON property envelope attached to the
 	// node-owned edge record. Empty means no arbitrary properties.
 	EdgeProperties []byte
+	// VertexLabel and GraphCollection are used by a graph label assignment.
+	// GraphCollection differs from Collection when the record is sharded.
+	VertexLabel              string
+	GraphCollection          string
+	GraphEdgeExpectedPresent bool
 }
 
 // TransactionalEngine extends Engine with atomic multi-collection commit support.
@@ -297,6 +305,11 @@ type GraphLabelWALWriter interface {
 // GraphRecoveryTarget is implemented by the graph store to replay edge
 // operations during WAL recovery. These methods mutate the in-memory edge
 // table directly — the WAL frames are already committed.
+// GraphEdgeSnapshotReader lets storage validate a relationship under the WAL commit lock.
+type GraphEdgeSnapshotReader interface {
+	GraphEdgeSnapshot(source, target uint64, kind uint8) (bool, float32, []byte, error)
+}
+
 type GraphRecoveryTarget interface {
 	ReplayEdgeAdd(src, tgt uint64, weight float32, kind uint8, properties []byte, commitLSN uint64) error
 	ReplayEdgeRemove(src, tgt uint64, kind uint8, commitLSN uint64) error

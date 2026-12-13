@@ -448,8 +448,11 @@ func (g *graphStore) InboundNeighborsAtLSNWithProperties(nodeID uint64, snapshot
 			seen[key] = true
 			continue
 		}
-		if _, visible := visibleEdgeVersion(state, snapshotLSN); visible {
-			result = append(result, oriented.view)
+		if version, visible := visibleEdgeVersion(state, snapshotLSN); visible {
+			view := oriented.view
+			view.Edge.Weight = version.Weight
+			view.Properties = append([]byte(nil), version.Properties...)
+			result = append(result, view)
 			seen[key] = true
 		}
 	}
@@ -1253,6 +1256,16 @@ func (g *graphStore) recordEdgeCommitLSN(lsn uint64, adds, removes []storage.Gra
 	if g.temporalEdges == nil {
 		g.temporalEdges = make(map[edgeTemporalKey]*edgeTemporalState)
 	}
+	for _, remove := range removes {
+		key := edgeTemporalKey{Src: remove.Src, Tgt: remove.Tgt, Kind: remove.Kind}
+		if state, ok := g.temporalEdges[key]; ok {
+			for i := range state.Versions {
+				if state.Versions[i].EndLSN == 0 {
+					state.Versions[i].EndLSN = lsn
+				}
+			}
+		}
+	}
 	for _, add := range adds {
 		key := edgeTemporalKey{Src: add.Src, Tgt: add.Tgt, Kind: add.Kind}
 		state, ok := g.temporalEdges[key]
@@ -1269,16 +1282,6 @@ func (g *graphStore) recordEdgeCommitLSN(lsn uint64, adds, removes []storage.Gra
 		state.Versions = append(state.Versions, edgeTemporalVersion{
 			BeginLSN: lsn, EndLSN: 0, Weight: add.Weight, Properties: append([]byte(nil), add.Properties...),
 		})
-	}
-	for _, remove := range removes {
-		key := edgeTemporalKey{Src: remove.Src, Tgt: remove.Tgt, Kind: remove.Kind}
-		if state, ok := g.temporalEdges[key]; ok {
-			for i := range state.Versions {
-				if state.Versions[i].EndLSN == 0 {
-					state.Versions[i].EndLSN = lsn
-				}
-			}
-		}
 	}
 	for _, drop := range nodeDrops {
 		nid := drop.NodeID
@@ -1447,8 +1450,11 @@ func (g *graphStore) NeighborsAtLSNWithProperties(nodeID uint64, snapshotLSN uin
 			seen[key] = true
 			continue
 		}
-		if _, visible := visibleEdgeVersion(state, snapshotLSN); visible {
-			result = append(result, oriented.view)
+		if version, visible := visibleEdgeVersion(state, snapshotLSN); visible {
+			view := oriented.view
+			view.Edge.Weight = version.Weight
+			view.Properties = append([]byte(nil), version.Properties...)
+			result = append(result, view)
 			seen[key] = true
 		}
 	}
@@ -1628,13 +1634,13 @@ func (g *graphStore) ReplayVertexLabel(nodeID uint64, label string, _ uint64) er
 }
 
 func (g *graphStore) applyCommittedOps(adds, removes []storage.GraphEdgeOp, nodeDrops []storage.GraphNodeDropOp) error {
-	for _, add := range adds {
-		if err := g.addEdgeInternal(nil, add.Src, add.Tgt, add.Weight, add.Kind, add.Properties); err != nil {
+	for _, remove := range removes {
+		if err := g.removeEdgeInternal(nil, remove.Src, remove.Tgt, remove.Kind); err != nil {
 			return err
 		}
 	}
-	for _, remove := range removes {
-		if err := g.removeEdgeInternal(nil, remove.Src, remove.Tgt, remove.Kind); err != nil {
+	for _, add := range adds {
+		if err := g.addEdgeInternal(nil, add.Src, add.Tgt, add.Weight, add.Kind, add.Properties); err != nil {
 			return err
 		}
 	}
@@ -1657,6 +1663,19 @@ func (g *graphStore) RecordPageRankPublication(snapshotLSN uint64, duration time
 	g.metrics.lastPageRankLSN.Store(snapshotLSN)
 	g.metrics.pageRankDuration.Store(duration.Nanoseconds())
 	g.metrics.pageRankAvailable.Store(true)
+}
+
+func (g *graphStore) GraphEdgeSnapshot(source, target uint64, kind uint8) (bool, float32, []byte, error) {
+	views, err := g.NeighborsWithProperties(source)
+	if err != nil {
+		return false, 0, nil, err
+	}
+	for _, view := range views {
+		if view.Edge.Target == target && view.Edge.GetKind() == kind {
+			return true, view.Edge.Weight, view.Properties, nil
+		}
+	}
+	return false, 0, nil, nil
 }
 
 func (g *graphStore) edge(src, tgt uint64, kind uint8) (Edge, error) {

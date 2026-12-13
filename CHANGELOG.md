@@ -2,6 +2,17 @@
 
 All releases follow [Go module versioning](https://go.dev/doc/modules/version-numbers). The Go module path is `github.com/xDarkicex/libravdb` (major version 1). Human release numbers are mapped to Go module versions below.
 
+## 1.6.37 - 2026-12-12
+
+### Grouped Cypher MATCH Stage 4 (opt-in)
+
+- Added path-aware values (`nodes`, `relationships`, `length`), list indexing/slicing, comprehensions, maps, and `UNWIND`, including binding unwound nodes into later MATCH.
+- Chained OPTIONAL MATCH null bindings survive WITH DISTINCT, filters, sorting, and aggregation.
+- Grouped MERGE accepts WITH and optional prefixes and chooses ON CREATE or ON MATCH for the whole pattern. Grouped SET, DELETE, and DETACH DELETE run inside statement savepoints with write-conflict (`40001`) and durability checks.
+- Grouped reads span shared graph namespaces, sharded collections, and retained snapshots. EXPLAIN reports clause/path strategies; grouped read plans without parameters are cached; buffers are budget-capped in memory.
+- Fixed a copylocks vet failure in sharded temporal reads.
+- Added Stage 4 fixtures/tests and benchmarks; Stage 3 compatibility remains.
+
 ## 1.6.36 - 2026-12-12
 
 ### Grouped Cypher MATCH Stage 3 (opt-in)

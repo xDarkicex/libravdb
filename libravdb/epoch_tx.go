@@ -20,6 +20,7 @@ var (
 	ErrSavepointNotFound     = errors.New("savepoint not found")
 	ErrSavepointNotTop       = errors.New("savepoint is not the top-most savepoint")
 	ErrSavepointOutsideEpoch = errors.New("savepoint is only valid inside an epoch transaction")
+	ErrGraphWriteConflict    = storage.ErrGraphWriteConflict
 )
 
 type epochContextKey struct{}
@@ -58,10 +59,11 @@ type EpochTx struct {
 	// Savepoint stack for agent hypothesis branching. Each savepoint records
 	// the position in the append-only mutation logs so rollback can truncate.
 	savepoints []epochSavepoint
-	// graphLabels are published after the combined record/edge WAL commit.
-	// Labels use the same record identity as the graph edges and therefore must
-	// not become visible if the epoch rolls back.
-	graphLabels []epochGraphLabel
+	// Graph labels and relationship checks are staged with the record and
+	// graph changes so a savepoint can discard them together.
+	graphLabels        []epochGraphLabel
+	graphEdgeChecks    []storage.TxOperation
+	graphEdgeCheckKeys map[epochGraphEdgeKey]struct{}
 
 	// generation increments on every mutation, invalidating epoch-local caches.
 	generation uint64
@@ -69,14 +71,21 @@ type EpochTx struct {
 
 // epochSavepoint marks a position in the epoch's mutation logs.
 type epochSavepoint struct {
-	name             string
-	recordLogLen     int            // len(recordTx.ops) at savepoint
-	graphDropLen     int            // len(recordTx.graphDrops) at savepoint
-	graphOpLen       map[string]int // collection → len(txn.OrderedStagedOps()) at savepoint
-	graphLabelLen    int
-	provisionalNodes map[string]uint64 // snapshot of provisionalNodes
-	nextProvisional  uint64            // snapshot of nextProvisional
-	generation       uint64
+	name              string
+	recordLogLen      int            // len(recordTx.ops) at savepoint
+	graphDropLen      int            // len(recordTx.graphDrops) at savepoint
+	graphOpLen        map[string]int // collection → len(txn.OrderedStagedOps()) at savepoint
+	graphLabelLen     int
+	graphEdgeCheckLen int
+	provisionalNodes  map[string]uint64 // snapshot of provisionalNodes
+	nextProvisional   uint64            // snapshot of nextProvisional
+	generation        uint64
+}
+
+type epochGraphEdgeKey struct {
+	collection string
+	from, to   uint64
+	kind       uint8
 }
 
 type epochGraphLabel struct {
@@ -119,15 +128,28 @@ func (db *Database) BeginEpochTxAt(ctx context.Context, t time.Time) (*EpochTx, 
 		rollbackErr := tx.Rollback(ctx)
 		return nil, errors.Join(fmt.Errorf("resolve snapshot at %v: %w", t, err), rollbackErr)
 	}
+	return newEpochTx(db, tx, snap.LSN, snap), nil
+}
+
+// beginPinnedReadEpoch reuses the pin already held by QueryAtLSN.
+func (db *Database) beginPinnedReadEpoch(ctx context.Context, lsn uint64) (*EpochTx, error) {
+	tx, err := db.BeginTx(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return newEpochTx(db, tx, lsn, nil), nil
+}
+
+func newEpochTx(db *Database, tx Tx, lsn uint64, snapshot *TemporalSnapshot) *EpochTx {
 	return &EpochTx{
 		db:               db,
 		record:           tx,
 		graphs:           make(map[string]*graph.Txn),
-		epochLSN:         snap.LSN,
-		snapshot:         snap,
+		epochLSN:         lsn,
+		snapshot:         snapshot,
 		provisionalNodes: make(map[string]uint64),
 		nextProvisional:  1 << 62, // high range to avoid collisions with live node IDs
-	}, nil
+	}
 }
 
 // Context returns a child context carrying this epoch. SQL execution methods
@@ -155,14 +177,15 @@ func (e *EpochTx) Savepoint(name string) error {
 	graphDropLen := len(recordTx.graphDrops)
 	recordTx.mu.Unlock()
 	sp := epochSavepoint{
-		name:             name,
-		recordLogLen:     recordLogLen,
-		graphDropLen:     graphDropLen,
-		graphOpLen:       make(map[string]int, len(e.graphs)),
-		graphLabelLen:    len(e.graphLabels),
-		provisionalNodes: make(map[string]uint64, len(e.provisionalNodes)),
-		nextProvisional:  e.nextProvisional,
-		generation:       e.generation,
+		name:              name,
+		recordLogLen:      recordLogLen,
+		graphDropLen:      graphDropLen,
+		graphOpLen:        make(map[string]int, len(e.graphs)),
+		graphLabelLen:     len(e.graphLabels),
+		graphEdgeCheckLen: len(e.graphEdgeChecks),
+		provisionalNodes:  make(map[string]uint64, len(e.provisionalNodes)),
+		nextProvisional:   e.nextProvisional,
+		generation:        e.generation,
 	}
 	for colName, gtx := range e.graphs {
 		sp.graphOpLen[colName] = len(gtx.OrderedStagedOps())
@@ -270,6 +293,11 @@ func (e *EpochTx) RollbackTo(name string) error {
 	e.nextProvisional = sp.nextProvisional
 	if len(e.graphLabels) > sp.graphLabelLen {
 		e.graphLabels = e.graphLabels[:sp.graphLabelLen]
+		for _, check := range e.graphEdgeChecks[sp.graphEdgeCheckLen:] {
+			delete(e.graphEdgeCheckKeys, epochGraphEdgeKey{check.Collection, check.EdgeSrc, check.EdgeTgt, check.EdgeKind})
+		}
+		clear(e.graphEdgeChecks[sp.graphEdgeCheckLen:])
+		e.graphEdgeChecks = e.graphEdgeChecks[:sp.graphEdgeCheckLen]
 	}
 	e.generation++ // invalidates caches
 
@@ -368,10 +396,8 @@ func (e *EpochTx) LookupNodeID(ctx context.Context, collection, id string) (uint
 	return e.db.GetNodeID(ctx, collection, id)
 }
 
-// RegisterVertexLabel stages a durable graph label assignment alongside an
-// epoch's record and edge mutations. The label WAL frame is published only
-// after the combined transaction succeeds, so rollback cannot expose a label
-// for a record that was never committed.
+// RegisterVertexLabel stages a label assignment in the same WAL transaction
+// as the epoch's record and edge mutations.
 func (e *EpochTx) RegisterVertexLabel(collection, recordID, label string) error {
 	if collection == "" || recordID == "" || label == "" {
 		return fmt.Errorf("graph vertex label requires collection, record ID, and label")
@@ -512,6 +538,10 @@ func (e *EpochTx) Rename(ctx context.Context, collection, oldID, newID string, v
 
 // Delete stages a vector record deletion in the epoch.
 func (e *EpochTx) Delete(ctx context.Context, collection, id string) error {
+	return e.delete(ctx, collection, id, 0)
+}
+
+func (e *EpochTx) delete(ctx context.Context, collection, id string, version uint64) error {
 	tx, err := e.RecordTx()
 	if err != nil {
 		return err
@@ -524,7 +554,12 @@ func (e *EpochTx) Delete(ctx context.Context, collection, id string) error {
 	provisionalID, provisional := e.provisionalNodes[key]
 	e.mu.Unlock()
 	epochCtx := e.Context(ctx)
-	if err := tx.Delete(epochCtx, collection, id); err != nil {
+	if version == 0 {
+		err = tx.Delete(epochCtx, collection, id)
+	} else {
+		err = tx.DeleteIfVersion(epochCtx, collection, id, version)
+	}
+	if err != nil {
 		return err
 	}
 	if provisional {
@@ -661,6 +696,10 @@ func (e *EpochTx) QueryWithBoundParamsAndSessionConfig(ctx context.Context, sql 
 // When epochLSN > 0, the base view uses ListVisibleAtLSN instead of live ListAll
 // so that records committed after the epoch began are excluded.
 func (e *EpochTx) ListRecords(ctx context.Context, collection string) ([]Record, error) {
+	return e.listRecords(ctx, collection, nil)
+}
+
+func (e *EpochTx) listRecords(ctx context.Context, collection string, charge func() error) ([]Record, error) {
 	e.mu.Lock()
 	if e.closed {
 		e.mu.Unlock()
@@ -675,16 +714,35 @@ func (e *EpochTx) ListRecords(ctx context.Context, collection string) ([]Record,
 		return nil, err
 	}
 
-	// Base view: use snapshot (ListVisibleAtLSN) when pinned, live ListAll otherwise.
+	// Charge the scan while reading the snapshot so a broad pattern cannot
+	// buffer the entire collection after reaching its budget.
 	var base []Record
+	var budgetErr error
 	if snapshotLSN > 0 {
 		err = col.ListVisibleAtLSN(ctx, snapshotLSN, func(rec *Record) bool {
+			if charge != nil {
+				budgetErr = charge()
+				if budgetErr != nil {
+					return false
+				}
+			}
 			base = append(base, *rec)
 			return true
 		})
 	} else {
 		base, err = col.ListAll(ctx)
+		if charge != nil {
+			for range base {
+				if budgetErr = charge(); budgetErr != nil {
+					break
+				}
+			}
+		}
 	}
+	if budgetErr != nil {
+		return nil, budgetErr
+	}
+
 	if err != nil {
 		return nil, err
 	}
@@ -960,7 +1018,13 @@ func (e *EpochTx) Commit(ctx context.Context) error {
 	recordGraphDrops := append([]txGraphDrop(nil), recordTx.graphDrops...)
 	recordTx.mu.Unlock()
 	labels := append([]epochGraphLabel(nil), e.graphLabels...)
+	edgeChecks := append([]storage.TxOperation(nil), e.graphEdgeChecks...)
 	e.mu.Unlock()
+
+	labelOps, err := e.stageGraphLabelOps(labels, recordTx.ops)
+	if err != nil {
+		return err
+	}
 
 	reserveGraphOps := func(reservedIDs map[string]uint64) ([]storage.TxOperation, func(uint64) error) {
 		// reservedIDs: "collection\x00recordID" → reserved GraphNodeID (pre-assigned by commitTxWithGraph).
@@ -979,7 +1043,7 @@ func (e *EpochTx) Commit(ctx context.Context) error {
 				gtx.RemapNodeIDs(remap)
 			}
 		}
-		graphOps := e.buildGraphOps(graphs)
+		graphOps := append(append(e.buildGraphOps(graphs), labelOps...), edgeChecks...)
 		for _, drop := range recordGraphDrops {
 			graphOps = append(graphOps, storage.TxOperation{
 				Type: storage.TxOperationGraphNodeDrop, Collection: drop.collection,
@@ -1002,23 +1066,87 @@ func (e *EpochTx) Commit(ctx context.Context) error {
 		}
 	}
 
-	if err := e.db.commitTxWithGraph(ctx, recordTx.ops, reserveGraphOps, nil, nil); err != nil {
+	return e.db.commitTxWithGraph(ctx, recordTx.ops, reserveGraphOps, nil, nil)
+}
+
+func (e *EpochTx) expectCypherRelationship(collection string, from, to uint64, kind uint8) error {
+	if from >= 1<<62 || to >= 1<<62 {
+		return nil
+	}
+	col, err := e.db.GetCollection(collection)
+	if err != nil {
 		return err
 	}
-	for _, label := range labels {
-		nodeID, err := e.db.GetNodeID(ctx, label.collection, label.recordID)
-		if err != nil {
-			return fmt.Errorf("resolve graph label node %s/%s: %w", label.collection, label.recordID, err)
-		}
-		col, err := e.db.GetCollection(label.collection)
-		if err != nil {
-			return err
-		}
-		if g := col.GetGraph(); g != nil {
-			g.RegisterVertexLabel(nodeID, label.label)
+	g := col.GetGraph()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed {
+		return ErrEpochClosed
+	}
+	key := epochGraphEdgeKey{collection, from, to, kind}
+	if _, exists := e.graphEdgeCheckKeys[key]; exists {
+		return nil
+	}
+	check := storage.TxOperation{Type: storage.TxOperationGraphEdgeCheck, Collection: collection, EdgeSrc: from, EdgeTgt: to, EdgeKind: kind}
+	var views []graph.EdgeView
+	if e.epochLSN > 0 {
+		views, err = g.NeighborsAtLSNWithProperties(from, e.epochLSN)
+	} else {
+		views, err = g.NeighborsWithProperties(from)
+	}
+	if err != nil {
+		return err
+	}
+	for _, view := range views {
+		if view.Edge.Target == to && view.Edge.GetKind() == kind {
+			check.GraphEdgeExpectedPresent, check.EdgeWeight = true, view.Edge.Weight
+			check.EdgeProperties = view.Properties
+			break
 		}
 	}
+	if e.graphEdgeCheckKeys == nil {
+		e.graphEdgeCheckKeys = make(map[epochGraphEdgeKey]struct{})
+	}
+	e.graphEdgeCheckKeys[key] = struct{}{}
+	e.graphEdgeChecks = append(e.graphEdgeChecks, check)
 	return nil
+}
+
+func (e *EpochTx) stageGraphLabelOps(labels []epochGraphLabel, records []txMutation) ([]storage.TxOperation, error) {
+	if len(labels) == 0 {
+		return nil, nil
+	}
+	type key struct{ collection, id string }
+	deleted := make(map[key]bool)
+	for _, record := range records {
+		recordKey := key{record.collection, record.id}
+		deleted[recordKey] = record.kind == txMutationDelete
+		if record.kind == txMutationRename {
+			deleted[key{record.collection, record.oldID}] = true
+		}
+	}
+	seen := make(map[epochGraphLabel]struct{}, len(labels))
+	ops := make([]storage.TxOperation, 0, len(labels))
+	for _, label := range labels {
+		if _, duplicate := seen[label]; duplicate || deleted[key{label.collection, label.recordID}] {
+			continue
+		}
+		seen[label] = struct{}{}
+		collection, err := e.db.GetCollection(label.collection)
+		if err != nil {
+			return nil, err
+		}
+		if _, ok := collection.GetGraph().(storage.GraphRecoveryTarget); !ok {
+			return nil, fmt.Errorf("graph for %q cannot publish a durable vertex label", label.collection)
+		}
+		physical := label.collection
+		if collection.shards != nil {
+			physical = collection.getShard(label.recordID).name
+		}
+		ops = append(ops, storage.TxOperation{Type: storage.TxOperationGraphVertexLabel, Collection: physical,
+			GraphCollection: label.collection, ID: label.recordID, VertexLabel: label.label})
+	}
+	return ops, nil
 }
 
 // buildGraphOps converts staged graph Txns to TxOperations with collection identity.
@@ -1026,16 +1154,16 @@ func (e *EpochTx) buildGraphOps(graphs []*graph.Txn) []storage.TxOperation {
 	var ops []storage.TxOperation
 	for name, gtx := range e.graphs {
 		adds, removes, drops := gtx.StagedOps()
-		for _, add := range adds {
-			ops = append(ops, storage.TxOperation{
-				Type: storage.TxOperationGraphEdgeAdd, Collection: name,
-				EdgeSrc: add.Src, EdgeTgt: add.Tgt, EdgeWeight: add.Weight, EdgeKind: add.Kind, EdgeProperties: append([]byte(nil), add.Properties...),
-			})
-		}
 		for _, remove := range removes {
 			ops = append(ops, storage.TxOperation{
 				Type: storage.TxOperationGraphEdgeRemove, Collection: name,
 				EdgeSrc: remove.Src, EdgeTgt: remove.Tgt, EdgeKind: remove.Kind,
+			})
+		}
+		for _, add := range adds {
+			ops = append(ops, storage.TxOperation{
+				Type: storage.TxOperationGraphEdgeAdd, Collection: name,
+				EdgeSrc: add.Src, EdgeTgt: add.Tgt, EdgeWeight: add.Weight, EdgeKind: add.Kind, EdgeProperties: append([]byte(nil), add.Properties...),
 			})
 		}
 		for _, drop := range drops {

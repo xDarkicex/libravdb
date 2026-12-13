@@ -17,7 +17,7 @@ type cypherPathHop struct {
 
 type cypherPathTrace struct {
 	start uint64
-	hops  []cypherPathHop
+	hops  []cypherQuantifiedHop
 }
 
 func (q *cypherMultiPathQuery) emitNamedPath(stageIndex, pathIndex int, used map[cypherRelationshipID]struct{}, trace *cypherPathTrace) error {
@@ -29,11 +29,35 @@ func (q *cypherMultiPathQuery) emitNamedPath(stageIndex, pathIndex int, used map
 	}
 	value.Nodes[0] = q.records[trace.start].ID
 	for _, hop := range trace.hops {
-		value.Nodes = append(value.Nodes, q.records[hop.target].ID)
-		value.EdgeTypes = append(value.EdgeTypes, graphEdgeKindName(hop.kind))
-		value.EdgeWeights = append(value.EdgeWeights, hop.weight)
+		value.Nodes = append(value.Nodes, q.records[hop.hop.target].ID)
+		value.EdgeTypes = append(value.EdgeTypes, q.kindName(hop.hop.kind))
+		value.EdgeWeights = append(value.EdgeWeights, hop.hop.weight)
 	}
-	return q.withCypherValue(path.named.alias, value, func() error {
+	var bound interface{} = value
+	if q.pathDetails {
+		if err := q.chargeWork(len(trace.hops) + 1); err != nil {
+			return err
+		}
+		details := cypherPathValue{GraphPath: value, nodes: make([]interface{}, 0, len(value.Nodes)), relationships: make([]interface{}, 0, len(trace.hops))}
+		appendNode := func(node uint64) {
+			record := q.records[node]
+			fields := make(map[string]interface{}, len(record.Metadata)+1)
+			maps.Copy(fields, record.Metadata)
+			fields["id"] = record.ID
+			details.nodes = append(details.nodes, cypherVertexValue{node: node, fields: fields})
+		}
+		appendNode(trace.start)
+		for _, hop := range trace.hops {
+			appendNode(hop.hop.target)
+			fields, err := q.relationshipFields(hop)
+			if err != nil {
+				return err
+			}
+			details.relationships = append(details.relationships, fields)
+		}
+		bound = details
+	}
+	return q.withCypherValue(path.named.alias, bound, func() error {
 		return q.matchPath(stageIndex, pathIndex+1, used)
 	})
 }
@@ -46,13 +70,13 @@ func (q *cypherMultiPathQuery) withCypherValue(alias string, value interface{}, 
 	return next()
 }
 
-func (q *cypherMultiPathQuery) forEachCypherHop(node uint64, edge EdgePlan, visit func(cypherPathHop, cypherRelationshipID, []byte) error) error {
+func (q *cypherMultiPathQuery) forEachCypherHop(stage, path int, node uint64, edge EdgePlan, visit func(cypherPathHop, cypherRelationshipID, []byte) error) error {
 	visitNeighbors := func(views []graph.EdgeView, inbound bool) error {
 		for _, view := range views {
 			if err := q.charge(); err != nil {
 				return err
 			}
-			q.edgeVisits++
+			q.recordCypherExpansion(stage, path)
 			if !edge.MatchesWithProperties(view.Edge, view.Properties) {
 				continue
 			}
@@ -105,7 +129,7 @@ func (q *cypherMultiPathQuery) matchShortestPath(stageIndex, pathIndex int, used
 	if start, bound := q.binding.nodes[path.vertices[0].alias]; bound {
 		return q.searchShortestFrom(stageIndex, pathIndex, start, used)
 	}
-	for _, start := range q.nodes {
+	for _, start := range q.startingNodes(path.vertices[0]) {
 		if err := q.searchShortestFrom(stageIndex, pathIndex, start, used); err != nil {
 			return err
 		}
@@ -144,7 +168,7 @@ func (q *cypherMultiPathQuery) visitQuantifiedEdge(stage, path, position int, st
 						return err
 					}
 				} else {
-					relationships, err := cypherQuantifiedRelationships(frames[1:])
+					relationships, err := q.quantifiedRelationships(frames[1:])
 					if err != nil {
 						return err
 					}
@@ -154,9 +178,9 @@ func (q *cypherMultiPathQuery) visitQuantifiedEdge(stage, path, position int, st
 				}
 			}
 			if depth < edge.traversal.Max {
-				if err := q.forEachCypherHop(frame.node, edge.traversal, func(hop cypherPathHop, id cypherRelationshipID, properties []byte) error {
+				if err := q.forEachCypherHop(stage, path, frame.node, edge.traversal, func(hop cypherPathHop, id cypherRelationshipID, properties []byte) error {
 					if _, repeated := used[id]; !repeated {
-						if edge.alias == "" {
+						if edge.alias == "" && (trail == nil || !q.pathDetails) {
 							properties = nil
 						}
 						frame.candidates = append(frame.candidates, cypherQuantifiedHop{hop: hop, id: id, properties: properties})
@@ -172,7 +196,7 @@ func (q *cypherMultiPathQuery) visitQuantifiedEdge(stage, path, position int, st
 			frame.next++
 			used[candidate.id] = struct{}{}
 			if trail != nil {
-				trail.hops = append(trail.hops, candidate.hop)
+				trail.hops = append(trail.hops, candidate)
 			}
 			frames = append(frames, cypherQuantifiedFrame{node: candidate.hop.target, incoming: candidate})
 			continue
@@ -189,10 +213,10 @@ func (q *cypherMultiPathQuery) visitQuantifiedEdge(stage, path, position int, st
 	return nil
 }
 
-func cypherQuantifiedRelationships(frames []cypherQuantifiedFrame) ([]map[string]interface{}, error) {
+func (q *cypherMultiPathQuery) quantifiedRelationships(frames []cypherQuantifiedFrame) ([]map[string]interface{}, error) {
 	relationships := make([]map[string]interface{}, 0, len(frames))
 	for _, frame := range frames {
-		properties, err := cypherRelationshipFields(frame.incoming)
+		properties, err := q.relationshipFields(frame.incoming)
 		if err != nil {
 			return nil, err
 		}
@@ -201,7 +225,7 @@ func cypherQuantifiedRelationships(frames []cypherQuantifiedFrame) ([]map[string
 	return relationships, nil
 }
 
-func cypherRelationshipFields(hop cypherQuantifiedHop) (map[string]interface{}, error) {
+func (q *cypherMultiPathQuery) relationshipFields(hop cypherQuantifiedHop) (map[string]interface{}, error) {
 	properties := make(map[string]interface{})
 	raw, err := graph.EdgePropertyJSON(hop.properties)
 	if err != nil {
@@ -214,7 +238,7 @@ func cypherRelationshipFields(hop cypherQuantifiedHop) (map[string]interface{}, 
 	}
 	properties["source_id"] = hop.id.from
 	properties["target_id"] = hop.id.to
-	properties["edge_type"] = graphEdgeKindName(hop.id.kind)
+	properties["edge_type"] = q.kindName(hop.id.kind)
 	properties["edge_weight"] = hop.hop.weight
 	return properties, nil
 }
@@ -233,7 +257,7 @@ func (q *cypherMultiPathQuery) searchShortestFrom(stageIndex, pathIndex int, sta
 	path := &q.stages[stageIndex].paths[pathIndex]
 	startVertex, endVertex := path.vertices[0], path.vertices[1]
 	startRecord := q.records[start]
-	if !graphLabelsMatch(q.graph, start, startVertex.labels) || !mergeRecordMatches(&startRecord, startVertex.properties) {
+	if !q.matchesLabels(start, startVertex.labels) || !mergeRecordMatches(&startRecord, startVertex.properties) {
 		return nil
 	}
 	if startVertex.alias != "" {
@@ -249,7 +273,7 @@ func (q *cypherMultiPathQuery) searchShortestFrom(stageIndex, pathIndex int, sta
 	relationship, relationshipBound := q.binding.edges[edge.alias]
 	end, endBound := q.binding.nodes[endVertex.alias]
 	if (endBound && end == start || !endBound && band.Min != 0) &&
-		graphLabelsMatch(q.graph, start, endVertex.labels) && mergeRecordMatches(&startRecord, endVertex.properties) {
+		q.matchesLabels(start, endVertex.labels) && mergeRecordMatches(&startRecord, endVertex.properties) {
 		return fmt.Errorf("%w: shortestPath cannot use the same node as both endpoints", catalog.ErrMultiPathSourceUnsupported)
 	}
 
@@ -262,7 +286,7 @@ func (q *cypherMultiPathQuery) searchShortestFrom(stageIndex, pathIndex int, sta
 		step := steps[i]
 		if step.depth >= band.Min && (!endBound || end == step.node) {
 			record := q.records[step.node]
-			if graphLabelsMatch(q.graph, step.node, endVertex.labels) && mergeRecordMatches(&record, endVertex.properties) {
+			if q.matchesLabels(step.node, endVertex.labels) && mergeRecordMatches(&record, endVertex.properties) {
 				if err := q.emitShortestPath(stageIndex, pathIndex, endVertex.alias, endBound, steps, i, used); err != nil || endBound {
 					return err
 				}
@@ -273,13 +297,13 @@ func (q *cypherMultiPathQuery) searchShortestFrom(stageIndex, pathIndex int, sta
 		if step.depth == band.Max {
 			continue
 		}
-		if err := q.forEachCypherHop(step.node, band, func(hop cypherPathHop, id cypherRelationshipID, properties []byte) error {
+		if err := q.forEachCypherHop(stageIndex, pathIndex, step.node, band, func(hop cypherPathHop, id cypherRelationshipID, properties []byte) error {
 			if relationshipBound && (relationship.from != id.from || relationship.target != id.to || relationship.kind != id.kind) {
 				return nil
 			}
 			if _, visited := seen[hop.target]; !visited {
 				seen[hop.target] = struct{}{}
-				if edge.alias == "" {
+				if edge.alias == "" && !q.pathDetails {
 					properties = nil
 				}
 				steps = append(steps, cypherShortestStep{node: hop.target, parent: i, depth: step.depth + 1,
@@ -306,10 +330,10 @@ func (q *cypherMultiPathQuery) emitShortestPath(stageIndex, pathIndex int, endAl
 		if path.named.alias == "" {
 			return q.matchPath(stageIndex, pathIndex+1, used)
 		}
-		trace := cypherPathTrace{start: steps[0].node, hops: make([]cypherPathHop, steps[i].depth)}
+		trace := cypherPathTrace{start: steps[0].node, hops: make([]cypherQuantifiedHop, steps[i].depth)}
 		step := i
 		for j := len(trace.hops) - 1; j >= 0; j-- {
-			trace.hops[j] = steps[step].incoming.hop
+			trace.hops[j] = steps[step].incoming
 			step = steps[step].parent
 		}
 		return q.emitNamedPath(stageIndex, pathIndex, used, &trace)
@@ -322,7 +346,7 @@ func (q *cypherMultiPathQuery) emitShortestPath(stageIndex, pathIndex int, endAl
 		relationships := make([]map[string]interface{}, steps[i].depth)
 		step := i
 		for j := len(relationships) - 1; j >= 0; j-- {
-			fields, err := cypherRelationshipFields(steps[step].incoming)
+			fields, err := q.relationshipFields(steps[step].incoming)
 			if err != nil {
 				return err
 			}
@@ -333,7 +357,7 @@ func (q *cypherMultiPathQuery) emitShortestPath(stageIndex, pathIndex int, endAl
 	}
 	if _, bound := q.binding.edges[edge.alias]; !bound {
 		hop := steps[i].incoming
-		fields, err := cypherRelationshipFields(hop)
+		fields, err := q.relationshipFields(hop)
 		if err != nil {
 			return err
 		}

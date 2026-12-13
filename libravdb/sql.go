@@ -131,6 +131,9 @@ func (db *Database) queryWithBoundParamsAndConfigInternal(ctx context.Context, s
 	if doc.Explain {
 		return db.executeSQLExplain(ctx, src, doc, boundParams, legacyParams, sessionConfig, tracker)
 	}
+	if len(doc.MergeStmts) > 0 {
+		return db.executeSQLMerge(ctx, src, doc, boundParams, legacyParams)
+	}
 	if db.config.cypherMultiPathWork > 0 {
 		if source, ok := any(doc).(interface{ HasMultiPathMatchSource() bool }); ok && source.HasMultiPathMatchSource() {
 			return db.executeCypherMultiPath(ctx, src, doc, boundParams, legacyParams)
@@ -145,9 +148,7 @@ func (db *Database) queryWithBoundParamsAndConfigInternal(ctx context.Context, s
 	if results, handled, err := db.executeSQLStatsQuery(ctx, src, doc); handled {
 		return results, err
 	}
-	if len(doc.MergeStmts) > 0 {
-		return db.executeSQLMerge(ctx, src, doc, boundParams, legacyParams)
-	}
+
 	for i := range doc.DeleteStmts {
 		if doc.DeleteStmts[i].Cypher {
 			if i != 0 || len(doc.DeleteStmts) != 1 {

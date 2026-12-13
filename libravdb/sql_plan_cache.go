@@ -15,9 +15,10 @@ import (
 // snapshots, so a plan is valid only for the catalog generation and catalog
 // object against which it was bound.
 type sqlPlanCache struct {
-	mu         sync.RWMutex
-	maxEntries int
-	entries    map[string]sqlPlanCacheEntry
+	mu            sync.RWMutex
+	maxEntries    int
+	entries       map[string]sqlPlanCacheEntry
+	cypherEntries map[string]cypherCachedPlan
 }
 
 type sqlPlanCacheEntry struct {

@@ -428,8 +428,9 @@ type graphNodeDropPayload struct {
 }
 
 type graphVertexLabelPayload struct {
-	NodeID uint64
-	Label  string
+	Collection string
+	NodeID     uint64
+	Label      string
 }
 
 type edgeKindCreatePayload struct {
@@ -478,10 +479,13 @@ func decodeEdgeKindCreatePayload(data []byte) (edgeKindCreatePayload, error) {
 }
 
 func encodeGraphVertexLabelPayload(p graphVertexLabelPayload) encodedPayload {
-	enc := util.AcquireBinaryEncoder(1 + 8 + 4 + len(p.Label))
+	enc := util.AcquireBinaryEncoder(1 + 8 + 4 + len(p.Label) + 4 + len(p.Collection))
 	enc.AppendByte(codecVersion)
 	enc.WriteUint64(p.NodeID)
 	enc.WriteString(p.Label)
+	if p.Collection != "" {
+		enc.WriteString(p.Collection)
+	}
 	return detachPayload(enc)
 }
 func decodeGraphVertexLabelPayload(data []byte) (graphVertexLabelPayload, error) {
@@ -497,7 +501,14 @@ func decodeGraphVertexLabelPayload(data []byte) (graphVertexLabelPayload, error)
 	if err != nil {
 		return graphVertexLabelPayload{}, err
 	}
-	return graphVertexLabelPayload{NodeID: nodeID, Label: label}, nil
+	var collection string
+	if dec.Off < len(data) {
+		collection, err = dec.ReadString()
+		if err != nil {
+			return graphVertexLabelPayload{}, err
+		}
+	}
+	return graphVertexLabelPayload{Collection: collection, NodeID: nodeID, Label: label}, nil
 }
 
 func encodeGraphEdgeAddPayload(p graphEdgeAddPayload) encodedPayload {

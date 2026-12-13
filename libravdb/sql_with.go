@@ -82,6 +82,10 @@ func (db *Database) executeCypherPipe(ctx context.Context, src []byte, doc *pars
 }
 
 func (db *Database) cypherBindingRow(binding cypherMatchBinding, vectorColumn string) virtualSQLRow {
+	return db.cypherBindingRowWithKinds(binding, vectorColumn, nil)
+}
+
+func (db *Database) cypherBindingRowWithKinds(binding cypherMatchBinding, vectorColumn string, kinds map[uint8][]string) virtualSQLRow {
 	aliases := make([]string, 0, len(binding.vertices)+len(binding.edges))
 	for alias := range binding.vertices {
 		aliases = append(aliases, alias)
@@ -105,7 +109,7 @@ func (db *Database) cypherBindingRow(binding cypherMatchBinding, vectorColumn st
 			if vectorColumn != "" && len(record.Vector) > 0 {
 				values[vectorColumn] = cloneVector(record.Vector)
 			}
-			row.Scopes = append(row.Scopes, virtualSQLScope{Alias: alias, Values: values, Vector: record.Vector})
+			row.Scopes = append(row.Scopes, virtualSQLScope{Alias: alias, Values: values, Vector: record.Vector, CypherNode: binding.nodes[alias]})
 			if row.ID == "" {
 				row.ID = record.ID
 			}
@@ -118,7 +122,7 @@ func (db *Database) cypherBindingRow(binding cypherMatchBinding, vectorColumn st
 			}
 			values["source_id"] = edge.from
 			values["target_id"] = edge.target
-			values["edge_type"] = graphEdgeKindName(edge.kind)
+			values["edge_type"] = graphPathEdgeName(kinds, edge.kind)
 			values["edge_weight"] = edge.weight
 			row.Scopes = append(row.Scopes, virtualSQLScope{Alias: alias, Values: values})
 		}
@@ -186,7 +190,8 @@ func (db *Database) projectCypherRow(ctx context.Context, src []byte, doc *parse
 				for _, scope := range virtualRowScopes(row) {
 					if strings.EqualFold(scope.Alias, alias) {
 						bound := projectionAlias(src, projection, alias)
-						copyScope := virtualSQLScope{Alias: bound, Values: scope.Values}
+						copyScope := scope
+						copyScope.Alias = bound
 						out.Scopes = append(out.Scopes, copyScope)
 						out.Values[bound] = scope.Values
 						handled = true
@@ -220,20 +225,41 @@ func (db *Database) projectCypherReturn(ctx context.Context, src []byte, doc *pa
 	for _, projection := range projections {
 		columns = append(columns, cypherProjectionName(src, doc, projection))
 	}
-	out := make([]virtualSQLRow, 0, len(rows))
-	for _, row := range rows {
-		projected, err := db.projectCypherRow(ctx, src, doc, projections, row, params, legacy)
+	var out []virtualSQLRow
+	hasAggregate := false
+	if groupedCypherQuery(ctx) != nil {
+		for _, p := range projections {
+			hasAggregate = hasAggregate || cypherProjectionAggregate(src, doc, p.Expr)
+		}
+	}
+	if hasAggregate {
+		var err error
+		out, err = db.cypherGroupedAggregateRows(ctx, src, doc, projections, rows, params, legacy)
 		if err != nil {
 			return nil, nil, err
 		}
-		for i, projection := range projections {
-			if scope, ok := cypherBareScope(src, doc, projection, row); ok {
-				name := columns[i]
-				projected.Values[name] = scope.Values
-				projected.Scopes = nil
-			}
+		for i := range out {
+			out[i].Scopes = nil
 		}
-		out = append(out, projected)
+	} else {
+		out = make([]virtualSQLRow, 0, len(rows))
+		for _, row := range rows {
+			projected, err := db.projectCypherRow(ctx, src, doc, projections, row, params, legacy)
+			if err != nil {
+				return nil, nil, err
+			}
+			for i, projection := range projections {
+				if scope, ok := cypherBareScope(src, doc, projection, row); ok {
+					name := columns[i]
+					projected.Values[name] = scope.Values
+					projected.Scopes = nil
+				}
+			}
+			out = append(out, projected)
+		}
+	}
+	if stmt.Distinct {
+		out = cypherDistinctRows(src, doc, projections, out)
 	}
 	if len(stmt.OrderTerms) > 0 {
 		var err error
@@ -266,6 +292,11 @@ func cypherProjectionName(src []byte, doc *parser.QueryDoc, projection parser.Pr
 	}
 	if projection.Expr.Kind == parser.NodeKindIdentifier && projection.Expr.ID >= 0 && int(projection.Expr.ID) < len(doc.Identifiers) {
 		return sourceSpan(src, doc.Identifiers[projection.Expr.ID].Start, doc.Identifiers[projection.Expr.ID].End)
+	}
+	if ranged, ok := any(projection).(interface{ CypherProjectionSpan() (uint32, uint32) }); ok {
+		if start, end := ranged.CypherProjectionSpan(); end > start {
+			return strings.TrimSpace(sourceSpan(src, start, end))
+		}
 	}
 	return "expr"
 }

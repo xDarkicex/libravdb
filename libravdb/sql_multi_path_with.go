@@ -3,6 +3,7 @@ package libravdb
 import (
 	"context"
 	"sort"
+	"strings"
 
 	"github.com/xDarkicex/lexer/parser"
 	"github.com/xDarkicex/libravdb/internal/optimizer"
@@ -74,17 +75,15 @@ func (q *cypherMultiPathQuery) runWithBarrier(i int, nodeIDs map[string]uint64) 
 	in := q.boundaryRows
 	q.boundaryRows = nil
 	var projected []virtualSQLRow
-	if cypherWithHasAggregate(q.doc, clause) {
-		projected = cypherWithAggregateRows(q.ctx, q.src, q.doc, clause, in, q.params, q.legacy, q.db)
-		if len(in) == 0 {
-			row := virtualSQLRow{Values: make(map[string]interface{}, len(stage.with))}
-			for _, projection := range stage.with {
-				if projection.expr.Kind != parser.NodeKindAggregateExpr {
-					return nil // No group exists for a grouping key.
-				}
-				row.Values[projection.name] = cypherAggregateValue(q.ctx, q.src, q.doc, projection.expr, nil, q.params, q.legacy, q.db)
-			}
-			projected = append(projected, row)
+	hasAggregate := false
+	for _, projection := range clause.Projections {
+		hasAggregate = hasAggregate || cypherProjectionAggregate(q.src, q.doc, projection.Expr)
+	}
+	if hasAggregate {
+		var err error
+		projected, err = q.db.cypherGroupedAggregateRows(q.ctx, q.src, q.doc, clause.Projections, in, q.params, q.legacy)
+		if err != nil {
+			return err
 		}
 	} else {
 		projected = make([]virtualSQLRow, 0, len(in))
@@ -98,17 +97,9 @@ func (q *cypherMultiPathQuery) runWithBarrier(i int, nodeIDs map[string]uint64) 
 	}
 
 	if clause.Distinct {
-		unique := projected[:0]
-		seen := make(map[string]struct{}, len(projected))
-		for _, row := range projected {
-			key := aggregateValueKey(row.Values)
-			if _, exists := seen[key]; !exists {
-				seen[key] = struct{}{}
-				unique = append(unique, row)
-			}
-		}
-		projected = unique
+		projected = cypherDistinctRows(q.src, q.doc, clause.Projections, projected)
 	}
+
 	ordered, err := applyCypherOrderTerms(q.ctx, q.src, q.doc, clause.OrderTerms, projected, q.params, q.legacy, q.db)
 	if err != nil {
 		return err
@@ -135,9 +126,20 @@ func (q *cypherMultiPathQuery) restoreWithBinding(projections []cypherWithProjec
 		value, _ := lookupVirtualMapValue(row.Values, projection.name)
 		switch projection.kind {
 		case cypherVertexAlias:
+			if _, typed := value.(cypherVertexValue); typed {
+				q.bindCypherVertex(&binding, projection.name, value)
+				continue
+			}
 			fields, _ := value.(map[string]interface{})
 			id, _ := fields["id"].(string)
-			if node, found := nodeIDs[id]; found && fields != nil {
+			node, found := nodeIDs[id]
+			for _, scope := range row.Scopes {
+				if strings.EqualFold(scope.Alias, projection.name) && scope.CypherNode != 0 {
+					node, found = scope.CypherNode, true
+					break
+				}
+			}
+			if found && fields != nil {
 				binding.nodes[projection.name], binding.vertices[projection.name] = node, q.records[node]
 			} else {
 				binding.setCypherValue(projection.name, nil)

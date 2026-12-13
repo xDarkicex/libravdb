@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"sync/atomic"
 
 	apexjson "github.com/xDarkicex/apexJSON/v2"
 	"github.com/xDarkicex/lexer"
@@ -33,6 +32,7 @@ type mergeVertexState struct {
 	vectorSet bool
 	mustExist bool
 	created   bool
+	version   uint64
 	changed   bool
 	delta     map[string]interface{}
 }
@@ -52,11 +52,6 @@ type mergeEdgeState struct {
 	properties map[string]interface{}
 	existed    bool
 	changed    bool
-}
-
-type pendingMergeEdgeAssignment struct {
-	assignment parser.MergeAssignment
-	created    bool
 }
 
 func (db *Database) executeSQLMerge(ctx context.Context, src []byte, doc *parser.QueryDoc, params *optimizer.ParameterSet, legacy QueryParams) (*SearchResults, error) {
@@ -92,21 +87,71 @@ func (db *Database) executeSQLMerge(ctx context.Context, src []byte, doc *parser
 	return result, nil
 }
 
-var groupedMergeSavepointID atomic.Uint64
-
 func (db *Database) executeGroupedMergeInEpoch(ctx context.Context, src []byte, doc *parser.QueryDoc, stmt *parser.MergeStmt, epoch *EpochTx, params *optimizer.ParameterSet, legacy QueryParams) (_ *SearchResults, err error) {
 	if _, pinned := querySnapshotLSN(ctx); pinned {
-		return nil, catalog.ErrMultiPathSourceUnsupported
-	}
-	epoch.mu.Lock()
-	pendingLabels := len(epoch.graphLabels) != 0
-	epoch.mu.Unlock()
-	if pendingLabels {
 		return nil, catalog.ErrMultiPathSourceUnsupported
 	}
 	q := cypherMultiPathQuery{
 		db: db, ctx: ctx, src: src, doc: doc, params: params, legacy: legacy, work: db.config.cypherMultiPathWork,
 		binding: cypherMatchBinding{nodes: make(map[string]uint64), vertices: make(map[string]Record), edges: make(map[string]cypherEdgeBinding)},
+	}
+	collection, err := q.planMerge(stmt)
+	if err != nil {
+		return nil, err
+	}
+	var prefixes []cypherMatchBinding
+	q.onBinding = func(binding cypherMatchBinding) error {
+		prefixes = append(prefixes, cloneCypherBinding(binding))
+		return nil
+	}
+	if collection != nil {
+		if err := q.prepareGraph(collection, epoch); err != nil {
+			return nil, err
+		}
+	}
+	q.enableCypherValues()
+	if err := q.runPipeline(); err != nil {
+		return nil, err
+	}
+	if len(prefixes) == 0 {
+		return &SearchResults{}, nil
+	}
+
+	// All prefix matches are buffered before the savepoint and any writes.
+	return withCypherWriteSavepoint(epoch, func() (*SearchResults, error) {
+		result := &SearchResults{}
+		for _, binding := range prefixes {
+			if err := q.charge(); err != nil {
+				return nil, err
+			}
+			prefix := make(map[string]mergePrefixBinding, len(binding.vertices))
+			for alias, record := range binding.vertices {
+				prefix[alias] = mergePrefixBinding{collection: collection, record: record}
+			}
+			out, err := db.mergeWithPrefixBindings(q.ctx, src, doc, stmt, epoch, params, legacy, prefix, &binding)
+			if err != nil {
+				return nil, err
+			}
+			result.Columns, result.ColumnTypes = out.Columns, out.ColumnTypes
+			result.Results = append(result.Results, out.Results...)
+		}
+		result.Total = len(result.Results)
+		return result, nil
+	})
+}
+
+func (q *cypherMultiPathQuery) planMerge(stmt *parser.MergeStmt) (*Collection, error) {
+	db, doc, src := q.db, q.doc, q.src
+	var optional []bool
+	if source, ok := any(doc).(interface {
+		CypherMergePrefix(int32) (parser.NodeRef, []bool)
+	}); ok {
+		pipeline, flags := source.CypherMergePrefix(stmt.ID)
+		optional = flags
+		if pipeline.Kind == parser.NodeKindSelectStmt {
+			q.stmt = &doc.SelectStmts[pipeline.ID]
+			return q.plan()
+		}
 	}
 	builder := q.planBuilder()
 	var wheres []parser.NodeRef
@@ -116,7 +161,7 @@ func (db *Database) executeGroupedMergeInEpoch(ctx context.Context, src []byte, 
 	if wheres == nil {
 		wheres = make([]parser.NodeRef, len(stmt.PrefixClauseEnds))
 	}
-	if err := builder.addClauses(stmt.PrefixMatchPaths, stmt.PrefixClauseEnds, wheres, nil); err != nil {
+	if err := builder.addClauses(stmt.PrefixMatchPaths, stmt.PrefixClauseEnds, wheres, optional); err != nil {
 		return nil, err
 	}
 	collection, err := db.cypherMatchCollectionForElements(doc, src, builder.vertices, builder.edges, builder.keys)
@@ -124,52 +169,7 @@ func (db *Database) executeGroupedMergeInEpoch(ctx context.Context, src []byte, 
 		return nil, err
 	}
 	q.stages = builder.stages
-	var prefixes []map[string]mergePrefixBinding
-	q.onBinding = func(binding cypherMatchBinding) error {
-		prefix := make(map[string]mergePrefixBinding, len(binding.vertices))
-		for alias, record := range binding.vertices {
-			prefix[alias] = mergePrefixBinding{collection: collection, record: record}
-		}
-		prefixes = append(prefixes, prefix)
-		return nil
-	}
-	if err := q.prepareGraph(collection, epoch); err != nil {
-		return nil, err
-	}
-	if err := q.runPipeline(); err != nil {
-		return nil, err
-	}
-	if len(prefixes) == 0 {
-		return &SearchResults{}, nil
-	}
-
-	// The whole prefix is materialized before any mutation. The savepoint
-	// also makes the mutation phase atomic inside a caller-owned epoch.
-	savepoint := fmt.Sprintf("_libravdb_grouped_merge_%d", groupedMergeSavepointID.Add(1))
-	if err := epoch.Savepoint(savepoint); err != nil {
-		return nil, err
-	}
-	defer func() {
-		if err != nil {
-			err = errors.Join(err, epoch.RollbackTo(savepoint), epoch.ReleaseSavepoint(savepoint))
-		} else if releaseErr := epoch.ReleaseSavepoint(savepoint); releaseErr != nil {
-			err = errors.Join(releaseErr, epoch.RollbackTo(savepoint), epoch.ReleaseSavepoint(savepoint))
-		}
-	}()
-	result := &SearchResults{}
-	for _, prefix := range prefixes {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		out, err := db.mergeWithPrefixBindings(ctx, src, doc, stmt, epoch, params, legacy, prefix)
-		if err != nil {
-			return nil, err
-		}
-		result.Columns, result.ColumnTypes = out.Columns, out.ColumnTypes
-		result.Results = append(result.Results, out.Results...)
-	}
-	result.Total = len(result.Results)
-	return result, nil
+	return collection, nil
 }
 
 // resolveMergePrefixBindings resolves disconnected MATCH clauses that
@@ -234,10 +234,10 @@ func (db *Database) executeMergeInEpoch(ctx context.Context, src []byte, doc *pa
 	if !matched {
 		return &SearchResults{}, nil
 	}
-	return db.mergeWithPrefixBindings(ctx, src, doc, stmt, epoch, params, legacy, prefixBindings)
+	return db.mergeWithPrefixBindings(ctx, src, doc, stmt, epoch, params, legacy, prefixBindings, nil)
 }
 
-func (db *Database) mergeWithPrefixBindings(ctx context.Context, src []byte, doc *parser.QueryDoc, stmt *parser.MergeStmt, epoch *EpochTx, params *optimizer.ParameterSet, legacy QueryParams, prefixBindings map[string]mergePrefixBinding) (*SearchResults, error) {
+func (db *Database) mergeWithPrefixBindings(ctx context.Context, src []byte, doc *parser.QueryDoc, stmt *parser.MergeStmt, epoch *EpochTx, params *optimizer.ParameterSet, legacy QueryParams, prefixBindings map[string]mergePrefixBinding, grouped *cypherMatchBinding) (*SearchResults, error) {
 	if stmt == nil || stmt.MatchPath.Kind != parser.NodeKindMatchPath || stmt.MatchPath.ID < 0 || int(stmt.MatchPath.ID) >= len(doc.MatchPaths) {
 		return nil, fmt.Errorf("MERGE requires a valid graph pattern")
 	}
@@ -247,13 +247,22 @@ func (db *Database) mergeWithPrefixBindings(ctx context.Context, src []byte, doc
 		return nil, fmt.Errorf("MERGE requires a connected graph pattern")
 	}
 
+	var prefixRow virtualSQLRow
+	if grouped != nil {
+		prefixRow = db.cypherBindingRow(*grouped, "")
+	}
+
 	var err error
 	recordsByCollection := make(map[string][]Record)
 	loadRecords := func(collection *Collection) ([]Record, error) {
 		if records, ok := recordsByCollection[collection.name]; ok {
 			return records, nil
 		}
-		records, loadErr := epoch.ListRecords(ctx, collection.name)
+		var charge func() error
+		if query := groupedCypherQuery(ctx); query != nil {
+			charge = query.charge
+		}
+		records, loadErr := epoch.listRecords(ctx, collection.name, charge)
 		if loadErr != nil {
 			return nil, fmt.Errorf("MERGE read %s: %w", collection.name, loadErr)
 		}
@@ -269,11 +278,16 @@ func (db *Database) mergeWithPrefixBindings(ctx context.Context, src []byte, doc
 		if alias == "" {
 			return nil, fmt.Errorf("MERGE vertices must have aliases")
 		}
-		properties, err := db.mergePropertyMap(ctx, src, doc, vertex.Predicate, params, legacy)
+		properties, err := db.mergePropertyMapInRow(ctx, src, doc, vertex.Predicate, prefixRow, params, legacy)
 		if err != nil {
 			return nil, fmt.Errorf("MERGE vertex %s: %w", alias, err)
 		}
 		aliasKey := strings.ToLower(alias)
+		if grouped != nil {
+			if value, found := lookupVirtualMapValue(grouped.base.Values, aliasKey); found && value == nil {
+				return nil, fmt.Errorf("MERGE cannot use null binding %q as a node", alias)
+			}
+		}
 		prefix, prefixBound := prefixBindings[aliasKey]
 		var collection *Collection
 		var found *Record
@@ -282,6 +296,16 @@ func (db *Database) mergeWithPrefixBindings(ctx context.Context, src []byte, doc
 		if prefixBound {
 			collection = prefix.collection
 			foundRecord := prefix.record
+			if grouped != nil {
+				recordTx, readErr := epoch.RecordTx()
+				if readErr != nil {
+					return nil, readErr
+				}
+				foundRecord, readErr = recordTx.(*transaction).currentRecord(ctx, collection.name, prefix.record.ID)
+				if readErr != nil {
+					return nil, readErr
+				}
+			}
 			found = &foundRecord
 			identity = found.ID
 			hasIdentity = true
@@ -306,7 +330,20 @@ func (db *Database) mergeWithPrefixBindings(ctx context.Context, src []byte, doc
 			byAlias[aliasKey] = existing
 			continue
 		}
-		if found == nil {
+		if found == nil && grouped != nil && properties["id"] != nil {
+			readTx, readErr := epoch.RecordTx()
+			if readErr != nil {
+				return nil, readErr
+			}
+			record, readErr := readTx.(*transaction).currentRecord(ctx, collection.name, identity)
+			switch {
+			case readErr == nil:
+				found = &record
+			case !errors.Is(readErr, ErrRecordNotFound):
+				return nil, readErr
+			}
+		}
+		if found == nil && (grouped == nil || properties["id"] == nil) {
 			records, loadErr := loadRecords(collection)
 			if loadErr != nil {
 				return nil, loadErr
@@ -329,6 +366,7 @@ func (db *Database) mergeWithPrefixBindings(ctx context.Context, src []byte, doc
 		}
 		if found != nil {
 			state.id = found.ID
+			state.version = found.Version
 			state.metadata = cloneMetadata(found.Metadata)
 			state.vector = cloneVector(found.Vector)
 			if state.metadata == nil {
@@ -352,6 +390,62 @@ func (db *Database) mergeWithPrefixBindings(ctx context.Context, src []byte, doc
 		byAlias[aliasKey] = state
 	}
 
+	patternCreated := false
+	if grouped != nil {
+		patternCreated, err = db.groupedMergeCreatesPattern(ctx, src, doc, epoch, states, edges)
+		if err != nil {
+			return nil, err
+		}
+	}
+	onCreateStart, onCreateCount := stmt.OnCreateStart, stmt.OnCreateCount
+	onMatchStart, onMatchCount := stmt.OnMatchStart, stmt.OnMatchCount
+	if grouped != nil {
+		// Cypher conditions apply to the whole MERGE pattern, including
+		// already bound vertices when a relationship is newly created.
+		if patternCreated {
+			onMatchCount = 0
+		} else {
+			onCreateCount = 0
+		}
+		for alias, prefix := range prefixBindings {
+			if byAlias[alias] != nil {
+				continue
+			}
+			key := strings.ToLower(prefix.collection.name) + "\x00" + prefix.record.ID
+			if byID[key] == nil {
+				recordTx, readErr := epoch.RecordTx()
+				if readErr != nil {
+					return nil, readErr
+				}
+				record, readErr := recordTx.(*transaction).currentRecord(ctx, prefix.collection.name, prefix.record.ID)
+				if readErr != nil {
+					return nil, readErr
+				}
+				byID[key] = &mergeVertexState{alias: alias, id: record.ID, collection: prefix.collection.name, metadata: cloneMetadata(record.Metadata), version: record.Version, delta: make(map[string]interface{})}
+				if byID[key].metadata == nil {
+					byID[key].metadata = make(map[string]interface{})
+				}
+			}
+			byAlias[alias] = byID[key]
+		}
+	}
+	groupedRow := func(edges map[string]*mergeEdgeState) virtualSQLRow {
+		row := prefixRow
+		row.Scopes = make([]virtualSQLScope, 0, len(byAlias)+len(edges)+len(prefixRow.Scopes))
+		for alias, state := range byAlias {
+			scope := mergeStateRow(state).Scopes[0]
+			scope.Alias = alias
+			row.Scopes = append(row.Scopes, scope)
+		}
+		for alias, edge := range edges {
+			scope := mergeEdgeStateRow(edge).Scopes[0]
+			scope.Alias = alias
+			row.Scopes = append(row.Scopes, scope)
+		}
+		row.Scopes = append(row.Scopes, prefixRow.Scopes...)
+		return row
+	}
+
 	edgeAliases := make(map[string]struct{}, len(edges))
 	for _, edgeRef := range edges {
 		alias := sourceSpan(src, doc.Edges[edgeRef.ID].Alias, doc.Edges[edgeRef.ID].AliasEnd)
@@ -359,7 +453,11 @@ func (db *Database) mergeWithPrefixBindings(ctx context.Context, src []byte, doc
 			edgeAliases[strings.ToLower(alias)] = struct{}{}
 		}
 	}
-	pendingEdges := make([]pendingMergeEdgeAssignment, 0)
+	if grouped != nil {
+		for alias := range grouped.edges {
+			edgeAliases[alias] = struct{}{}
+		}
+	}
 	applyVertexAssignments := func(start, count int32, createdOnly, matchedOnly bool) error {
 		for i := int32(0); i < count; i++ {
 			assignment := doc.MergeAssignments[start+i]
@@ -370,7 +468,6 @@ func (db *Database) mergeWithPrefixBindings(ctx context.Context, src []byte, doc
 			field := sourceSpan(src, column.Start, column.End)
 			alias := sourceSpan(src, column.QualStart, column.QualEnd)
 			if _, isEdge := edgeAliases[strings.ToLower(alias)]; isEdge {
-				pendingEdges = append(pendingEdges, pendingMergeEdgeAssignment{assignment: assignment, created: createdOnly})
 				continue
 			}
 			target := byAlias[strings.ToLower(alias)]
@@ -384,6 +481,9 @@ func (db *Database) mergeWithPrefixBindings(ctx context.Context, src []byte, doc
 				return fmt.Errorf("MERGE cannot update the graph record id")
 			}
 			row := mergeStateRow(target)
+			if grouped != nil {
+				row = groupedRow(nil)
+			}
 			value, ok, err := db.virtualExprValue(ctx, src, doc, assignment.Value, row, params, legacy)
 			if err != nil {
 				return fmt.Errorf("MERGE assignment %s.%s: %w", alias, field, err)
@@ -412,17 +512,31 @@ func (db *Database) mergeWithPrefixBindings(ctx context.Context, src []byte, doc
 		}
 		return nil
 	}
-	if err := applyVertexAssignments(stmt.UniversalSetStart, stmt.UniversalSetCount, false, false); err != nil {
+	if grouped == nil {
+		if err := applyVertexAssignments(stmt.UniversalSetStart, stmt.UniversalSetCount, false, false); err != nil {
+			return nil, err
+		}
+	}
+	if err := applyVertexAssignments(onCreateStart, onCreateCount, grouped == nil, false); err != nil {
 		return nil, err
 	}
-	if err := applyVertexAssignments(stmt.OnCreateStart, stmt.OnCreateCount, true, false); err != nil {
+	if err := applyVertexAssignments(onMatchStart, onMatchCount, false, grouped == nil); err != nil {
 		return nil, err
 	}
-	if err := applyVertexAssignments(stmt.OnMatchStart, stmt.OnMatchCount, false, true); err != nil {
-		return nil, err
+	if grouped != nil {
+		if err := applyVertexAssignments(stmt.UniversalSetStart, stmt.UniversalSetCount, false, false); err != nil {
+			return nil, err
+		}
 	}
 
-	for _, state := range uniqueMergeStates(states) {
+	persist := states
+	if grouped != nil {
+		persist = append([]*mergeVertexState(nil), states...)
+		for _, state := range byAlias {
+			persist = append(persist, state)
+		}
+	}
+	for _, state := range uniqueMergeStates(persist) {
 		stateCollection, collectionErr := db.GetCollection(state.collection)
 		if collectionErr != nil {
 			return nil, fmt.Errorf("MERGE resolve collection %s: %w", state.collection, collectionErr)
@@ -440,7 +554,13 @@ func (db *Database) mergeWithPrefixBindings(ctx context.Context, src []byte, doc
 			if state.vectorSet {
 				vector = state.vector
 			}
-			if err := epoch.Update(ctx, state.collection, state.id, vector, state.delta); err != nil {
+			var err error
+			if grouped != nil && state.version != 0 {
+				err = epoch.UpdateIfVersion(ctx, state.collection, state.id, vector, state.delta, state.version)
+			} else {
+				err = epoch.Update(ctx, state.collection, state.id, vector, state.delta)
+			}
+			if err != nil {
 				return nil, fmt.Errorf("MERGE update vertex %s: %w", state.id, err)
 			}
 		}
@@ -454,6 +574,12 @@ func (db *Database) mergeWithPrefixBindings(ctx context.Context, src []byte, doc
 	edgeStates := make([]*mergeEdgeState, 0, len(edges))
 	for i, edgeRef := range edges {
 		edge := &doc.Edges[edgeRef.ID]
+		if grouped != nil {
+			alias := sourceSpan(src, edge.Alias, edge.AliasEnd)
+			if value, found := lookupVirtualMapValue(grouped.base.Values, alias); found && value == nil {
+				return nil, fmt.Errorf("MERGE cannot use null binding %q as a relationship", alias)
+			}
+		}
 		kind := uint8(0)
 		if edge.TypeStart < edge.TypeEnd {
 			kind = ResolveEdgeKind(sourceSpan(src, edge.TypeStart, edge.TypeEnd))
@@ -473,7 +599,16 @@ func (db *Database) mergeWithPrefixBindings(ctx context.Context, src []byte, doc
 		if err != nil {
 			return nil, err
 		}
-		properties, weight, err := db.mergeEdgeProperties(ctx, src, doc, edge.Predicate, params, legacy)
+		if grouped != nil {
+			if err := epoch.expectCypherRelationship(sourceState.collection, from, to, kind); err != nil {
+				return nil, err
+			}
+		}
+		row := virtualSQLRow{}
+		if grouped != nil {
+			row = groupedRow(nil)
+		}
+		properties, weight, err := db.mergeEdgePropertiesInRow(ctx, src, doc, edge.Predicate, row, params, legacy)
 		if err != nil {
 			return nil, fmt.Errorf("MERGE edge: %w", err)
 		}
@@ -499,6 +634,13 @@ func (db *Database) mergeWithPrefixBindings(ctx context.Context, src []byte, doc
 						state.properties = current
 					}
 				}
+				if grouped != nil {
+					for field, value := range properties {
+						if !sqlValueEqual(state.properties[field], value) {
+							return nil, fmt.Errorf("MERGE relationship properties conflict for %s", state.alias)
+						}
+					}
+				}
 				break
 			}
 		}
@@ -508,6 +650,21 @@ func (db *Database) mergeWithPrefixBindings(ctx context.Context, src []byte, doc
 	for _, state := range edgeStates {
 		if state.alias != "" {
 			edgesByAlias[strings.ToLower(state.alias)] = state
+		}
+	}
+	if grouped != nil {
+		for alias, edge := range grouped.edges {
+			owner := groupedCypherQuery(ctx).collectionName
+			if state := edgesByAlias[alias]; state != nil {
+				if state.from != edge.from || state.target != edge.target || state.kind != edge.kind {
+					return nil, fmt.Errorf("MERGE relationship %q does not match its preceding MATCH binding", alias)
+				}
+				continue
+			}
+			state := &mergeEdgeState{alias: alias, collection: owner, from: edge.from, target: edge.target,
+				kind: edge.kind, weight: edge.weight, properties: cloneMetadata(edge.properties), existed: true}
+			edgesByAlias[alias] = state
+			edgeStates = append(edgeStates, state)
 		}
 	}
 	applyEdgeAssignments := func(start, count int32, createdOnly, matchedOnly bool) error {
@@ -527,6 +684,9 @@ func (db *Database) mergeWithPrefixBindings(ctx context.Context, src []byte, doc
 			}
 			field := sourceSpan(src, column.Start, column.End)
 			row := mergeEdgeStateRow(state)
+			if grouped != nil {
+				row = groupedRow(edgesByAlias)
+			}
 			value, ok, err := db.virtualExprValue(ctx, src, doc, assignment.Value, row, params, legacy)
 			if err != nil || !ok {
 				if err != nil {
@@ -549,19 +709,29 @@ func (db *Database) mergeWithPrefixBindings(ctx context.Context, src []byte, doc
 					return fmt.Errorf("MERGE edge weight must be numeric")
 				}
 			}
+			if state.properties == nil {
+				state.properties = make(map[string]interface{})
+			}
 			state.properties[field] = value
 			state.changed = true
 		}
 		return nil
 	}
-	if err := applyEdgeAssignments(stmt.UniversalSetStart, stmt.UniversalSetCount, false, false); err != nil {
+	if grouped == nil {
+		if err := applyEdgeAssignments(stmt.UniversalSetStart, stmt.UniversalSetCount, false, false); err != nil {
+			return nil, err
+		}
+	}
+	if err := applyEdgeAssignments(onCreateStart, onCreateCount, grouped == nil, false); err != nil {
 		return nil, err
 	}
-	if err := applyEdgeAssignments(stmt.OnCreateStart, stmt.OnCreateCount, true, false); err != nil {
+	if err := applyEdgeAssignments(onMatchStart, onMatchCount, false, grouped == nil); err != nil {
 		return nil, err
 	}
-	if err := applyEdgeAssignments(stmt.OnMatchStart, stmt.OnMatchCount, false, true); err != nil {
-		return nil, err
+	if grouped != nil {
+		if err := applyEdgeAssignments(stmt.UniversalSetStart, stmt.UniversalSetCount, false, false); err != nil {
+			return nil, err
+		}
 	}
 	for _, state := range edgeStates {
 		var encoded []byte
@@ -580,6 +750,12 @@ func (db *Database) mergeWithPrefixBindings(ctx context.Context, src []byte, doc
 				util.ReleaseJSONEncoder(enc)
 				continue
 			}
+			if grouped != nil {
+				if err := epoch.expectCypherRelationship(state.collection, state.from, state.target, state.kind); err != nil {
+					util.ReleaseJSONEncoder(enc)
+					return nil, err
+				}
+			}
 			if err := epoch.RemoveGraphEdge(state.collection, state.from, state.target, state.kind); err != nil {
 				util.ReleaseJSONEncoder(enc)
 				return nil, err
@@ -592,6 +768,20 @@ func (db *Database) mergeWithPrefixBindings(ctx context.Context, src []byte, doc
 		}
 	}
 
+	if grouped != nil && len(stmt.ReturningProjections) != 0 {
+		row, err := db.projectCypherRow(ctx, src, doc, stmt.ReturningProjections, groupedRow(edgesByAlias), params, legacy)
+		if err != nil {
+			return nil, err
+		}
+		columns := make([]string, 0, len(stmt.ReturningProjections))
+		for key, value := range row.Values {
+			row.Values[key], _ = publicCypherValue(value)
+		}
+		for _, p := range stmt.ReturningProjections {
+			columns = append(columns, cypherProjectionName(src, doc, p))
+		}
+		return &SearchResults{Results: []*SearchResult{{ID: states[0].id, Score: 1, Metadata: row.Values}}, Total: 1, Columns: columns}, nil
+	}
 	return mergeResults(states, stmt, doc, src), nil
 }
 
@@ -809,7 +999,12 @@ func (db *Database) mergePropertyMapInRow(ctx context.Context, src []byte, doc *
 }
 
 func (db *Database) mergeEdgeProperties(ctx context.Context, src []byte, doc *parser.QueryDoc, ref parser.NodeRef, params *optimizer.ParameterSet, legacy QueryParams) (map[string]interface{}, float32, error) {
-	properties, err := db.mergePropertyMap(ctx, src, doc, ref, params, legacy)
+	return db.mergeEdgePropertiesInRow(ctx, src, doc, ref, virtualSQLRow{}, params, legacy)
+}
+
+func (db *Database) mergeEdgePropertiesInRow(ctx context.Context, src []byte, doc *parser.QueryDoc, ref parser.NodeRef, row virtualSQLRow, params *optimizer.ParameterSet, legacy QueryParams) (map[string]interface{}, float32, error) {
+
+	properties, err := db.mergePropertyMapInRow(ctx, src, doc, ref, row, params, legacy)
 	if err != nil {
 		return nil, 1, err
 	}
@@ -1039,4 +1234,52 @@ func mergeResults(states []*mergeVertexState, stmt *parser.MergeStmt, doc *parse
 	}
 	result.Total = len(result.Results)
 	return result
+}
+
+// groupedMergeCreatesPattern classifies the complete pattern against the
+// current epoch before any assignment or write for this prefix row.
+func (db *Database) groupedMergeCreatesPattern(ctx context.Context, src []byte, doc *parser.QueryDoc, epoch *EpochTx, states []*mergeVertexState, edges []parser.NodeRef) (bool, error) {
+	for _, state := range states {
+		if state.created {
+			return true, nil
+		}
+	}
+	for i, ref := range edges {
+		edge := &doc.Edges[ref.ID]
+		kind := ResolveEdgeKind(sourceSpan(src, edge.TypeStart, edge.TypeEnd))
+		if kind == 0 {
+			return false, fmt.Errorf("MERGE edge requires a registered edge type")
+		}
+		source, target := states[i], states[i+1]
+		if edge.Direction < 0 {
+			source, target = target, source
+		}
+		from, err := epoch.LookupNodeID(ctx, source.collection, source.id)
+		if err != nil {
+			return false, err
+		}
+		to, err := epoch.LookupNodeID(ctx, target.collection, target.id)
+		if err != nil {
+			return false, err
+		}
+		tx, err := epoch.GraphTxn(source.collection)
+		if err != nil {
+			return false, err
+		}
+		neighbors, err := tx.NeighborsOverlay(from)
+		if err != nil {
+			return false, err
+		}
+		exists := false
+		for _, neighbor := range neighbors {
+			if neighbor.Target == to && neighbor.GetKind() == kind {
+				exists = true
+				break
+			}
+		}
+		if !exists {
+			return true, nil
+		}
+	}
+	return false, nil
 }

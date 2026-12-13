@@ -218,6 +218,14 @@ func (g *collectionGraph) ReplayNodeEdgeDrop(nodeID uint64, commitLSN uint64) er
 	return target.ReplayNodeEdgeDrop(nodeID, commitLSN)
 }
 
+func (g *collectionGraph) GraphEdgeSnapshot(source, target uint64, kind uint8) (bool, float32, []byte, error) {
+	reader, ok := g.Graph.(storage.GraphEdgeSnapshotReader)
+	if !ok {
+		return false, 0, nil, fmt.Errorf("graph does not support relationship validation")
+	}
+	return reader.GraphEdgeSnapshot(source, target, kind)
+}
+
 func (g *collectionGraph) ReplayVertexLabel(nodeID uint64, label string, commitLSN uint64) error {
 	target, ok := g.Graph.(storage.GraphRecoveryTarget)
 	if !ok {

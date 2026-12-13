@@ -40,10 +40,24 @@ func (c *Collection) ListVisibleAtLSN(ctx context.Context, snapshotLSN uint64, f
 	if !ok {
 		return fmt.Errorf("storage engine does not support temporal reads")
 	}
-	return te.ListVisibleAtLSN(c.name, snapshotLSN, func(tr *storage.TemporalRecord) bool {
-		return fn(&Record{
+	keepGoing := true
+	visit := func(tr *storage.TemporalRecord) bool {
+		keepGoing = fn(&Record{
 			ID: tr.ID, Vector: tr.Vector, Metadata: tr.Metadata,
 			Ordinal: tr.Ordinal, Version: tr.Version,
 		})
-	})
+		return keepGoing
+	}
+	if c.shards == nil {
+		return te.ListVisibleAtLSN(c.name, snapshotLSN, visit)
+	}
+	for i := range c.shards {
+		if err := te.ListVisibleAtLSN(c.shards[i].name, snapshotLSN, visit); err != nil {
+			return err
+		}
+		if !keepGoing {
+			break
+		}
+	}
+	return nil
 }

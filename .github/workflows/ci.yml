@@ -45,6 +45,11 @@ jobs:
       - name: Build
         run: go build -v $(go list ./... | grep -v '/examples\|/benchmark\|/tests')
 
+      - name: Verify grouped Cypher with the published lexer
+        env:
+          GOWORK: 'off'
+        run: go test -count=1 -run '^(TestSQLReleasedLexer(GroupedMatch|Stage3)Capability|TestSQLFixedMultiPathMatch|TestSQLMultiPath(MatchClausePipeline|NamedAndShortest|QuantifiedRelationships|OptionalAndExplain|GroupedMerge|WithBarriers))$' ./libravdb
+
       - name: Run tests
         run: go test -v -short -timeout=5m -coverprofile=coverage.out $(go list ./... | grep -v '/examples\|/benchmark\|/tests')
 

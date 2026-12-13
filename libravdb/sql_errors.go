@@ -19,6 +19,7 @@ const (
 	SQLErrorInvalidParameter       = "sql.invalid_parameter"
 	SQLErrorProgramLimitExceeded   = "sql.program_limit_exceeded"
 	SQLErrorStorage                = "sql.storage_error"
+	SQLErrorSerialization          = "sql.serialization_failure"
 	SQLErrorIntegrity              = "sql.integrity_violation"
 )
 
@@ -72,6 +73,9 @@ func normalizeSQLError(err error) error {
 	var structured *SQLError
 	if errors.As(err, &structured) {
 		return err
+	}
+	if errors.Is(err, ErrGraphWriteConflict) || errors.Is(err, ErrVersionConflict) {
+		return newSQLError(SQLErrorSerialization, "40001", err)
 	}
 	if errors.Is(err, ErrCypherMultiPathWorkBudget) {
 		return newSQLError(SQLErrorProgramLimitExceeded, "54000", err)

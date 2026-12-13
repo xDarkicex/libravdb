@@ -481,7 +481,7 @@ func TestSQLMultiPathGroupedMerge(t *testing.T) {
 
 func TestSQLMultiPathOptionalAndExplain(t *testing.T) {
 	if _, ok := any(&parser.QueryDoc{}).(interface{ MultiPathMatchOptional(parser.NodeRef) []bool }); !ok {
-		t.Skip("lexer dependency predates OPTIONAL MATCH and native MATCH EXPLAIN")
+		t.Fatal("the minimum lexer version must support OPTIONAL MATCH and native MATCH EXPLAIN")
 	}
 	ctx := context.Background()
 	db := seedMultiPathMatch(t, 10000)

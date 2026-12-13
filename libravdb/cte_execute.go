@@ -28,9 +28,10 @@ import (
 )
 
 type virtualSQLScope struct {
-	Alias  string
-	Values map[string]interface{}
-	Vector []float32
+	CypherNode uint64
+	Alias      string
+	Values     map[string]interface{}
+	Vector     []float32
 }
 
 type virtualSQLRow struct {
@@ -2832,6 +2833,13 @@ func virtualInParameterValues(value interface{}) ([]interface{}, error) {
 }
 
 func (db *Database) virtualExprValue(ctx context.Context, src []byte, doc *parser.QueryDoc, ref parser.NodeRef, row virtualSQLRow, params *optimizer.ParameterSet, legacy QueryParams) (interface{}, bool, error) {
+	if query := groupedCypherQuery(ctx); query != nil {
+		e := cypherValueEvaluator{ctx, db, src, doc, params, legacy, query}
+		if value, handled, err := e.evaluate(ref, row); handled {
+			return value, err == nil, err
+		}
+	}
+
 	switch ref.Kind {
 	case parser.NodeKindIdentifier:
 		id := &doc.Identifiers[ref.ID]

@@ -1464,6 +1464,21 @@ func (e *Engine) GetNodeID(ctx context.Context, collection, id string) (uint64, 
 	return rec.GraphNodeID, nil
 }
 
+// GraphNodeIDForRecordVersion resolves a visible record's retained identity,
+// including a deleted record whose current entry is a tombstone. The ordinal
+// prevents an older incarnation from resolving to a recreated node.
+func (e *Engine) GraphNodeIDForRecordVersion(collection, id string, ordinal uint32) (uint64, error) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	col := e.state.Collections[collection]
+	if col != nil && !col.Deleted {
+		if record := col.Records[id]; record != nil && record.Ordinal == ordinal && record.GraphNodeID != 0 {
+			return record.GraphNodeID, nil
+		}
+	}
+	return 0, storage.ErrUnknownGraphNodeID
+}
+
 func metaPageNumber(meta *metaPage) uint64 {
 	if meta == nil {
 		return 1
@@ -3273,9 +3288,15 @@ func (e *Engine) replayGraphVertexLabel(record walRecord, commitLSN uint64) erro
 	if err != nil {
 		return fmt.Errorf("decode graph vertex label at LSN %d: %w", record.Header.LSN, err)
 	}
-	// Vertex labels have no collection — route to first available target.
-	for _, target := range e.graphRecoveryTargets {
-		return target.ReplayVertexLabel(payload.NodeID, payload.Label, commitLSN)
+	if payload.Collection != "" {
+		if target := e.graphRecoveryTargets[payload.Collection]; target != nil {
+			return target.ReplayVertexLabel(payload.NodeID, payload.Label, commitLSN)
+		}
+	} else {
+		// Older label frames did not name a collection.
+		for _, target := range e.graphRecoveryTargets {
+			return target.ReplayVertexLabel(payload.NodeID, payload.Label, commitLSN)
+		}
 	}
 	e.deferredGraphFrames = append(e.deferredGraphFrames, deferredGraphFrame{record: record, commitLSN: commitLSN})
 	return nil
@@ -3327,7 +3348,7 @@ func (e *Engine) SetGraphRecoveryTarget(collection string, target storage.GraphR
 				}
 			}
 		case recordTypeGraphVertexLabel:
-			if payload, err := decodeGraphVertexLabelPayload(record.Payload); err == nil {
+			if payload, err := decodeGraphVertexLabelPayload(record.Payload); err == nil && (payload.Collection == "" || payload.Collection == collection) {
 				if err := target.ReplayVertexLabel(payload.NodeID, payload.Label, deferred.commitLSN); err != nil {
 					replayErr = fmt.Errorf("deferred vertex label replay LSN %d: %w", deferred.commitLSN, err)
 				} else {
@@ -5489,17 +5510,17 @@ func (e *Engine) appendBatchRunWALLocked(batches []batchEntry) (uint64, uint64, 
 	}
 	// Insert graph edge frames into the same WAL transaction.
 	for i := range batches {
-		for _, op := range batches[i].graphAdds {
-			lsn := e.nextLSN()
-			payload := encodeGraphEdgeAddPayload(graphEdgeAddPayload{Collection: op.Collection, Src: op.Src, Tgt: op.Tgt, Weight: op.Weight, Kind: op.Kind, Properties: op.Properties})
-			frames[frameIndex] = newFrame(recordTypeGraphEdgeAdd, lsn, txID, prevLSN, payload)
-			prevLSN = lsn
-			frameIndex++
-		}
 		for _, op := range batches[i].graphRemoves {
 			lsn := e.nextLSN()
 			payload := encodeGraphEdgeRemovePayload(graphEdgeRemovePayload{Collection: op.Collection, Src: op.Src, Tgt: op.Tgt, Kind: op.Kind})
 			frames[frameIndex] = newFrame(recordTypeGraphEdgeRemove, lsn, txID, prevLSN, payload)
+			prevLSN = lsn
+			frameIndex++
+		}
+		for _, op := range batches[i].graphAdds {
+			lsn := e.nextLSN()
+			payload := encodeGraphEdgeAddPayload(graphEdgeAddPayload{Collection: op.Collection, Src: op.Src, Tgt: op.Tgt, Weight: op.Weight, Kind: op.Kind, Properties: op.Properties})
+			frames[frameIndex] = newFrame(recordTypeGraphEdgeAdd, lsn, txID, prevLSN, payload)
 			prevLSN = lsn
 			frameIndex++
 		}
@@ -5797,6 +5818,12 @@ func (e *Engine) commitTx(ctx context.Context, ops []storage.TxOperation, receip
 	}
 	defer e.endCommit()
 
+	var err error
+	ops, err = e.validateGraphEdgeChecks(ops)
+	if err != nil || len(ops) == 0 {
+		return err
+	}
+
 	txID := e.nextTxID()
 	beginLSN := e.nextLSN()
 	frames := make([]walRecord, len(ops)+2)
@@ -5808,6 +5835,15 @@ func (e *Engine) commitTx(ctx context.Context, ops []storage.TxOperation, receip
 	nextID := e.state.NextGraphNodeID
 	numAllocated := uint64(0)
 
+	var labelNodes map[recordKey]uint64
+	var labelPayloads map[int]graphVertexLabelPayload
+	for _, op := range ops {
+		if op.Type == storage.TxOperationGraphVertexLabel {
+			labelNodes = make(map[recordKey]uint64)
+			labelPayloads = make(map[int]graphVertexLabelPayload)
+			break
+		}
+	}
 	for i, op := range ops {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -5841,6 +5877,9 @@ func (e *Engine) commitTx(ctx context.Context, ops []storage.TxOperation, receip
 				assignedIDs[mapKey] = graphNodeID
 			}
 
+			if labelNodes != nil {
+				labelNodes[mapKey] = graphNodeID
+			}
 			payload, err := encodeRecordPutPayloadBinary(recordPutPayload{
 				Collection:  op.Collection,
 				ID:          op.ID,
@@ -5882,6 +5921,23 @@ func (e *Engine) commitTx(ctx context.Context, ops []storage.TxOperation, receip
 				Collection: op.Collection, NodeID: op.EdgeSrc,
 			})
 			frames[i+1] = newFrame(recordTypeGraphNodeDrop, lsn, txID, prevLSN, payload)
+		case storage.TxOperationGraphVertexLabel:
+			node := labelNodes[recordKey{collection: op.Collection, id: op.ID}]
+			if node == 0 {
+				if current := collection.Records[op.ID]; current != nil && !current.Deleted {
+					node = current.GraphNodeID
+				}
+			}
+			if node == 0 || op.VertexLabel == "" {
+				return fmt.Errorf("invalid graph label for record %s/%s", op.Collection, op.ID)
+			}
+			owner := op.GraphCollection
+			if owner == "" {
+				owner = op.Collection
+			}
+			labelPayloads[i] = graphVertexLabelPayload{Collection: owner, NodeID: node, Label: op.VertexLabel}
+			payload := encodeGraphVertexLabelPayload(labelPayloads[i])
+			frames[i+1] = newFrame(recordTypeGraphVertexLabel, lsn, txID, prevLSN, payload)
 		default:
 			return fmt.Errorf("unsupported transaction operation type %d", op.Type)
 		}
@@ -5968,6 +6024,13 @@ func (e *Engine) commitTx(ctx context.Context, ops []storage.TxOperation, receip
 			}
 		case storage.TxOperationDelete:
 			e.applyRecordDelete(op.Collection, op.ID, commitLSN)
+		case storage.TxOperationGraphVertexLabel:
+			label := labelPayloads[i]
+			if target := e.graphRecoveryTargets[label.Collection]; target != nil {
+				if err := target.ReplayVertexLabel(label.NodeID, label.Label, commitLSN); err != nil {
+					return err
+				}
+			}
 		}
 	}
 
@@ -5976,6 +6039,38 @@ func (e *Engine) commitTx(ctx context.Context, ops []storage.TxOperation, receip
 		receipt.CommitLSN = commitLSN
 	}
 	return e.maybeCheckpointLocked()
+}
+
+func (e *Engine) validateGraphEdgeChecks(ops []storage.TxOperation) ([]storage.TxOperation, error) {
+	var mutations []storage.TxOperation
+	for i, op := range ops {
+		if op.Type != storage.TxOperationGraphEdgeCheck {
+			if mutations != nil {
+				mutations = append(mutations, op)
+			}
+			continue
+		}
+		if mutations == nil {
+			mutations = make([]storage.TxOperation, 0, len(ops)-1)
+			mutations = append(mutations, ops[:i]...)
+		}
+		reader, ok := e.graphRecoveryTargets[op.Collection].(storage.GraphEdgeSnapshotReader)
+		if !ok {
+			return nil, fmt.Errorf("graph %q does not support relationship validation", op.Collection)
+		}
+		present, weight, props, err := reader.GraphEdgeSnapshot(op.EdgeSrc, op.EdgeTgt, op.EdgeKind)
+		if err != nil {
+			return nil, err
+		}
+		if present != op.GraphEdgeExpectedPresent || present &&
+			(math.Float32bits(weight) != math.Float32bits(op.EdgeWeight) || !bytes.Equal(props, op.EdgeProperties)) {
+			return nil, fmt.Errorf("%w: %s %d->%d kind %d", storage.ErrGraphWriteConflict, op.Collection, op.EdgeSrc, op.EdgeTgt, op.EdgeKind)
+		}
+	}
+	if mutations != nil {
+		return mutations, nil
+	}
+	return ops, nil
 }
 
 // CreateCollection creates a new collection with persisted config.

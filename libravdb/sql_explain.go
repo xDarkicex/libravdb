@@ -19,14 +19,15 @@ const SQLExplainColumn = sqlExplainColumn
 // Estimated rows are intentionally absent: the graph planner does not yet
 // have a cardinality estimator, so reporting an estimate would be misleading.
 type SQLExplainPlan struct {
-	Strategy            string `json:"strategy"`
-	Anchor              string `json:"anchor,omitempty"`
-	ActualRows          uint64 `json:"actual_rows"`
-	GraphExpansions     uint64 `json:"graph_expansions"`
-	PredicateRejections uint64 `json:"predicate_rejections"`
-	IndexHits           uint64 `json:"index_hits"`
-	ExecutionTimeNanos  uint64 `json:"execution_time_ns"`
-	PlanReused          bool   `json:"plan_reused"`
+	Strategy            string            `json:"strategy"`
+	Anchor              string            `json:"anchor,omitempty"`
+	ActualRows          uint64            `json:"actual_rows"`
+	GraphExpansions     uint64            `json:"graph_expansions"`
+	PredicateRejections uint64            `json:"predicate_rejections"`
+	IndexHits           uint64            `json:"index_hits"`
+	ExecutionTimeNanos  uint64            `json:"execution_time_ns"`
+	PlanReused          bool              `json:"plan_reused"`
+	Stages              []SQLExplainStage `json:"stages,omitempty"`
 }
 
 func (db *Database) executeSQLExplain(ctx context.Context, src []byte, doc *parser.QueryDoc, boundParams *optimizer.ParameterSet, legacyParams QueryParams, sessionConfig *SessionConfig, tracker *sqlQueryTracker) (*SearchResults, error) {
@@ -37,19 +38,35 @@ func (db *Database) executeSQLExplain(ctx context.Context, src []byte, doc *pars
 		return nil, fmt.Errorf("invalid EXPLAIN query span")
 	}
 	strategy, anchor, graph := explainGraphShape(src, doc)
-	if strategy == "graph_grouped_match" {
-		if _, pinned := querySnapshotLSN(ctx); db.config.cypherMultiPathWork <= 0 || pinned || len(doc.SelectStmts) != 1 {
+	var stages []SQLExplainStage
+	if strategy == "graph_grouped_match" || strategy == "graph_grouped_merge" {
+		if db.config.cypherMultiPathWork <= 0 {
 			return nil, catalog.ErrMultiPathSourceUnsupported
 		}
-		if !doc.ExplainAnalyze {
-			query := cypherMultiPathQuery{
-				db: db, ctx: ctx, src: src, doc: doc, stmt: &doc.SelectStmts[0], params: boundParams, legacy: legacyParams,
-			}
-			if _, err := query.plan(); err != nil {
-				return nil, err
-			}
-			return sqlExplainResult(SQLExplainPlan{Strategy: strategy}, 0), nil
+		query := cypherMultiPathQuery{db: db, ctx: ctx, src: src, doc: doc, params: boundParams, legacy: legacyParams}
+		var err error
+		if strategy == "graph_grouped_merge" {
+			_, err = query.planMerge(&doc.MergeStmts[0])
+		} else if len(doc.SelectStmts) == 1 {
+			query.stmt = &doc.SelectStmts[0]
+			_, err = query.plan()
+		} else {
+			err = catalog.ErrMultiPathSourceUnsupported
 		}
+		if err != nil {
+			return nil, err
+		}
+		if !doc.ExplainAnalyze {
+			stages = query.explainStages()
+			if strategy == "graph_grouped_merge" {
+				stages = append(stages, SQLExplainStage{Strategy: "merge"})
+			}
+			return sqlExplainResult(SQLExplainPlan{Strategy: strategy, Stages: stages}, 0), nil
+		}
+		if strategy == "graph_grouped_merge" || query.write != nil {
+			return nil, fmt.Errorf("EXPLAIN ANALYZE requires a read-only grouped query")
+		}
+		ctx = context.WithValue(ctx, cypherExplainStagesKey{}, &stages)
 	}
 	if !doc.ExplainAnalyze {
 		return nil, fmt.Errorf("EXPLAIN without ANALYZE is not supported; use EXPLAIN ANALYZE")
@@ -80,6 +97,7 @@ func (db *Database) executeSQLExplain(ctx context.Context, src []byte, doc *pars
 	}
 	plan := SQLExplainPlan{
 		Strategy:            strategy,
+		Stages:              stages,
 		Anchor:              anchor,
 		ActualRows:          actualRows,
 		GraphExpansions:     after.graphExpansions - before.graphExpansions,
@@ -130,6 +148,9 @@ func maxDurationNanos(duration time.Duration) int64 {
 func explainGraphShape(src []byte, doc *parser.QueryDoc) (strategy, anchor string, graph bool) {
 	if doc == nil {
 		return "", "", false
+	}
+	if grouped, ok := any(doc).(interface{ HasGroupedMergeMatchPrefix() bool }); ok && grouped.HasGroupedMergeMatchPrefix() && len(doc.MergeStmts) == 1 {
+		return "graph_grouped_merge", "", true
 	}
 	if source, ok := any(doc).(interface{ HasMultiPathMatchSource() bool }); ok && source.HasMultiPathMatchSource() {
 		return "graph_grouped_match", "", true

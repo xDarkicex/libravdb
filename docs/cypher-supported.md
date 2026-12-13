@@ -152,11 +152,9 @@ queries where the pattern is the primary source relation.
 ### Grouped MATCH (opt-in)
 
 Open the database with `libravdb.WithCypherMultiPathMatch(maxWork)` and a
-positive work budget. Lexer v0.1.15 is the minimum version for the full
-grouped surface: consecutive MATCH clauses, per-clause WHERE, grouped MATCH
-after WITH, native OPTIONAL MATCH, native MATCH EXPLAIN, unbounded star hop
-bounds, named or shortest paths after WITH, and WHERE on grouped MERGE
-prefixes. Lexer v0.1.14 supports the Stage 2 subset.
+positive work budget. Lexer v0.1.16 is the minimum version for the full
+grouped surface, including Stage 4 collection expressions and write clauses.
+Lexer v0.1.15 supports the Stage 3 subset; v0.1.14 supports Stage 2.
 
 ```cypher
 MATCH (a:Person)-[:FOLLOWS]->(b), (b)-[:FOLLOWS]->(c)
@@ -177,27 +175,58 @@ no match.
 
 Named paths return `GraphPath` values with node IDs, relationship types,
 and weights in traversal order. Legacy `shortestPath()` selects one shortest
-route per endpoint pair and can share a relationship with an ordinary path
-in the same clause. It accepts one relationship pattern with a lower bound
-of zero or one. Quantified relationship aliases return ordered lists.
+route per endpoint pair. It accepts one relationship pattern with a lower
+bound of zero or one. Quantified relationship aliases return ordered lists.
 
-WITH can rename or drop bindings, aggregate, order, and paginate before a
-subsequent grouped MATCH. Grouped WITH supports COUNT, SUM, AVG, MIN, and
-MAX. Final ORDER BY uses projected names. Grouped execution uses a single
-graph collection and supports basic scalar WHERE comparisons.
+With the lexer that adds native collection expressions, `nodes(p)` and
+`relationships(p)` return ordered entity lists, and `length(p)` returns the
+hop count. Node values expose their record properties and `id`. Relationship
+values expose their properties and `type(r)`. List indexes support negative
+positions. Slice end positions are exclusive and can be omitted. Map literals,
+list comprehensions, and `UNWIND` work in native Cypher pipelines.
 
-Grouped MERGE evaluates and buffers its prefix matches before writing. It
-uses the same clause boundaries, relationship uniqueness rules, and budget
-as the read pipeline. In a caller-owned epoch, a failed mutation rolls back
-to a savepoint. With the option disabled, grouped MERGE fails before writing.
+```cypher
+MATCH p = (a:Person)-[:FOLLOWS*1..3]->(b:Person)
+WHERE a.id = $person_id
+WITH p AS saved
+UNWIND nodes(saved)[1..] AS person
+RETURN DISTINCT person.id AS id
+ORDER BY id
+```
 
-The pipeline visits bound or ID-constrained patterns first when possible and
-evaluates WHERE conjuncts once their aliases are available. One budget
-covers candidate vertex and relationship visits, rows crossing clauses, and
-buffered bindings. Buffered bindings are charged by estimated width in
-256-byte units. Exhaustion returns SQLSTATE `54000` before returning any rows
-or starting grouped MERGE writes. EXPLAIN reports the grouped plan without
-executing it. EXPLAIN ANALYZE runs it and reports actual rows and graph work.
+`WITH` can rename or drop bindings, aggregate, order, and paginate before
+another `MATCH` or `OPTIONAL MATCH`. Grouped pipelines support `DISTINCT`,
+`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, and `collect`. Optional nulls propagate
+through expressions and are skipped by aggregates that take a value.
+`count(*)` counts null-extended rows. Final `ORDER BY` uses projected names.
+
+Grouped reads can traverse collections in the same SQL graph namespace and
+read sharded records. `QueryAtLSN` uses the retained record and relationship
+snapshot. It reports an error if storage cannot resolve an older incarnation's
+graph identity, such as a record ID deleted and recreated with a new node ID.
+Graph names and labels use the current graph catalog. Grouped write prefixes
+use the selected graph collection.
+
+Grouped `MERGE` buffers its full read prefix before writing. `ON CREATE` and
+`ON MATCH` choose a branch for the whole pattern. Grouped `SET`, `DELETE`, and
+`DETACH DELETE` act on the aliases in scope. The statement keeps its mutations
+inside a savepoint, including when the caller owns the epoch. A failed write
+rolls back to that savepoint. Record versions and relationship snapshots are
+checked before committing competing writes. SQL reports a write conflict with
+SQLSTATE `40001`. Vertex labels created by the
+statement are logged with its record and relationship changes. The opt-in
+must be enabled before grouped writes can run.
+
+The planner visits bound or ID-constrained paths first and evaluates `WHERE`
+conjuncts once their aliases are available. A single work budget covers
+candidate visits, row expansion, and buffered bindings. Buffer charges use
+estimated width in 256-byte units. Exhaustion returns SQLSTATE `54000` and
+discards the statement's results and writes. The pipeline keeps its buffers in
+memory. `EXPLAIN` describes each grouped clause and traversal. `EXPLAIN ANALYZE`
+reports per-stage graph work for reads. Plain `EXPLAIN` also accepts grouped
+`MERGE`.
+
+The collection expressions and write clauses require lexer v0.1.16.
 
 ### SQL `JOIN MATCH` and `OPTIONAL MATCH`
 
