@@ -547,16 +547,14 @@ func (b *BatchInsert) tryProcessChunkFast(ctx context.Context, chunk []*VectorEn
 	// so passing arena-backed entries across insertBatch is invalid ownership.
 	// Keep this bounded request payload on the heap, where the index can retain
 	// it safely; it is not a tenant-sized staging structure.
-	indexEntries := make([]*index.VectorEntry, 0, len(chunk))
-	for _, entry := range chunk {
+	rows := make([]index.VectorEntry, len(chunk))
+	indexEntries := make([]*index.VectorEntry, len(chunk))
+	for i, entry := range chunk {
 		if err := b.validateEntry(entry); err != nil {
 			return nil, false, nil
 		}
-		indexEntries = append(indexEntries, &index.VectorEntry{
-			ID:       entry.ID,
-			Vector:   entry.Vector,
-			Metadata: entry.Metadata,
-		})
+		rows[i] = index.VectorEntry{ID: entry.ID, Vector: entry.Vector, Metadata: entry.Metadata}
+		indexEntries[i] = &rows[i]
 	}
 
 	if err := b.collection.insertBatch(ctx, indexEntries); err != nil {

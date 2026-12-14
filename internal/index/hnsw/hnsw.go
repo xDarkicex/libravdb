@@ -36,37 +36,27 @@ const defaultRepairQueueSize = 65536
 const defaultRepairBatchSize = 64
 
 type inFlightRegistry struct {
+	init   sync.Once
 	idx    atomic.Uint64
 	active atomic.Int32
 	nodes  []uint32
 }
 
-func newInFlightRegistry(arena *memory.Arena) *inFlightRegistry {
-	var slice []uint32
-	if arena != nil {
-		slice, _ = memory.ArenaSlice[uint32](arena, inFlightRegistrySize)
-	}
-	if slice == nil {
-		// Fallback to on-heap if arena allocation fails during initialization
-		slice = make([]uint32, inFlightRegistrySize)
-	} else {
-		slice = slice[:inFlightRegistrySize]
-	}
-
-	// Initialize with Sentinels
-	for i := range slice {
-		slice[i] = SentinelNodeID
-	}
-
-	return &inFlightRegistry{
-		nodes: slice,
+// A private transaction candidate copies existing links without running
+// concurrent graph construction. Allocate its full coordination ring only
+// when the first graph insertion actually needs it.
+func (r *inFlightRegistry) initialize() {
+	r.nodes = make([]uint32, inFlightRegistrySize)
+	for i := range r.nodes {
+		r.nodes[i] = SentinelNodeID
 	}
 }
 
 func (r *inFlightRegistry) Add(id uint32) {
-	if r == nil || r.nodes == nil {
+	if r == nil {
 		return
 	}
+	r.init.Do(r.initialize)
 	r.active.Add(1)
 	i := r.idx.Add(1) - 1
 	atomic.StoreUint32(&r.nodes[i&(inFlightRegistrySize-1)], id)
@@ -82,16 +72,17 @@ func (r *inFlightRegistry) Remove(id uint32) {
 }
 
 func (r *inFlightRegistry) Active() int32 {
-	if r == nil || r.nodes == nil {
+	if r == nil {
 		return 0
 	}
 	return r.active.Load()
 }
 
 func (r *inFlightRegistry) GetSnapshot(buf []uint32) []uint32 {
-	if r == nil || r.nodes == nil {
+	if r == nil {
 		return buf
 	}
+	r.init.Do(r.initialize)
 	buf = buf[:0]
 	end := r.idx.Load()
 	start := uint64(0)
@@ -297,7 +288,7 @@ func NewHNSW(config *Config) (*Index, error) {
 		return nil, cleanupHNSW(fmt.Errorf("failed to create nodeSFL: %w", err), linkSFL.Free, link0SFL.Free)
 	}
 
-	inFlight := newInFlightRegistry(nil)
+	inFlight := &inFlightRegistry{}
 
 	scratchPool := &sync.Pool{
 		New: func() any {

@@ -62,11 +62,21 @@ func parseShardName(name string) (parent string, shardIdx int, ok bool) {
 }
 
 // groupEntriesByShard groups entries by their target shard index.
-func groupEntriesByShard(entries []*index.VectorEntry) map[int][]*index.VectorEntry {
-	groups := make(map[int][]*index.VectorEntry, shardCount)
+func groupEntriesByShard(entries []*index.VectorEntry) [shardCount][]*index.VectorEntry {
+	var counts [shardCount]int
 	for _, entry := range entries {
-		si := shardForID(entry.ID)
-		groups[si] = append(groups[si], entry)
+		counts[shardForID(entry.ID)]++
+	}
+	// Partition a flat pointer array into disjoint, capacity-limited lanes.
+	var groups [shardCount][]*index.VectorEntry
+	slots := make([]*index.VectorEntry, len(entries))
+	for i, n := range counts {
+		groups[i] = slots[:0:n]
+		slots = slots[n:]
+	}
+	for _, entry := range entries {
+		i := shardForID(entry.ID)
+		groups[i] = append(groups[i], entry)
 	}
 	return groups
 }

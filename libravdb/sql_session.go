@@ -9,6 +9,7 @@ import (
 
 	"github.com/xDarkicex/lexer"
 	"github.com/xDarkicex/lexer/parser"
+	"github.com/xDarkicex/libravdb/internal/graph"
 	"github.com/xDarkicex/libravdb/internal/sqlparse"
 )
 
@@ -16,13 +17,32 @@ var ErrSessionClosed = fmt.Errorf("session is closed")
 var ErrEpochAlreadyActive = fmt.Errorf("epoch transaction already active")
 var ErrNoActiveEpoch = fmt.Errorf("no active epoch transaction")
 
+// Session statements start from Background. Embed their immutable base
+// context in the epoch so repeated statements need no WithValue allocation.
+// Timeouts still wrap this base separately for each statement.
+type sessionEpochContext struct {
+	context.Context
+	epoch *EpochTx
+}
+
+func (c *sessionEpochContext) Value(key any) any {
+	if _, ok := key.(epochContextKey); ok {
+		return c.epoch
+	}
+	return c.Context.Value(key)
+}
+
 type SQLSession struct {
-	db       *Database
-	mu       sync.Mutex
-	epoch    *EpochTx
-	prepared map[string]string
-	config   SessionConfig
-	closed   bool
+	db          *Database
+	mu          sync.Mutex
+	epoch       *EpochTx
+	edgeBuffers edgeScratch
+	graphBuffer graph.TxnBuffer
+	graphSlots  map[string]*graph.Txn
+	literals    sqlparse.LiteralEdges
+	prepared    map[string]string
+	config      SessionConfig
+	closed      bool
 }
 
 func (db *Database) NewSQLSession(ctx context.Context) (*SQLSession, error) {
@@ -64,6 +84,9 @@ func (s *SQLSession) ExecWithParams(sql string, params QueryParams) error {
 		return ErrSessionClosed
 	}
 
+	if n, err := s.tryLiteralEdges(sql, params); n != 0 {
+		return err
+	}
 	doc, err := parseSQL(sql)
 	if err != nil {
 		return err
@@ -98,6 +121,12 @@ func (s *SQLSession) QueryWithParams(sql string, params QueryParams) (*SearchRes
 		return nil, ErrSessionClosed
 	}
 
+	if n, err := s.tryLiteralEdges(sql, params); n != 0 {
+		if err != nil {
+			return nil, err
+		}
+		return &SearchResults{Total: n}, nil
+	}
 	doc, err := parseSQL(sql)
 	if err != nil {
 		return nil, err
@@ -127,8 +156,7 @@ func (s *SQLSession) QueryWithParams(sql string, params QueryParams) (*SearchRes
 		return &SearchResults{}, nil
 	}
 	if s.epoch != nil {
-		ctx := s.epoch.Context(context.Background())
-		ctx, cancel := s.withStatementTimeout(ctx)
+		ctx, cancel := s.withStatementTimeout(&s.epoch.sessionCtx)
 		defer cancel()
 		return s.db.queryWithSessionConfig(ctx, sql, params, &s.config)
 	}
@@ -189,7 +217,7 @@ func (s *SQLSession) executePrepared(doc *parser.QueryDoc, src string) (*SearchR
 		params["$"+strconv.Itoa(int(i)+1)] = value
 	}
 	if s.epoch != nil {
-		ctx, cancel := s.withStatementTimeout(s.epoch.Context(context.Background()))
+		ctx, cancel := s.withStatementTimeout(&s.epoch.sessionCtx)
 		defer cancel()
 		return s.db.queryWithSessionConfig(ctx, query, params, &s.config)
 	}
@@ -251,6 +279,20 @@ func (s *SQLSession) Close() error {
 	return nil
 }
 
+// finishEpoch runs under s.mu after successful synchronous publication or
+// rollback. Failed epochs never lend their buffers to a new transaction.
+func (s *SQLSession) finishEpoch() {
+	e := s.epoch
+	e.edgeScratch.moveBuffers(&s.edgeBuffers)
+	if len(e.graphs) <= 16 {
+		clear(e.graphs)
+		s.graphSlots = e.graphs
+	}
+	e.graphs, e.graphBuffer = nil, nil
+	s.graphBuffer.Reset()
+	s.epoch = nil
+}
+
 func (s *SQLSession) handleTransactionStmts(stmts []parser.TransactionStmt, params QueryParams) error {
 	for _, stmt := range stmts {
 		switch stmt.Kind {
@@ -262,7 +304,11 @@ func (s *SQLSession) handleTransactionStmts(stmts []parser.TransactionStmt, para
 			if err != nil {
 				return fmt.Errorf("BEGIN EPOCH: %w", err)
 			}
+			epoch.sessionCtx = sessionEpochContext{Context: context.Background(), epoch: epoch}
+			epoch.graphBuffer = &s.graphBuffer
+			epoch.graphs, s.graphSlots = s.graphSlots, nil
 			s.epoch = epoch
+			s.edgeBuffers.moveBuffers(&epoch.edgeScratch)
 
 		case parser.TransactionCommit:
 			if s.epoch == nil {
@@ -271,7 +317,7 @@ func (s *SQLSession) handleTransactionStmts(stmts []parser.TransactionStmt, para
 			if err := s.epoch.Commit(context.Background()); err != nil {
 				return fmt.Errorf("COMMIT: %w", err)
 			}
-			s.epoch = nil
+			s.finishEpoch()
 
 		case parser.TransactionRollback:
 			if s.epoch == nil {
@@ -280,7 +326,7 @@ func (s *SQLSession) handleTransactionStmts(stmts []parser.TransactionStmt, para
 			if err := s.epoch.Rollback(context.Background()); err != nil {
 				return fmt.Errorf("ROLLBACK: %w", err)
 			}
-			s.epoch = nil
+			s.finishEpoch()
 
 		case parser.TransactionSavepoint:
 			if s.epoch == nil {
@@ -315,8 +361,7 @@ func (s *SQLSession) handleTransactionStmts(stmts []parser.TransactionStmt, para
 
 func (s *SQLSession) executeStatements(sql string, params QueryParams) error {
 	if s.epoch != nil {
-		ctx := s.epoch.Context(context.Background())
-		ctx, cancel := s.withStatementTimeout(ctx)
+		ctx, cancel := s.withStatementTimeout(&s.epoch.sessionCtx)
 		defer cancel()
 		_, err := s.db.queryWithSessionConfig(ctx, sql, params, &s.config)
 		return err
@@ -358,7 +403,7 @@ func parseSQL(sql string) (*parser.QueryDoc, error) {
 	}
 
 	stmtCount := rootSelectCount + len(doc.InsertStmts) +
-		len(doc.InsertGraphEdgeStmts) + len(doc.UpdateStmts) +
+		min(1, len(doc.InsertGraphEdgeStmts)) + len(doc.UpdateStmts) +
 		len(doc.DeleteStmts) + len(doc.CreateTableStmts) + len(doc.CreateEdgeTypeStmts) +
 		len(doc.DropTableStmts) + len(doc.CreateIndexStmts) +
 		len(doc.DropIndexStmts) + len(doc.AlterTableStmts) +

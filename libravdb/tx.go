@@ -31,6 +31,9 @@ type ctxKeySkipFKValidation struct{}
 type transactionContextKey struct{}
 
 func withTransactionContext(ctx context.Context, tx *transaction) context.Context {
+	if ctx == context.Background() && tx != nil && tx.background.tx == tx {
+		return &tx.background
+	}
 	return context.WithValue(ctx, transactionContextKey{}, tx)
 }
 
@@ -50,7 +53,7 @@ var (
 	ErrTxReceiptUnsupported = errors.New("exact transaction commit receipts unsupported")
 	ErrTxEngineUnsupported  = errors.New("storage engine does not support transactions")
 	ErrTxConflict           = errors.New("transaction conflict")
-	ErrRecordNotFound       = errors.New("record not found")
+	ErrRecordNotFound       = storage.ErrRecordNotFound
 	ErrVersionConflict      = errors.New("version conflict")
 	// ErrForeignKeyCycle is returned when a cascading delete would revisit a
 	// row already on the current cascade stack.  Failing the transaction is
@@ -164,7 +167,28 @@ func (op txMutation) updatedMetadata(base map[string]interface{}) map[string]int
 	return mergeMetadata(base, op.metadata)
 }
 
+type endpointKey struct{ collection, id string }
+
+// A transaction can reuse its own immutable Background wrapper. Contexts
+// carrying cancellation, epoch state or other caller values stay per-call.
+type txBackground struct {
+	context.Context
+	tx *transaction
+}
+
+func (c *txBackground) Value(key any) any {
+	if _, ok := key.(transactionContextKey); ok {
+		return c.tx
+	}
+	return c.Context.Value(key)
+}
+
 type transaction struct {
+	background txBackground
+	vectorTail []float32
+	// Lazily maintained only for epochs querying graph endpoints.
+	endpoints  map[endpointKey]bool
+	indexedOps int
 	db         *Database
 	ops        []txMutation
 	graphDrops []txGraphDrop
@@ -232,7 +256,9 @@ func (db *Database) BeginTx(ctx context.Context) (Tx, error) {
 		db.metrics.TxBegins.Inc()
 	}
 
-	return &transaction{db: db}, nil
+	tx := &transaction{db: db}
+	tx.background = txBackground{context.Background(), tx}
+	return tx, nil
 }
 
 // BeginTxWithReceipt starts a transaction whose commit can return the exact
@@ -284,59 +310,11 @@ func (db *Database) WithTxReceipt(ctx context.Context, fn func(tx ReceiptTx) err
 }
 
 func (tx *transaction) Insert(ctx context.Context, collection, id string, vector []float32, metadata map[string]interface{}) error {
-	ctx = withTransactionContext(ctx, tx)
-	if err := tx.validateStage(ctx, collection, id, vector, true); err != nil {
-		return err
-	}
-	coll, err := tx.db.GetCollection(collection)
-	if err != nil {
-		return err
-	}
-	metadata, err = tx.prepareInsertMetadata(coll, metadata)
-	if err != nil {
-		return err
-	}
-	if err := coll.validateForeignKeys(ctx, id, metadata); err != nil {
-		return err
-	}
-	if err := coll.validateUniqueConstraints(ctx, id, metadata); err != nil {
-		return err
-	}
-	return tx.append(txMutation{
-		kind:       txMutationInsert,
-		collection: collection,
-		id:         id,
-		vector:     cloneVector(vector),
-		metadata:   cloneMetadata(metadata),
-	})
+	return tx.stagePut(ctx, collection, id, vector, metadata, txMutationInsert, false)
 }
 
 func (tx *transaction) InsertOwned(ctx context.Context, collection, id string, vector []float32, metadata map[string]interface{}) error {
-	ctx = withTransactionContext(ctx, tx)
-	if err := tx.validateStage(ctx, collection, id, vector, true); err != nil {
-		return err
-	}
-	coll, err := tx.db.GetCollection(collection)
-	if err != nil {
-		return err
-	}
-	metadata, err = tx.prepareInsertMetadata(coll, metadata)
-	if err != nil {
-		return err
-	}
-	if err := coll.validateForeignKeys(ctx, id, metadata); err != nil {
-		return err
-	}
-	if err := coll.validateUniqueConstraints(ctx, id, metadata); err != nil {
-		return err
-	}
-	return tx.append(txMutation{
-		kind:       txMutationInsert,
-		collection: collection,
-		id:         id,
-		vector:     vector,
-		metadata:   metadata,
-	})
+	return tx.stagePut(ctx, collection, id, vector, metadata, txMutationInsert, true)
 }
 
 func (tx *transaction) Update(ctx context.Context, collection, id string, vector []float32, metadata map[string]interface{}) error {
@@ -348,49 +326,47 @@ func (tx *transaction) UpdateOwned(ctx context.Context, collection, id string, v
 }
 
 func (tx *transaction) Upsert(ctx context.Context, collection, id string, vector []float32, metadata map[string]interface{}) error {
-	ctx = withTransactionContext(ctx, tx)
-	if err := tx.validateStage(ctx, collection, id, vector, true); err != nil {
-		return err
-	}
-	coll, err := tx.db.GetCollection(collection)
-	if err != nil {
-		return err
-	}
-	metadata, err = tx.prepareInsertMetadata(coll, metadata)
-	if err != nil {
-		return err
-	}
-	if err := coll.validateForeignKeys(ctx, id, metadata); err != nil {
-		return err
-	}
-	if err := coll.validateUniqueConstraints(ctx, id, metadata); err != nil {
-		return err
-	}
-	return tx.append(txMutation{
-		kind:       txMutationUpsert,
-		collection: collection,
-		id:         id,
-		vector:     cloneVector(vector),
-		metadata:   cloneMetadata(metadata),
-	})
+	return tx.stagePut(ctx, collection, id, vector, metadata, txMutationUpsert, false)
 }
 
-// prepareInsertMetadata creates the transaction-owned metadata image and
-// applies schema defaults and CHECK constraints before any FK/UNIQUE check or
-// mutation-log append. The caller's map is never mutated.
-func (tx *transaction) prepareInsertMetadata(coll *Collection, metadata map[string]interface{}) (map[string]interface{}, error) {
-	prepared := cloneMetadata(metadata)
-	if prepared == nil {
-		prepared = make(map[string]interface{})
+func (tx *transaction) stagePut(ctx context.Context, collection, id string, vector []float32, metadata map[string]interface{}, kind txMutationKind, owned bool) error {
+	coll, err := tx.stageCollection(ctx, collection, id, vector, true)
+	if err != nil {
+		return err
 	}
-	coll.applyDefaults(prepared)
-	if err := coll.validateNotNullConstraints(prepared); err != nil {
-		return nil, err
+	ctx = withTransactionContext(ctx, tx)
+	metadata, err = coll.preparePut(ctx, id, metadata)
+	if err != nil {
+		return err
 	}
-	if err := coll.validateCheckConstraints(prepared); err != nil {
-		return nil, err
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if tx.closed {
+		return ErrTxClosed
 	}
-	return prepared, nil
+	if !owned {
+		vector = tx.copyPutVector(vector)
+	}
+	tx.ops = append(tx.ops, txMutation{kind: kind, collection: collection, id: id, vector: vector, metadata: metadata})
+	return nil
+}
+
+// copyPutVector packs repeated writes into bounded flat blocks. The first
+// write pays only for its own vector. Each view has exact capacity so an
+// append cannot corrupt its neighbor. Caller holds tx.mu.
+func (tx *transaction) copyPutVector(src []float32) []float32 {
+	n := len(src)
+	if n == 0 || len(tx.ops) == 0 || n > 2048 {
+		return cloneVector(src)
+	}
+	if len(tx.vectorTail) < n {
+		rows := min(4096/n, min(32, len(tx.ops)))
+		tx.vectorTail = make([]float32, n*rows)
+	}
+	dst := tx.vectorTail[:n:n]
+	copy(dst, src)
+	tx.vectorTail = tx.vectorTail[n:]
+	return dst
 }
 
 // Rename stages a primary-key/physical-key migration. The commit state turns
@@ -468,50 +444,53 @@ func (tx *transaction) currentRecord(ctx context.Context, collection, id string)
 		if !isNotFoundError(err) && !errors.Is(err, ErrRecordNotFound) {
 			return Record{}, err
 		}
-		rec = Record{ID: id}
-		// A missing base record is only valid if a later staged insert creates it.
-		rec.Metadata = nil
-		rec.Vector = nil
+		rec = Record{}
 	}
-	present := err == nil
-	tx.mu.Lock()
-	ops := append([]txMutation(nil), tx.ops...)
-	tx.mu.Unlock()
-	for _, op := range ops {
-		if op.collection != collection {
-			continue
-		}
-		switch op.kind {
-		case txMutationDelete:
-			if op.id == id {
-				present = false
-			}
-		case txMutationInsert, txMutationUpsert:
-			if op.id == id {
-				rec = Record{ID: id, Vector: cloneVector(op.vector), Metadata: cloneMetadata(op.metadata)}
-				present = true
-			}
-		case txMutationUpdate:
-			if op.id == id && present {
-				if op.vector != nil {
-					rec.Vector = cloneVector(op.vector)
-				}
-				rec.Metadata = op.updatedMetadata(rec.Metadata)
-			}
-		case txMutationRename:
-			if op.oldID == id {
-				present = false
-			}
-			if op.id == id {
-				rec = Record{ID: id, Vector: cloneVector(op.vector), Metadata: cloneMetadata(op.metadata)}
-				present = true
-			}
-		}
-	}
-	if !present {
+	rec = tx.overlayRecord(collection, id, rec)
+	if rec.ID == "" {
 		return Record{}, fmt.Errorf("%w: vector with ID %s not found", ErrRecordNotFound, id)
 	}
 	return rec, nil
+}
+
+func (tx *transaction) overlayRecord(collection, id string, rec Record) Record {
+	// Keep the mutation slice stable without copying the whole transaction
+	// on every point read. No storage calls are made while holding tx.mu.
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	for i := range tx.ops {
+		op := &tx.ops[i]
+		if op.collection != collection {
+			continue
+		}
+		if op.kind == txMutationRename && op.oldID == id {
+			rec = Record{}
+		}
+		if op.id == id {
+			rec = op.applyRecord(rec)
+		}
+	}
+	return rec
+}
+
+// applyRecord applies the destination side of a staged mutation. Callers
+// invalidate the old key of a rename before applying the new key.
+func (op *txMutation) applyRecord(rec Record) Record {
+	switch op.kind {
+	case txMutationDelete:
+		return Record{}
+	case txMutationInsert, txMutationUpsert, txMutationRename:
+		return Record{ID: op.id, Vector: cloneVector(op.vector), Metadata: cloneMetadata(op.metadata)}
+	case txMutationUpdate:
+		if rec.ID == "" {
+			return rec
+		}
+		if op.vector != nil {
+			rec.Vector = cloneVector(op.vector)
+		}
+		rec.Metadata = op.updatedMetadata(rec.Metadata)
+	}
+	return rec
 }
 
 // visibleRecords reconstructs one collection's transaction-local relation:
@@ -1073,6 +1052,9 @@ func (tx *transaction) Rollback(ctx context.Context) error {
 	}
 	tx.closed = true
 	tx.ops = nil
+	tx.vectorTail = nil
+	tx.endpoints = nil
+	tx.indexedOps = 0
 	tx.graphDrops = nil
 	for _, hook := range tx.graphHooks {
 		if hook.txn != nil {
@@ -1134,26 +1116,46 @@ func (tx *transaction) append(op txMutation) error {
 }
 
 func (tx *transaction) validateStage(ctx context.Context, collection, id string, vector []float32, requireVector bool) error {
+	_, err := tx.stageCollection(ctx, collection, id, vector, requireVector)
+	return err
+}
+
+func (tx *transaction) stageCollection(ctx context.Context, collection, id string, vector []float32, requireVector bool) (*Collection, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return nil, err
 	}
 	if collection == "" {
-		return fmt.Errorf("%w: collection name cannot be empty", ErrTxValidation)
+		return nil, fmt.Errorf("%w: collection name cannot be empty", ErrTxValidation)
 	}
 	if id == "" {
-		return fmt.Errorf("%w: vector ID cannot be empty", ErrTxValidation)
+		return nil, fmt.Errorf("%w: vector ID cannot be empty", ErrTxValidation)
 	}
 	coll, err := tx.db.GetCollection(collection)
 	if err != nil {
-		return fmt.Errorf("%w: %v", ErrCollectionNotFound, err)
+		return nil, fmt.Errorf("%w: %v", ErrCollectionNotFound, err)
 	}
 	if requireVector && len(vector) != coll.config.Dimension {
-		return fmt.Errorf("%w: vector dimension %d does not match collection dimension %d", ErrTxValidation, len(vector), coll.config.Dimension)
+		return nil, fmt.Errorf("%w: vector dimension %d does not match collection dimension %d", ErrTxValidation, len(vector), coll.config.Dimension)
 	}
 	if !requireVector && vector != nil && len(vector) != coll.config.Dimension {
-		return fmt.Errorf("%w: vector dimension %d does not match collection dimension %d", ErrTxValidation, len(vector), coll.config.Dimension)
+		return nil, fmt.Errorf("%w: vector dimension %d does not match collection dimension %d", ErrTxValidation, len(vector), coll.config.Dimension)
 	}
-	return nil
+	return coll, nil
+}
+
+// Reuse a single operation stream as-is. Mixed commits preserve order
+// without growing or overwriting the engine's prepared record buffer.
+func combineWALOps(records, edges, hooks []storage.TxOperation) []storage.TxOperation {
+	if len(edges) == 0 && len(hooks) == 0 {
+		return records
+	}
+	if len(records) == 0 && len(hooks) == 0 {
+		return edges
+	}
+	combined := make([]storage.TxOperation, 0, len(records)+len(edges)+len(hooks))
+	combined = append(combined, records...)
+	combined = append(combined, edges...)
+	return append(combined, hooks...)
 }
 
 // commitTxWithGraph commits record operations through the standard flow,
@@ -1299,13 +1301,7 @@ func (db *Database) commitTxWithGraphReceipt(ctx context.Context, ops []txMutati
 	defer closeIndexes(newIndexes)
 
 	// Append graph ops to the same WAL transaction.
-	combinedOps := preparedOps
-	if len(graphOps) > 0 {
-		combinedOps = append(append([]storage.TxOperation{}, preparedOps...), graphOps...)
-	}
-	if len(initialGraphOps) > 0 {
-		combinedOps = append(append([]storage.TxOperation{}, combinedOps...), initialGraphOps...)
-	}
+	combinedOps := combineWALOps(preparedOps, graphOps, initialGraphOps)
 
 	var commitLSN uint64
 	needExactLSN := receipt != nil || innerGraphApplyFn != nil || graphApplyFn != nil
@@ -1853,7 +1849,7 @@ func buildTransactionState(ctx context.Context, collections map[string]*Collecti
 
 	for _, name := range names {
 		collection := collections[name]
-		if _, isDelta := collection.index.(index.DeltaIndex); isDelta {
+		if _, isDelta := collection.index.(index.DeltaIndex); isDelta || canCopyHNSW(collection, len(ops)) {
 			flat, err := newFlatTxCollectionState(ops, name)
 			if err != nil {
 				return fail(err)
@@ -2145,6 +2141,10 @@ func (s *txCommitState) buildIndexes(ctx context.Context, names []string, logger
 	for _, name := range names {
 		colStart := time.Now()
 		state := s.collections[name]
+		if candidate := state.copyHNSW(ctx); candidate != nil {
+			indexes[name] = candidate
+			continue
+		}
 		entries, err := state.indexRebuildEntries(ctx)
 		if err != nil {
 			closeIndexes(indexes)

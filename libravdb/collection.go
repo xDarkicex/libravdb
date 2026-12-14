@@ -1228,27 +1228,8 @@ func (c *Collection) Insert(ctx context.Context, id string, vector []float32, me
 			len(vector), c.config.Dimension)
 	}
 
-	// Preflight: apply column DEFAULTs for omitted columns. A nil metadata map
-	// still needs to receive defaults, so materialize a private map first.
-	metadata = c.metadataWithDefaults(metadata)
-
-	// Preflight: enforce all declared NOT NULL columns after defaults.
-	if err := c.validateNotNullConstraints(metadata); err != nil {
-		return err
-	}
-
-	// Preflight: validate CHECK constraints.
-	if err := c.validateCheckConstraints(metadata); err != nil {
-		return err
-	}
-
-	// Preflight: validate foreign key constraints.
-	if err := c.validateForeignKeys(ctx, id, metadata); err != nil {
-		return err
-	}
-
-	// Preflight: validate UNIQUE constraints.
-	if err := c.validateUniqueConstraints(ctx, id, metadata); err != nil {
+	metadata, err = c.preparePut(ctx, id, metadata)
+	if err != nil {
 		return err
 	}
 
@@ -1465,22 +1446,9 @@ func (c *Collection) insertBatch(ctx context.Context, entries []*index.VectorEnt
 		}
 	}
 
-	// Batch inserts use a lower-level storage path than Collection.Insert, so
-	// repeat the schema-constraint preflight here. Without this check SQL
-	// INSERT (which is intentionally batched) could bypass FK and UNIQUE
-	// enforcement while direct Go inserts correctly rejected the same row.
 	for _, entry := range entries {
-		entry.Metadata = c.metadataWithDefaults(entry.Metadata)
-		if err := c.validateNotNullConstraints(entry.Metadata); err != nil {
-			return err
-		}
-		if err := c.validateCheckConstraints(entry.Metadata); err != nil {
-			return err
-		}
-		if err := c.validateForeignKeys(ctx, entry.ID, entry.Metadata); err != nil {
-			return err
-		}
-		if err := c.validateUniqueConstraints(ctx, entry.ID, entry.Metadata); err != nil {
+		entry.Metadata, err = c.preparePut(ctx, entry.ID, entry.Metadata)
+		if err != nil {
 			return err
 		}
 	}
@@ -1846,17 +1814,8 @@ func (c *Collection) Upsert(ctx context.Context, id string, vector []float32, me
 		return fmt.Errorf("vector dimension %d does not match collection dimension %d",
 			len(vector), c.config.Dimension)
 	}
-	metadata = c.metadataWithDefaults(metadata)
-	if err := c.validateNotNullConstraints(metadata); err != nil {
-		return err
-	}
-	if err := c.validateCheckConstraints(metadata); err != nil {
-		return err
-	}
-	if err := c.validateForeignKeys(ctx, id, metadata); err != nil {
-		return err
-	}
-	if err := c.validateUniqueConstraints(ctx, id, metadata); err != nil {
+	metadata, err = c.preparePut(ctx, id, metadata)
+	if err != nil {
 		return err
 	}
 	release, err := c.acquireWrite(ctx)
@@ -2309,29 +2268,13 @@ func isNotFoundError(err error) bool {
 
 // InsertBatch inserts multiple vectors using the public collection API.
 func (c *Collection) InsertBatch(ctx context.Context, entries []VectorEntry) error {
-	// Preflight: apply DEFAULTs, then validate NOT NULL, CHECK, FK, and UNIQUE.
-	for i := range entries {
-		entries[i].Metadata = c.metadataWithDefaults(entries[i].Metadata)
-		if err := c.validateNotNullConstraints(entries[i].Metadata); err != nil {
-			return err
-		}
-		if err := c.validateCheckConstraints(entries[i].Metadata); err != nil {
-			return err
-		}
-		if err := c.validateForeignKeys(ctx, entries[i].ID, entries[i].Metadata); err != nil {
-			return err
-		}
-		if err := c.validateUniqueConstraints(ctx, entries[i].ID, entries[i].Metadata); err != nil {
-			return err
-		}
-	}
-	indexEntries := make([]*index.VectorEntry, 0, len(entries))
-	for _, entry := range entries {
-		indexEntries = append(indexEntries, &index.VectorEntry{
-			ID:       entry.ID,
-			Vector:   entry.Vector,
-			Metadata: entry.Metadata,
-		})
+	// insertBatch applies defaults, takes metadata ownership and validates
+	// constraints once. Keep stable pointers into a single flat allocation.
+	rows := make([]index.VectorEntry, len(entries))
+	indexEntries := make([]*index.VectorEntry, len(entries))
+	for i, entry := range entries {
+		rows[i] = index.VectorEntry{ID: entry.ID, Vector: entry.Vector, Metadata: entry.Metadata}
+		indexEntries[i] = &rows[i]
 	}
 	return c.insertBatch(ctx, indexEntries)
 }
@@ -2488,10 +2431,42 @@ func (c *Collection) applyDefaults(metadata map[string]interface{}) {
 	}
 }
 
-// metadataWithDefaults returns metadata prepared for a write. It preserves
-// the historical in-place mutation behavior for non-nil maps, while ensuring
-// a nil map can receive DEFAULT values. This is used by every direct
-// collection write path before NOT NULL/CHECK validation.
+// Physical config may omit schema after reopen. Only skip the full
+// validation path when both config and the current catalog agree.
+func (c *Collection) plainVectorWrites() bool {
+	c.mu.RLock()
+	cfg := c.config
+	plain := cfg != nil && len(cfg.MetadataSchema) == 0 && len(cfg.ColumnConstraints) == 0 &&
+		len(cfg.NamedUniqueConstraints) == 0 && len(cfg.ForeignKeys) == 0 && len(cfg.CheckConstraints) == 0 && len(cfg.ColumnDefaults) == 0
+	c.mu.RUnlock()
+	return plain && c.catalogSnapshot().HasOnlyRecordKey(catalog.HashIdentifier(c.name))
+}
+
+// preparePut is shared by direct, batched, and transactional puts. Keep a
+// private metadata tree even when no defaults or constraints are present.
+func (c *Collection) preparePut(ctx context.Context, id string, metadata map[string]interface{}) (map[string]interface{}, error) {
+	if c.plainVectorWrites() {
+		if metadata == nil {
+			return make(map[string]interface{}), nil
+		}
+		return cloneMetadata(metadata), nil
+	}
+	m := c.metadataWithDefaults(metadata)
+	if err := c.validateNotNullConstraints(m); err != nil {
+		return nil, err
+	}
+	if err := c.validateCheckConstraints(m); err != nil {
+		return nil, err
+	}
+	if err := c.validateForeignKeys(ctx, id, m); err != nil {
+		return nil, err
+	}
+	if err := c.validateUniqueConstraints(ctx, id, m); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
 func (c *Collection) metadataWithDefaults(metadata map[string]interface{}) map[string]interface{} {
 	// Writes always take ownership of a private, recursively cloned image.
 	// This is especially important for JSON/JSONB maps and arrays, which are
@@ -2514,11 +2489,12 @@ func (c *Collection) validateNotNullConstraints(metadata map[string]interface{})
 	if c == nil {
 		return nil
 	}
+	idHash := catalog.HashIdentifier("id")
 	required := make(map[uint64]string)
 	c.mu.RLock()
 	if c.config != nil {
 		for name, flags := range c.config.ColumnConstraints {
-			if flags&catalog.ColFlagNotNull != 0 {
+			if flags&catalog.ColFlagNotNull != 0 && catalog.HashIdentifier(name) != idHash {
 				required[catalog.HashIdentifier(name)] = name
 			}
 		}
@@ -2539,7 +2515,7 @@ func (c *Collection) validateNotNullConstraints(metadata map[string]interface{})
 					break
 				}
 				col := (*catalog.ColumnDef)(unsafe.Pointer(&data[offset]))
-				if col.Flags&catalog.ColFlagNotNull == 0 {
+				if col.Flags&catalog.ColFlagNotNull == 0 || col.NameHash == idHash {
 					continue
 				}
 				name := cat.ColumnName(table, col)
@@ -2552,12 +2528,12 @@ func (c *Collection) validateNotNullConstraints(metadata map[string]interface{})
 
 	// The physical record key is supplied separately from metadata. Its
 	// non-null/empty validation remains the existing ID validation contract.
-	idHash := catalog.HashIdentifier("id")
+	if len(required) == 0 {
+		return c.validateJSONFields(metadata)
+	}
 	names := make([]string, 0, len(required))
-	for hash, name := range required {
-		if hash != idHash {
-			names = append(names, name)
-		}
+	for _, name := range required {
+		names = append(names, name)
 	}
 	sort.Slice(names, func(i, j int) bool {
 		return strings.ToLower(names[i]) < strings.ToLower(names[j])
@@ -2748,26 +2724,57 @@ func (c *Collection) validateUniqueConstraints(ctx context.Context, id string, m
 		named[name] = append([]string(nil), columns...)
 	}
 	c.mu.RUnlock()
-	if len(named) > 0 {
-		records, err := recordsVisibleInContext(ctx, c)
-		if err == nil {
-			for name, columns := range named {
-				key, ok := namedUniqueKey(id, metadata, columns)
-				if !ok {
-					continue // SQL NULL does not participate in UNIQUE conflicts.
-				}
-				for _, record := range records {
-					if record.ID == id {
-						continue
-					}
-					other, otherOK := namedUniqueKey(record.ID, record.Metadata, columns)
-					if otherOK && other == key {
-						return fmt.Errorf("UNIQUE constraint %q violation", name)
-					}
-				}
+	scope, _ := ctx.Value(conflictScopeKey{}).(*conflictRows)
+	if scope != nil && scope.col != c {
+		scope = nil
+	}
+	if err := c.validateNamedKeys(ctx, id, metadata, named, scope); err != nil {
+		return err
+	}
+	return c.validateColumnKeys(ctx, id, metadata, scope)
+}
+
+func (c *Collection) validateNamedKeys(ctx context.Context, id string, metadata map[string]interface{}, named map[string][]string, scope *conflictRows) error {
+	var records []Record
+	for name, columns := range named {
+		key, ok := namedUniqueKey(id, metadata, columns)
+		if !ok {
+			continue
+		}
+		if scope != nil && sameColumnSet(scope.target, columns) {
+			if scope.takenByOther(key, id) {
+				return fmt.Errorf("UNIQUE constraint %q violation", name)
+			}
+			continue
+		}
+		if records == nil {
+			var err error
+			records, err = recordsVisibleInContext(ctx, c)
+			if err != nil {
+				return err
 			}
 		}
+		if uniqueKeyTaken(records, id, key, columns) {
+			return fmt.Errorf("UNIQUE constraint %q violation", name)
+		}
 	}
+	return nil
+}
+
+func uniqueKeyTaken(records []Record, id, key string, columns []string) bool {
+	for _, record := range records {
+		if record.ID == id {
+			continue
+		}
+		other, ok := namedUniqueKey(record.ID, record.Metadata, columns)
+		if ok && other == key {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Collection) validateColumnKeys(ctx context.Context, id string, metadata map[string]interface{}, scope *conflictRows) error {
 	cat := c.catalogSnapshot()
 	if cat == nil {
 		return nil
@@ -2788,21 +2795,38 @@ func (c *Collection) validateUniqueConstraints(ctx context.Context, id string, m
 			if catalog.HashIdentifier(key) != col.NameHash {
 				continue
 			}
-			valStr := recordMetaToString(val)
-			existing, err := c.ListByMetadata(ctx, key, val)
-			if err != nil {
-				continue
-			}
-			for _, rec := range existing {
-				if rec.ID != id {
-					return fmt.Errorf(
-						"UNIQUE constraint violation: value %q already exists in column %q",
-						valStr, key)
-				}
+			if err := c.validateColumnKey(ctx, id, key, val, scope); err != nil {
+				return err
 			}
 		}
 	}
 	return nil
+}
+
+func (c *Collection) validateColumnKey(ctx context.Context, id, key string, val interface{}, scope *conflictRows) error {
+	if val == nil {
+		return nil
+	}
+	if text, ok := val.(string); ok && scope != nil && len(scope.target) == 1 && strings.EqualFold(scope.target[0], key) {
+		if scope.takenByOther(text, id) {
+			return uniqueColumnError(text, key)
+		}
+		return nil
+	}
+	existing, err := c.ListByMetadata(ctx, key, val)
+	if err != nil {
+		return err
+	}
+	for _, rec := range existing {
+		if rec.ID != id {
+			return uniqueColumnError(recordMetaToString(val), key)
+		}
+	}
+	return nil
+}
+
+func uniqueColumnError(value, key string) error {
+	return fmt.Errorf("UNIQUE constraint violation: value %q already exists in column %q", value, key)
 }
 
 func (c *Collection) catalogSnapshot() *catalog.Catalog {

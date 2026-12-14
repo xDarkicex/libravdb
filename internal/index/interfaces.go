@@ -1002,3 +1002,10 @@ func NewBTree(config *BTreeConfig) (Index, error) {
 	}
 	return &btreeWrapper{index: idx}, nil
 }
+
+// CopyHNSWTopology prepares a detached index while the collection is locked.
+func CopyHNSWTopology(ctx context.Context, destination, source Index, validate func(string, uint32, []float32) bool) bool {
+	dst, ok := destination.(*hnswWrapper)
+	src, supported := source.(*hnswWrapper)
+	return ok && supported && dst.index.CopyTopologyFrom(ctx, src.index, validate)
+}

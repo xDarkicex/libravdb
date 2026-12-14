@@ -2,6 +2,17 @@
 
 All releases follow [Go module versioning](https://go.dev/doc/modules/version-numbers). The Go module path is `github.com/xDarkicex/libravdb` (major version 1). Human release numbers are mapped to Go module versions below.
 
+## 1.6.40 - 2026-12-14
+
+### Batched graph and vector ingestion
+
+- Added Python `SQLSession.add_graph_edges()` for ordered, mixed-table edge batches and `add_outgoing_edges()` for fanout from one source. Added packed UTF-8 C input alongside pointer-array columns.
+- Added a direct SQL fast path for qualified literal edge batches, with validation and the general parser retained for parameters and other SQL forms.
+- Reuse graph transaction and staging buffers across serialized SQL session epochs. Warmed, qualified, property-free native staging measures zero allocations per 128 edges on Apple M2.
+- Reduced staged vector insert and upsert allocations with flat vector blocks. Reworked vector batch metadata preparation and shard partitioning.
+- Trigger earlier durable WAL flush for large batches under default group-commit settings, with sync-error visibility tests.
+- Added allocation, throughput, rollback, C-buffer ownership, recovery, and batch API regression coverage and benchmarks.
+
 ## 1.6.39 - 2026-12-13
 
 ### Cross-table graph edges and repeatable schema setup

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/rand"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -45,16 +46,7 @@ type Txn struct {
 	ID        uint64
 	walWriter storage.GraphWALWriter
 	store     *graphStore
-	adds      []storage.GraphEdgeOp
-	removes   []storage.GraphEdgeOp
-	nodeDrops []storage.GraphNodeDropOp
-	closed    bool
-
-	// orderedOps records every mutation in append order for savepoint rollback
-	// replay. It is the canonical ordered history; the add/remove/nodeDrop slices
-	// are derived from it and must remain consistent.
-	orderedOps []StagedGraphOp
-
+	*txnMutations
 	// epochLSN is the snapshot LSN for read isolation. When >0, NeighborsOverlay
 	// and InboundNeighborsOverlay read from NeighborsAtLSN(nodeID, epochLSN)
 	// instead of the live graph. Set by epoch transactions at BeginEpochTx time.
@@ -64,6 +56,40 @@ type Txn struct {
 	// Set by EpochTx.GraphTxn for epoch transactions. Used to include
 	// collection identity in WAL graph edge frames for per-collection recovery.
 	collection string
+}
+
+// Collection-bound handles in a shared namespace append to one ordered log.
+// Only the primary transaction is committed or rewound.
+type txnMutations struct {
+	buffered  bool
+	adds      []storage.GraphEdgeOp
+	removes   []storage.GraphEdgeOp
+	nodeDrops []storage.GraphNodeDropOp
+	closed    bool
+
+	// While orderedOps is nil, adds itself is the complete ordered history.
+	// Materialize a separate log before any operation can change that order
+	// or cancel a prior add. All collection views share this transition.
+	orderedOps []StagedGraphOp
+}
+
+func (t *Txn) ForCollection(name string) *Txn {
+	if t.collection == name {
+		return t
+	}
+	view := *t
+	view.collection = name
+	return &view
+}
+
+func (t *Txn) isClosed() bool {
+	if t == nil {
+		return true
+	}
+	if t.txnMutations == nil {
+		t.txnMutations = &txnMutations{}
+	}
+	return t.closed
 }
 
 // Commit flushes all accumulated edge mutations through the unified batch
@@ -76,7 +102,7 @@ type Txn struct {
 // This eliminates spinlock contention and provides write-write safety for
 // concurrent epoch sessions.
 func (t *Txn) Commit(ctx context.Context) error {
-	if t == nil || t.closed {
+	if t.isClosed() {
 		return fmt.Errorf("graph transaction is closed")
 	}
 	t.closed = true
@@ -105,12 +131,17 @@ func (t *Txn) Commit(ctx context.Context) error {
 // published only by Commit, rollback never appends WAL frames and never
 // changes the live topology.
 func (t *Txn) Rollback() error {
-	if t == nil || t.closed {
+	if t.isClosed() {
 		return fmt.Errorf("graph transaction is closed")
 	}
-	t.adds = nil
+	if t.buffered {
+		t.adds = t.adds[:0] // TxnBuffer.Reset clears the backing array at epoch end.
+	} else {
+		t.adds = nil
+	}
 	t.removes = nil
 	t.nodeDrops = nil
+	t.orderedOps = nil
 	t.closed = true
 	return nil
 }
@@ -134,10 +165,21 @@ func (t *Txn) SetCollection(name string) {
 // StagedOps returns the accumulated edge operations for combined atomic
 // commit with record operations through the storage engine.
 func (t *Txn) StagedOps() (adds, removes []storage.GraphEdgeOp, nodeDrops []storage.GraphNodeDropOp) {
-	if t == nil {
+	if t == nil || t.txnMutations == nil {
 		return nil, nil, nil
 	}
 	return t.adds, t.removes, t.nodeDrops
+}
+
+// StagedLen is the savepoint position without copying the log.
+func (t *Txn) StagedLen() int {
+	if t == nil || t.txnMutations == nil {
+		return 0
+	}
+	if t.orderedOps == nil {
+		return len(t.adds)
+	}
+	return len(t.orderedOps)
 }
 
 // OrderedStagedOps returns an immutable copy of the canonical ordered mutation
@@ -145,20 +187,44 @@ func (t *Txn) StagedOps() (adds, removes []storage.GraphEdgeOp, nodeDrops []stor
 // original append order — edge add/remove/drop sequences are semantically
 // observable and must never be replayed grouped by kind.
 func (t *Txn) OrderedStagedOps() []StagedGraphOp {
-	if t == nil {
+	if t == nil || t.txnMutations == nil {
 		return nil
 	}
-	out := make([]StagedGraphOp, len(t.orderedOps))
-	copy(out, t.orderedOps)
+	out := make([]StagedGraphOp, 0, t.StagedLen())
+	if t.orderedOps == nil {
+		out = appendOrderedAdds(out, t.adds)
+	} else {
+		out = append(out, t.orderedOps...)
+	}
+	for i := range out {
+		out[i].Properties = slices.Clone(out[i].Properties)
+	}
 	return out
+}
+
+func appendOrderedAdds(log []StagedGraphOp, rows []storage.GraphEdgeOp) []StagedGraphOp {
+	log = slices.Grow(log, len(rows))
+	for _, r := range rows {
+		log = append(log, StagedGraphOp{Kind: StagedGraphEdgeAdd, Collection: r.Collection, Src: r.Src, Tgt: r.Tgt, EdgeKind: r.Kind, Weight: r.Weight, Properties: r.Properties})
+	}
+	return log
+}
+
+func (t *Txn) materializeHistory() {
+	if t.orderedOps == nil {
+		t.orderedOps = appendOrderedAdds(make([]StagedGraphOp, 0, len(t.adds)+1), t.adds)
+	}
 }
 
 // RemapNodeIDs replaces provisional node IDs in staged operations with
 // their committed counterparts. Called after record commit assigns permanent
 // node IDs to provisionally-staged records within an epoch transaction.
 func (t *Txn) RemapNodeIDs(mapping map[uint64]uint64) {
-	if t == nil {
+	if t == nil || t.txnMutations == nil {
 		return
+	}
+	if len(mapping) > 0 && len(t.adds) > 0 {
+		t.materializeHistory()
 	}
 	for i := range t.adds {
 		if repl, ok := mapping[t.adds[i].Src]; ok {
@@ -204,7 +270,7 @@ func (t *Txn) ApplyInMemoryAtLSN(lsn uint64) error {
 }
 
 func (t *Txn) applyInMemory(lsn uint64) error {
-	if t == nil || t.closed {
+	if t.isClosed() {
 		return fmt.Errorf("graph transaction is closed")
 	}
 	t.closed = true
@@ -236,7 +302,7 @@ func (t *Txn) AddEdgeWithProperties(src, tgt uint64, weight float32, kind uint8,
 // AddEdgeWithPropertiesJSON is the internal/native byte-oriented mutation
 // seam. Input may be a JSON object or an already normalized property envelope.
 func (t *Txn) AddEdgeWithPropertiesJSON(src, tgt uint64, weight float32, kind uint8, properties []byte) error {
-	if t == nil || t.closed {
+	if t.isClosed() {
 		return fmt.Errorf("graph transaction is closed")
 	}
 	if len(properties) > 0 && properties[0] != EdgePropertyEncodingVersion {
@@ -248,10 +314,9 @@ func (t *Txn) AddEdgeWithPropertiesJSON(src, tgt uint64, weight float32, kind ui
 	}
 	properties = append([]byte(nil), properties...)
 	t.adds = append(t.adds, storage.GraphEdgeOp{Collection: t.collection, Src: src, Tgt: tgt, Weight: weight, Kind: kind, Properties: properties})
-	t.orderedOps = append(t.orderedOps, StagedGraphOp{
-		Kind: StagedGraphEdgeAdd, Collection: t.collection,
-		Src: src, Tgt: tgt, EdgeKind: kind, Weight: weight, Properties: append([]byte(nil), properties...),
-	})
+	if t.orderedOps != nil {
+		t.orderedOps = appendOrderedAdds(t.orderedOps, t.adds[len(t.adds)-1:])
+	}
 	return nil
 }
 
@@ -264,7 +329,7 @@ func (t *Txn) AddEdgeWithPropertiesJSON(src, tgt uint64, weight float32, kind ui
 // is still appended to orderedOps. During replay, the fresh Txn's RemoveEdge
 // will find the replayed AddEdge in its own staged adds and cancel it identically.
 func (t *Txn) RemoveEdge(src, tgt uint64, kind uint8) error {
-	if t == nil || t.closed {
+	if t.isClosed() {
 		return fmt.Errorf("graph transaction is closed")
 	}
 	// If the edge was staged as an add in this same transaction, cancel it
@@ -274,6 +339,7 @@ func (t *Txn) RemoveEdge(src, tgt uint64, kind uint8) error {
 		if t.adds[i].Kind == kind && ((t.adds[i].Src == src && t.adds[i].Tgt == tgt) ||
 			(t.store.isUndirectedKind(kind) && t.adds[i].Src == tgt && t.adds[i].Tgt == src)) {
 			removeSrc, removeTgt := t.adds[i].Src, t.adds[i].Tgt
+			t.materializeHistory()
 			t.adds = append(t.adds[:i], t.adds[i+1:]...)
 			t.orderedOps = append(t.orderedOps, StagedGraphOp{
 				Kind: StagedGraphEdgeRemove, Collection: t.collection,
@@ -293,6 +359,7 @@ func (t *Txn) RemoveEdge(src, tgt uint64, kind uint8) error {
 			removeSrc, removeTgt = tgt, src
 		}
 	}
+	t.materializeHistory()
 	t.orderedOps = append(t.orderedOps, StagedGraphOp{
 		Kind: StagedGraphEdgeRemove, Collection: t.collection,
 		Src: removeSrc, Tgt: removeTgt, EdgeKind: kind,
@@ -303,9 +370,10 @@ func (t *Txn) RemoveEdge(src, tgt uint64, kind uint8) error {
 
 // DropNodeEdges removes all edges incident to a node.
 func (t *Txn) DropNodeEdges(nodeID uint64) error {
-	if t == nil || t.closed {
+	if t.isClosed() {
 		return fmt.Errorf("graph transaction is closed")
 	}
+	t.materializeHistory()
 	t.nodeDrops = append(t.nodeDrops, storage.GraphNodeDropOp{Collection: t.collection, NodeID: nodeID})
 	t.orderedOps = append(t.orderedOps, StagedGraphOp{
 		Kind: StagedGraphNodeDrop, Collection: t.collection, NodeID: nodeID,
@@ -322,7 +390,7 @@ func (t *Txn) DropNodeEdges(nodeID uint64) error {
 // snapshot isolation: concurrent commits from other sessions at higher LSNs
 // are invisible within this transaction.
 func (t *Txn) NeighborsOverlay(nodeID uint64) ([]Edge, error) {
-	if t == nil || t.closed {
+	if t.isClosed() {
 		return nil, fmt.Errorf("graph transaction is closed")
 	}
 	var base []Edge
@@ -367,7 +435,7 @@ func (t *Txn) NeighborsOverlay(nodeID uint64) ([]Edge, error) {
 // MATCH traversal. Staged properties are copied into the returned views and
 // are never backed by caller-owned memory.
 func (t *Txn) NeighborsOverlayWithProperties(nodeID uint64) ([]EdgeView, error) {
-	if t == nil || t.closed {
+	if t.isClosed() {
 		return nil, fmt.Errorf("graph transaction is closed")
 	}
 	var base []EdgeView
@@ -476,7 +544,7 @@ func (g *graphStore) InboundNeighborsAtLSNWithProperties(nodeID uint64, snapshot
 
 // InboundNeighborsOverlay is the inbound counterpart of NeighborsOverlay.
 func (t *Txn) InboundNeighborsOverlay(nodeID uint64) ([]Edge, error) {
-	if t == nil || t.closed {
+	if t.isClosed() {
 		return nil, fmt.Errorf("graph transaction is closed")
 	}
 	var base []Edge
@@ -517,7 +585,7 @@ func (t *Txn) InboundNeighborsOverlay(nodeID uint64) ([]Edge, error) {
 }
 
 func (t *Txn) InboundNeighborsOverlayWithProperties(nodeID uint64) ([]EdgeView, error) {
-	if t == nil || t.closed {
+	if t.isClosed() {
 		return nil, fmt.Errorf("graph transaction is closed")
 	}
 	var base []EdgeView
@@ -836,6 +904,13 @@ func (g *graphStore) allocatePageSlot(pool *memory.ShardedFreeList, shard int) (
 }
 
 func (g *graphStore) appendEdgeToTable(nodeID uint64, edge Edge, properties []byte, index *EdgeTableIndex, pool *memory.ShardedFreeList) error {
+	if index == g.reverse.locator {
+		return g.appendReverse(nodeID, edge, properties)
+	}
+	return g.appendPagedEdge(nodeID, edge, properties, index, pool)
+}
+
+func (g *graphStore) appendPagedEdge(nodeID uint64, edge Edge, properties []byte, index *EdgeTableIndex, pool *memory.ShardedFreeList) error {
 	shard := nodeID % uint64(g.cfg.PageShards)
 	return g.withHyalineWrite(pool, int(shard), func() error {
 
@@ -947,6 +1022,22 @@ func (g *graphStore) appendEdgeToTable(nodeID uint64, edge Edge, properties []by
 }
 
 func (g *graphStore) removeEdgeFromTable(nodeID uint64, targetToRemove uint64, kindToRemove uint8, index *EdgeTableIndex, pool *memory.ShardedFreeList) error {
+	if index == g.reverse.locator {
+		sh := g.reverse.shard(nodeID)
+		sh.Lock()
+		defer sh.Unlock()
+		if e, ok := sh.edges[nodeID]; ok {
+			if e.Target != targetToRemove || e.GetKind() != kindToRemove {
+				return ErrEdgeNotFound
+			}
+			delete(sh.edges, nodeID)
+			return nil
+		}
+	}
+	return g.removePagedEdge(nodeID, targetToRemove, kindToRemove, index, pool)
+}
+
+func (g *graphStore) removePagedEdge(nodeID uint64, targetToRemove uint64, kindToRemove uint8, index *EdgeTableIndex, pool *memory.ShardedFreeList) error {
 	shard := nodeID % uint64(g.cfg.PageShards)
 	return g.withHyalineWrite(pool, int(shard), func() error {
 
@@ -1052,6 +1143,15 @@ func (g *graphStore) removeEdgeFromTable(nodeID uint64, targetToRemove uint64, k
 }
 
 func (g *graphStore) neighborsFromTable(nodeID uint64, index *EdgeTableIndex, pool *memory.ShardedFreeList, numShards int) ([]Edge, error) {
+	if index == g.reverse.locator {
+		if e, ok := g.reverse.single(nodeID); ok {
+			return []Edge{e}, nil
+		}
+	}
+	return g.neighborsFromTablePaged(nodeID, index, pool, numShards)
+}
+
+func (g *graphStore) neighborsFromTablePaged(nodeID uint64, index *EdgeTableIndex, pool *memory.ShardedFreeList, numShards int) ([]Edge, error) {
 	shard := nodeID % uint64(numShards)
 
 retry:
@@ -1110,6 +1210,15 @@ retry:
 }
 
 func (g *graphStore) neighborsWithPropertiesFromTable(nodeID uint64, index *EdgeTableIndex, pool *memory.ShardedFreeList, numShards int) ([]EdgeView, error) {
+	if index == g.reverse.locator {
+		if e, ok := g.reverse.single(nodeID); ok {
+			return []EdgeView{{Edge: e}}, nil
+		}
+	}
+	return g.neighborsWithPropertiesFromTablePaged(nodeID, index, pool, numShards)
+}
+
+func (g *graphStore) neighborsWithPropertiesFromTablePaged(nodeID uint64, index *EdgeTableIndex, pool *memory.ShardedFreeList, numShards int) ([]EdgeView, error) {
 	shard := nodeID % uint64(numShards)
 	payload := func(edge Edge) ([]byte, error) {
 		return g.propertyBytes(edge.PropertyRef)
@@ -1180,6 +1289,10 @@ func (g *graphStore) BeginTxn() *Txn {
 // namespaces, where concurrent collections share topology but WAL frames must
 // retain their owning collection for record/recovery routing.
 func (g *graphStore) BeginTxnFor(collection string) *Txn {
+	return g.beginTxnFor(collection, new(TxnBuffer), false)
+}
+
+func (g *graphStore) beginTxnFor(collection string, b *TxnBuffer, buffered bool) *Txn {
 	if g == nil {
 		return nil
 	}
@@ -1189,12 +1302,9 @@ func (g *graphStore) BeginTxnFor(collection string) *Txn {
 	if !available {
 		return nil
 	}
-	return &Txn{
-		ID:         g.nextTxnID.Add(1),
-		walWriter:  g.walWriter,
-		store:      g,
-		collection: collection,
-	}
+	b.log.buffered = buffered
+	b.primary = Txn{txnMutations: &b.log, ID: g.nextTxnID.Add(1), walWriter: g.walWriter, store: g, collection: collection}
+	return &b.primary
 }
 
 // SetWALWriter wires the storage engine's WAL writer to the graph so
@@ -1482,6 +1592,16 @@ func (g *graphStore) NeighborsAtLSNWithProperties(nodeID uint64, snapshotLSN uin
 }
 
 func (g *graphStore) retirePageChain(nodeID uint64, index *EdgeTableIndex, pool *memory.ShardedFreeList) error {
+	if index == g.reverse.locator {
+		sh := g.reverse.shard(nodeID)
+		sh.Lock()
+		defer sh.Unlock()
+		delete(sh.edges, nodeID)
+	}
+	return g.retirePagedChain(nodeID, index, pool)
+}
+
+func (g *graphStore) retirePagedChain(nodeID uint64, index *EdgeTableIndex, pool *memory.ShardedFreeList) error {
 	shard := int(nodeID % uint64(g.cfg.PageShards))
 	return g.withHyalineWrite(pool, shard, func() error {
 		page := index.Lookup(nodeID)
@@ -2340,36 +2460,73 @@ func (t *Txn) ReadOverlay(peers []*Txn) (*Txn, error) {
 	if len(peers) == 0 {
 		return t, nil
 	}
-	out := &Txn{store: t.store, epochLSN: t.epochLSN, collection: t.collection}
-	owners := make(map[edgeTemporalKey]*Txn)
-	claim := func(tx *Txn, source, target uint64, kind uint8) error {
-		if t.store.isUndirectedKind(kind) && source > target {
-			source, target = target, source
-		}
-		key := edgeTemporalKey{Src: source, Tgt: target, Kind: kind}
-		if previous := owners[key]; previous != nil && previous != tx {
-			return fmt.Errorf("unsupported overlapping relationship changes across graph owners")
-		}
-		owners[key] = tx
-		return nil
+	if len(peers) == 1 && t.sameLog(peers[0]) {
+		return t, nil
 	}
-	for _, tx := range append([]*Txn{t}, peers...) {
-		if tx == nil || tx.closed || tx.store != t.store || tx.epochLSN != t.epochLSN {
-			return nil, fmt.Errorf("incompatible graph transaction overlay")
+	out := &Txn{txnMutations: &txnMutations{}, store: t.store, epochLSN: t.epochLSN, collection: t.collection}
+	owners := make(map[edgeTemporalKey]*Txn)
+	if err := out.overlayTxn(t, owners); err != nil {
+		return nil, err
+	}
+	for _, peer := range peers {
+		if t.sameLog(peer) {
+			continue
 		}
-		for _, add := range tx.adds {
-			if err := claim(tx, add.Src, add.Tgt, add.Kind); err != nil {
-				return nil, err
-			}
+		if err := out.overlayTxn(peer, owners); err != nil {
+			return nil, err
 		}
-		for _, remove := range tx.removes {
-			if err := claim(tx, remove.Src, remove.Tgt, remove.Kind); err != nil {
-				return nil, err
-			}
-		}
-		out.adds = append(out.adds, tx.adds...)
-		out.removes = append(out.removes, tx.removes...)
-		out.nodeDrops = append(out.nodeDrops, tx.nodeDrops...)
 	}
 	return out, nil
+}
+
+func (t *Txn) sameLog(peer *Txn) bool {
+	return peer != nil && t.txnMutations != nil && t.txnMutations == peer.txnMutations && t.epochLSN == peer.epochLSN && !t.closed
+}
+
+func (out *Txn) overlayTxn(tx *Txn, owners map[edgeTemporalKey]*Txn) error {
+	if tx.isClosed() || tx.store != out.store || tx.epochLSN != out.epochLSN {
+		return fmt.Errorf("incompatible graph transaction overlay")
+	}
+	for _, ops := range [][]storage.GraphEdgeOp{tx.adds, tx.removes} {
+		for _, op := range ops {
+			if err := tx.claimEdge(owners, op); err != nil {
+				return err
+			}
+		}
+	}
+	out.adds = append(out.adds, tx.adds...)
+	out.removes = append(out.removes, tx.removes...)
+	out.nodeDrops = append(out.nodeDrops, tx.nodeDrops...)
+	return nil
+}
+
+func (t *Txn) claimEdge(owners map[edgeTemporalKey]*Txn, op storage.GraphEdgeOp) error {
+	source, target := op.Src, op.Tgt
+	if t.store.isUndirectedKind(op.Kind) && source > target {
+		source, target = target, source
+	}
+	key := edgeTemporalKey{Src: source, Tgt: target, Kind: op.Kind}
+	if previous := owners[key]; previous != nil && previous != t {
+		return fmt.Errorf("unsupported overlapping relationship changes across graph owners")
+	}
+	owners[key] = t
+	return nil
+}
+
+// AppendPreparedEdges takes ownership of normalized property buffers. Check
+// everything before extending the log, so a rejected batch stages no prefix.
+func (t *Txn) AppendPreparedEdges(rows []storage.GraphEdgeOp) error {
+	if t.isClosed() {
+		return fmt.Errorf("graph transaction is closed")
+	}
+	for _, r := range rows {
+		if len(r.Properties) > 0 && r.Properties[0] != EdgePropertyEncodingVersion {
+			return fmt.Errorf("invalid edge property envelope")
+		}
+	}
+	t.adds = append(t.adds, rows...)
+	if t.orderedOps != nil {
+		t.orderedOps = appendOrderedAdds(t.orderedOps, rows)
+	}
+	return nil
 }

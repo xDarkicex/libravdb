@@ -43,6 +43,38 @@ rows = db.query(
 )
 ```
 
+## Columnar graph inserts
+
+Use one call for mixed source tables, targets, types and properties.
+Create the tables, rows and edge types before running the example.
+
+```python
+with db.begin_epoch() as ep:
+    ep.add_graph_edges(
+        source_tables=["runs", "docs"],
+        sources=["r1", "a"],
+        kinds=["CONTAINS", "CITES"],
+        target_tables=["docs", "docs"],
+        targets=["a", "b"],
+        properties=[{"page": 2}, None],
+    )
+```
+
+Each column must have the same number of entries. Omit `properties` or
+pass dictionaries, JSON object strings or `None` per edge. Embedded NUL
+characters in IDs and table or type names are rejected. Validation errors
+leave the current batch unstaged. An exception escaping the epoch context
+rolls back the whole epoch. Rebuild the native library before using this
+method. Older libraries raise `NotImplementedError`.
+
+For a single source with many targets, prefer `ep.add_outgoing_edges()`.
+For mixed sources, tables, types, or per-edge properties, use
+`ep.add_graph_edges()`. For vector records, use `Collection.insert_batch()`
+when records can be written as a durable batch. `SQLSession` has no batch
+upsert method; use `Collection.upsert()` per record or SQL `INSERT ... ON
+CONFLICT` when its semantics fit. See [the Gemini batch operations guide](../../docs/gemini-batch-operations.md)
+for the API choice, input shape, transaction behavior, and examples.
+
 ## Quick Start
 
 ```python

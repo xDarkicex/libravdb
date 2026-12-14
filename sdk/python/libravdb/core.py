@@ -188,6 +188,10 @@ _lib.DatabaseQueryWithParams.restype = ctypes.POINTER(ctypes.c_char)
 _lib.DatabaseOpenSQLSession.argtypes = [c_int]
 _lib.DatabaseOpenSQLSession.restype = ctypes.POINTER(ctypes.c_char)
 
+if hasattr(_lib, "DatabaseSessionAddOutgoingEdges"):
+    _lib.DatabaseSessionAddOutgoingEdges.argtypes = [c_int, c_char_p]
+    _lib.DatabaseSessionAddOutgoingEdges.restype = ctypes.POINTER(ctypes.c_char)
+
 # char* DatabaseSessionQuery(int sessionID, char* sql, char* paramsJSON)
 _lib.DatabaseSessionQuery.argtypes = [c_int, c_char_p, c_char_p]
 _lib.DatabaseSessionQuery.restype = ctypes.POINTER(ctypes.c_char)
@@ -220,3 +224,13 @@ def _from_c_string(ptr) -> str:
         _lib.FreeString(ptr)
         return result
     return None
+
+
+class _EdgeColumn(ctypes.Structure):
+    _fields_ = [("data", ctypes.POINTER(c_char_p)), ("count", ctypes.c_size_t),
+                ("packed", c_char_p), ("bytes", ctypes.c_size_t)]
+
+
+if hasattr(_lib, "DatabaseSessionAddGraphEdges"):
+    _lib.DatabaseSessionAddGraphEdges.argtypes = [c_int] + [_EdgeColumn] * 6
+    _lib.DatabaseSessionAddGraphEdges.restype = ctypes.POINTER(ctypes.c_char)

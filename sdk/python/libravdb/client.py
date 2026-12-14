@@ -1,7 +1,7 @@
 import json
 from typing import List, Dict, Any, Optional
 
-from .core import _to_c_string, _from_c_string, _lib, c_float_p
+from .core import _EdgeColumn, _to_c_string, _from_c_string, _lib, c_float_p
 from .filters import Filter
 import ctypes
 
@@ -37,6 +37,33 @@ def _raise_query_error(res_json: str, operation: str):
     )
 
 
+def _edge_column(values, properties=False):
+    if values is None and properties:
+        return _EdgeColumn()
+    if isinstance(values, (str, bytes)):
+        raise TypeError("expected an edge column, not a string")
+    if properties:
+        values = [_edge_property(value) for value in values]
+    elif not isinstance(values, (list, tuple)):
+        values = list(values)
+    if not values:
+        return _EdgeColumn(None, 0, b"", 0) if properties else _EdgeColumn()
+    packed = ("\0".join(values) + "\0").encode("utf-8")
+    if packed.count(b"\0") != len(values):
+        raise ValueError("edge values must not contain NUL")
+    return _EdgeColumn(None, len(values), packed, len(packed))
+
+
+def _edge_property(value):
+    if value is None:
+        return ""
+    if isinstance(value, dict):
+        return json.dumps(value, ensure_ascii=False, allow_nan=False)
+    if not isinstance(value, str) or not value:
+        raise ValueError("expected a JSON object or None")
+    return value
+
+
 class SQLSession:
     """Connection-local SQL session, including epoch transactions."""
 
@@ -58,6 +85,33 @@ class SQLSession:
             return {}
         _raise_query_error(res_json, "SessionQuery")
         return json.loads(res_json)
+
+    def add_graph_edges(self, source_tables, sources, kinds, target_tables, targets,
+                        properties=None) -> None:
+        """Stage parallel columns in order. Each property is a dict, JSON string or None."""
+        if self._closed:
+            raise RuntimeError("SQL session is closed")
+        if not hasattr(_lib, "DatabaseSessionAddGraphEdges"):
+            raise NotImplementedError("Native library lacks columnar graph batches")
+        columns = [_edge_column(c) for c in
+                   (source_tables, sources, kinds, target_tables, targets)]
+        columns.append(_edge_column(properties, properties=True))
+        result = _lib.DatabaseSessionAddGraphEdges(self._session_id, *columns)
+        if result:
+            _raise_query_error(_from_c_string(result), "AddGraphEdges")
+
+    def add_outgoing_edges(self, source_table: str, source: str, kind: str,
+                           target_table: str, targets: List[str]) -> None:
+        """Stage ordered edges in the current epoch, with one native call."""
+        if self._closed:
+            raise RuntimeError("SQL session is closed")
+        if not hasattr(_lib, "DatabaseSessionAddOutgoingEdges"):
+            raise NotImplementedError("Native library lacks edge batches")
+        payload = json.dumps(dict(source_table=source_table, source=source, kind=kind,
+                                  target_table=target_table, targets=targets), ensure_ascii=False)
+        result = _lib.DatabaseSessionAddOutgoingEdges(self._session_id, _to_c_string(payload))
+        if result:
+            _raise_query_error(_from_c_string(result), "AddOutgoingEdges")
 
     def close(self):
         if self._closed:

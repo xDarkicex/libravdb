@@ -1456,7 +1456,7 @@ func (e *Engine) GetNodeID(ctx context.Context, collection, id string) (uint64, 
 	}
 	rec := col.Records[id]
 	if rec == nil || rec.Deleted {
-		return 0, fmt.Errorf("record %s not found", id)
+		return 0, fmt.Errorf("%w: %s", storage.ErrRecordNotFound, id)
 	}
 	if rec.GraphNodeID == 0 {
 		return 0, storage.ErrUnknownGraphNodeID
@@ -2840,14 +2840,18 @@ func cloneVector(v []float32) []float32 {
 
 // GetRecordAtLSN returns the record version visible at the given snapshot LSN.
 func (e *Engine) GetRecordAtLSN(collectionName, id string, snapshotLSN uint64) (*storage.TemporalRecord, error) {
-	tr, err := e.getRecordAtLSN(collectionName, id, snapshotLSN)
-	if err != nil || tr == nil {
+	var tr storage.TemporalRecord
+	found, err := e.readRecordAtLSN(collectionName, id, snapshotLSN, &tr)
+	if !found {
 		return nil, err
 	}
-	return &storage.TemporalRecord{
-		ID: tr.ID, Vector: tr.Vector, Metadata: tr.Metadata,
-		Ordinal: tr.Ordinal, Version: tr.Version,
-	}, nil
+	return &tr, nil
+}
+
+// RecordVisibleAtLSN applies the same snapshot and retention checks without
+// materializing metadata or vectors for graph endpoint validation.
+func (e *Engine) RecordVisibleAtLSN(collectionName, id string, snapshotLSN uint64) (bool, error) {
+	return e.readRecordAtLSN(collectionName, id, snapshotLSN, nil)
 }
 
 // ListVisibleAtLSN iterates all records visible at snapshotLSN.
@@ -2869,42 +2873,54 @@ type temporalRecord struct {
 	Version  uint64
 }
 
-// getRecordAtLSN returns the record version visible at the given snapshot LSN.
-func (e *Engine) getRecordAtLSN(collectionName, id string, snapshotLSN uint64) (*temporalRecord, error) {
+// A nil destination requests only existence.
+func (e *Engine) readRecordAtLSN(collectionName, id string, snapshotLSN uint64, dst *storage.TemporalRecord) (bool, error) {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 
 	collection := e.state.Collections[collectionName]
 	if collection == nil || collection.Deleted {
-		return nil, fmt.Errorf("collection %s not found", collectionName)
+		return false, fmt.Errorf("collection %s not found", collectionName)
 	}
 	if snapshotLSN < e.oldestRetainedLSN {
-		return nil, fmt.Errorf("%w: LSN %d < oldest retained %d", ErrRetentionExpired, snapshotLSN, e.oldestRetainedLSN)
+		return false, fmt.Errorf("%w: LSN %d < oldest retained %d", ErrRetentionExpired, snapshotLSN, e.oldestRetainedLSN)
 	}
 
-	// Check historical versions first (most recent matching wins).
-	if versions, ok := collection.HistoricalVersions[id]; ok {
-		for i := len(versions) - 1; i >= 0; i-- {
-			v := &versions[i]
-			if v.BeginLSN <= snapshotLSN && (v.EndLSN == 0 || snapshotLSN < v.EndLSN) {
-				return &temporalRecord{
-					ID: id, Vector: v.Vector, Metadata: v.Metadata,
-					Ordinal: v.Ordinal, Version: uint64(i + 1),
-				}, nil
-			}
-		}
+	if historicalAtLSN(collection.HistoricalVersions[id], id, snapshotLSN, dst) {
+		return true, nil
 	}
-
 	// Check current (live) version.
 	current := collection.Records[id]
 	if current != nil && !current.Deleted && current.CreatedLSN <= snapshotLSN {
-		return &temporalRecord{
-			ID: id, Vector: current.Vector, Metadata: current.Metadata,
-			Ordinal: current.Ordinal, Version: current.Version,
-		}, nil
+		if dst != nil {
+			*dst = storage.TemporalRecord{
+				ID: id, Vector: current.Vector, Metadata: current.Metadata,
+				Ordinal: current.Ordinal, Version: current.Version,
+			}
+		}
+		return true, nil
 	}
 
-	return nil, nil
+	return false, nil
+}
+
+func historicalAtLSN(versions []recordVersion, id string, snapshotLSN uint64, dst *storage.TemporalRecord) bool {
+	// Check historical versions first (most recent matching wins).
+
+	for i := len(versions) - 1; i >= 0; i-- {
+		v := &versions[i]
+		if v.BeginLSN <= snapshotLSN && (v.EndLSN == 0 || snapshotLSN < v.EndLSN) {
+			if dst != nil {
+				*dst = storage.TemporalRecord{
+					ID: id, Vector: v.Vector, Metadata: v.Metadata,
+					Ordinal: v.Ordinal, Version: uint64(i + 1),
+				}
+			}
+			return true
+		}
+	}
+
+	return false
 }
 
 // listVisibleAtLSN iterates all records visible at snapshotLSN.
@@ -5636,19 +5652,22 @@ func (e *Engine) admitBatch(batch batchEntry, entryCount int) (walRequestHandle,
 	for i := range e.batchBuffer.entries {
 		bufferedEntries += e.batchBuffer.entries[i].count()
 	}
-	shouldFlush := bufferedEntries+entryCount >= batchSize
+	// A single request occupying at least half a group is already batched.
+	// Under default grouping, flush it without waiting for more writers.
+	// Keep the normal limit for scalar writes and explicit group targets.
+	readyBatch := e.groupCommitTarget == 0 && entryCount >= batchSize/2
+	shouldFlush := readyBatch || bufferedEntries+entryCount >= batchSize
 	e.batchBuffer.entries = append(e.batchBuffer.entries, batch)
 	e.batchBuffer.flushNow = append(e.batchBuffer.flushNow, request)
 	atomic.AddInt32(&e.batchBuffer.pendingWaiters, 1)
 	e.batchBuffer.mu.Unlock()
 
-	// Signal the flusher once for the current commit window and return immediately.
-	e.requestBatchFlush()
-
-	// If we've reached batch size, do a synchronous flush before returning.
-	// This ensures durability for this caller's data.
+	// Both paths complete the same request via flushBatch, including sync
+	// errors. Avoid waking the background flusher for an empty queue.
 	if shouldFlush {
 		_ = e.flushBatch()
+	} else {
+		e.requestBatchFlush()
 	}
 
 	return request, nil

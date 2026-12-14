@@ -2976,12 +2976,15 @@ func (e *Executor) executeInsert(ctx context.Context, plan *optimizer.PhysicalPl
 	}
 
 	// Group flat VALUES values into rows.
-	var entries []VectorEntry
+	entries := make([]VectorEntry, 0, len(plan.InsertValues)/colCount)
 	for i := 0; i < len(plan.InsertValues); i += colCount {
 		var id string
 		var vec []float32
 		meta := make(map[string]interface{})
-		rowValues := make(map[string]string, colCount)
+		var rowValues map[string]string
+		if len(pkColumns) > 0 {
+			rowValues = make(map[string]string, colCount)
+		}
 		for j := 0; j < colCount && i+j < len(plan.InsertValues); j++ {
 			valueIndex := i + j
 			isNull := valueIndex < len(plan.InsertValueNull) && plan.InsertValueNull[valueIndex]
@@ -3001,7 +3004,9 @@ func (e *Executor) executeInsert(ctx context.Context, plan *optimizer.PhysicalPl
 					meta[colName] = nil
 					continue
 				}
-				rowValues[strings.ToLower(colName)] = val
+				if rowValues != nil {
+					rowValues[strings.ToLower(colName)] = val
+				}
 				if strings.EqualFold(colName, "id") {
 					id = val
 				} else if e.isVectorColumn(plan.CollectionName, colName) {
@@ -3138,6 +3143,38 @@ func (e *Executor) entriesFromSelectResults(results *SearchResults, plan *optimi
 // DO UPDATE applies only the listed assignments and preserves unspecified
 // columns. All rows share one existing transaction/epoch boundary.
 func (e *Executor) executeInsertOnConflict(ctx context.Context, plan *optimizer.PhysicalPlan, col *Collection, entries []VectorEntry) (*SearchResults, error) {
+	target, err := e.resolveConflictTarget(plan, col)
+	if err != nil {
+		return nil, err
+	}
+	working, err := newConflictRows(ctx, col, target, entries)
+	if err != nil {
+		return nil, err
+	}
+	if epoch := epochFromContext(ctx); epoch != nil {
+		return e.stageConflictRows(ctx, plan, entries, working, epoch)
+	}
+	tx, err := e.db.BeginTx(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if tx != nil {
+			_ = tx.Rollback(context.WithoutCancel(ctx))
+		}
+	}()
+	result, err := e.stageConflictRows(ctx, plan, entries, working, tx)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	tx = nil
+	return result, nil
+}
+
+func (e *Executor) resolveConflictTarget(plan *optimizer.PhysicalPlan, col *Collection) ([]string, error) {
 	target := append([]string(nil), plan.InsertConflictColumns...)
 	if plan.InsertConflictConstraint != "" {
 		var ok bool
@@ -3153,104 +3190,249 @@ func (e *Executor) executeInsertOnConflict(ctx context.Context, plan *optimizer.
 		return nil, fmt.Errorf("ON CONFLICT target (%s) is not a PRIMARY KEY or UNIQUE key", strings.Join(target, ", "))
 	}
 
+	return target, nil
+}
+
+type conflictRows struct {
+	col    *Collection
+	owners map[string]string
+	target []string
+	rows   map[string]Record
+}
+
+// Resolve only the requested physical keys. A zero record represents an
+// absent key and remains in the map for staged inserts and duplicate IDs.
+func newConflictRows(ctx context.Context, col *Collection, target []string, entries []VectorEntry) (conflictRows, error) {
+	if physicalIDTarget(target) {
+		rows, err := col.conflictIDs(ctx, entries)
+		return conflictRows{target: target, rows: rows, col: col}, err
+	}
+	for _, entry := range entries {
+		col.applyDefaults(entry.Metadata)
+	}
+	if projected, used, err := projectConflictRows(ctx, col, target, entries); used || err != nil {
+		return projected, err
+	}
 	visible, err := recordsVisibleInContext(ctx, col)
 	if err != nil {
-		return nil, err
+		return conflictRows{}, err
 	}
-	working := make(map[string]Record, len(visible)+len(entries))
-	for _, record := range visible {
-		working[record.ID] = record
+	w := conflictRows{target: target, rows: make(map[string]Record, len(visible)+len(entries)), owners: make(map[string]string, len(visible)), col: col}
+	for _, rec := range visible {
+		if err := w.put(rec); err != nil {
+			return conflictRows{}, err
+		}
 	}
+	return w, nil
+}
 
-	epoch := epochFromContext(ctx)
-	var tx Tx
-	if epoch == nil {
-		tx, err = e.db.BeginTx(ctx)
+type conflictScopeKey struct{}
+
+// A statement-local index. Keep only canonical keys and IDs in the secondary
+// map. A key-changing assignment must remove the old binding before the next row.
+func (w conflictRows) put(row Record) error {
+	if w.owners != nil {
+		if prev, ok := w.rows[row.ID]; ok {
+			if key, valid := namedUniqueKey(prev.ID, prev.Metadata, w.target); valid {
+				delete(w.owners, key)
+			}
+		}
+		if key, valid := namedUniqueKey(row.ID, row.Metadata, w.target); valid {
+			if owner, exists := w.owners[key]; exists && owner != row.ID {
+				return fmt.Errorf("UNIQUE constraint violation for %v", w.target)
+			}
+			w.owners[key] = row.ID
+		}
+	}
+	w.rows[row.ID] = row
+	return nil
+}
+
+func physicalIDTarget(target []string) bool {
+	return len(target) == 1 && strings.EqualFold(target[0], "id")
+}
+
+func (w conflictRows) find(entry VectorEntry) Record {
+	if physicalIDTarget(w.target) {
+		return w.rows[entry.ID]
+	}
+	key, ok := namedUniqueKey(entry.ID, entry.Metadata, w.target)
+	if !ok {
+		return Record{}
+	}
+	return w.rows[w.owners[key]]
+}
+
+func (c *Collection) conflictIDs(ctx context.Context, entries []VectorEntry) (map[string]Record, error) {
+	tx := transactionFromContext(ctx)
+	var lsn uint64
+	if epoch := epochFromContext(ctx); epoch != nil {
+		recordTx, err := epoch.RecordTx()
 		if err != nil {
 			return nil, err
 		}
-		defer func() {
-			if tx != nil {
-				_ = tx.Rollback(ctx)
-			}
-		}()
+		tx, _ = recordTx.(*transaction)
+		lsn = epoch.SnapshotLSN()
 	}
-
-	affected := 0
-	returnRows := make([]*SearchResult, 0, len(entries))
-	for _, proposed := range entries {
-		conflictID := ""
-		for _, record := range working {
-			if sameConflictKey(record, proposed, target) {
-				conflictID = record.ID
-				break
-			}
-		}
-
-		if conflictID == "" {
-			if epoch != nil {
-				if err := epoch.Upsert(ctx, plan.CollectionName, proposed.ID, proposed.Vector, proposed.Metadata); err != nil {
-					return nil, fmt.Errorf("upsert %q: %w", proposed.ID, err)
-				}
-			} else if err := tx.Upsert(ctx, plan.CollectionName, proposed.ID, proposed.Vector, proposed.Metadata); err != nil {
-				return nil, fmt.Errorf("upsert %q: %w", proposed.ID, err)
-			}
-			working[proposed.ID] = Record{ID: proposed.ID, Vector: cloneVector(proposed.Vector), Metadata: cloneMetadata(proposed.Metadata)}
-			affected++
-			returnRows = append(returnRows, &SearchResult{ID: proposed.ID, Vector: cloneVector(proposed.Vector), Score: 1, Metadata: cloneMetadata(proposed.Metadata)})
+	rows := make(map[string]Record, len(entries))
+	for _, entry := range entries {
+		if _, seen := rows[entry.ID]; seen {
 			continue
 		}
-
-		if plan.InsertConflictAction == 1 { // DO NOTHING
-			continue
-		}
-		current := working[conflictID]
-		if plan.InsertConflictHasWhere {
-			condition, isNull, err := evalConflictExpr(plan, plan.InsertConflictWhereRoot, current, proposed)
-			if err != nil {
-				return nil, fmt.Errorf("evaluate ON CONFLICT WHERE: %w", err)
-			}
-			if isNull || !strings.EqualFold(condition, "true") {
-				continue
-			}
-		}
-		vector, metadata, err := e.applyConflictAssignments(current, proposed, plan)
+		rec, err := c.conflictRecord(ctx, entry.ID, lsn)
 		if err != nil {
 			return nil, err
 		}
-		if epoch != nil {
-			if err := epoch.Update(ctx, plan.CollectionName, conflictID, vector, metadata); err != nil {
-				return nil, fmt.Errorf("ON CONFLICT DO UPDATE %q: %w", conflictID, err)
-			}
-		} else if err := tx.Update(ctx, plan.CollectionName, conflictID, vector, metadata); err != nil {
-			return nil, fmt.Errorf("ON CONFLICT DO UPDATE %q: %w", conflictID, err)
+		if rec.ID != "" {
+			trackSQLRowsExamined(ctx, 1)
 		}
-		updated := current
-		if vector != nil {
-			updated.Vector = cloneVector(vector)
-		}
-		updated.Metadata = cloneMetadata(current.Metadata)
-		if updated.Metadata == nil {
-			updated.Metadata = make(map[string]interface{})
-		}
-		for key, value := range metadata {
-			updated.Metadata[key] = value
-		}
-		working[conflictID] = updated
-		affected++
-		returnRows = append(returnRows, &SearchResult{ID: updated.ID, Vector: cloneVector(updated.Vector), Score: 1, Metadata: cloneMetadata(updated.Metadata)})
+		rows[entry.ID] = rec
 	}
-
 	if tx != nil {
-		if err := tx.Commit(ctx); err != nil {
+		tx.overlayConflictIDs(c.name, rows)
+	}
+	return rows, nil
+}
+
+func (tx *transaction) overlayConflictIDs(collection string, rows map[string]Record) {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	for i := range tx.ops {
+		op := &tx.ops[i]
+		if op.collection != collection {
+			continue
+		}
+		if op.kind == txMutationRename {
+			if _, ok := rows[op.oldID]; ok {
+				rows[op.oldID] = Record{}
+			}
+		}
+		if rec, ok := rows[op.id]; ok {
+			rows[op.id] = op.applyRecord(rec)
+		}
+	}
+}
+
+// Check existence without allocating a not-found error for every fresh key.
+// Propagate storage failures rather than treating them as missing records.
+func (c *Collection) conflictRecord(ctx context.Context, id string, lsn uint64) (Record, error) {
+	if err := ctx.Err(); err != nil {
+		return Record{}, err
+	}
+	if lsn != 0 {
+		rec, err := c.GetAtLSN(ctx, id, lsn)
+		if err != nil || rec == nil {
+			return Record{}, err
+		}
+		return *rec, nil
+	}
+	return c.liveConflictRecord(ctx, id)
+}
+
+func (c *Collection) liveConflictRecord(ctx context.Context, id string) (Record, error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.closed {
+		return Record{}, ErrCollectionClosed
+	}
+	store := c.storage
+	if c.shards != nil {
+		store = c.getShard(id).storage
+	}
+	found, err := store.Exists(ctx, id)
+	if err != nil || !found {
+		return Record{}, err
+	}
+	entry, err := store.Get(ctx, id)
+	if err != nil {
+		return Record{}, err
+	}
+	return recordFromIndexEntry(entry), nil
+}
+
+type conflictWriter interface {
+	Upsert(context.Context, string, string, []float32, map[string]interface{}) error
+	Update(context.Context, string, string, []float32, map[string]interface{}) error
+}
+
+func (e *Executor) stageConflictRows(ctx context.Context, plan *optimizer.PhysicalPlan, entries []VectorEntry, w conflictRows, writer conflictWriter) (*SearchResults, error) {
+	if w.owners != nil {
+		ctx = context.WithValue(ctx, conflictScopeKey{}, &w)
+	}
+	affected := 0
+	var returned []*SearchResult
+	if hasReturning(plan) {
+		returned = make([]*SearchResult, 0, len(entries))
+	}
+	for _, entry := range entries {
+		current := w.find(entry)
+		row, err := e.stageConflictRow(ctx, plan, writer, current, entry)
+		if err != nil {
 			return nil, err
 		}
-		tx = nil
+		if row.ID == "" {
+			continue
+		}
+		if err := w.put(row); err != nil {
+			return nil, err
+		}
+		affected++
+		if returned != nil {
+			returned = append(returned, &SearchResult{ID: row.ID, Vector: cloneVector(row.Vector), Score: 1, Metadata: cloneMetadata(row.Metadata)})
+		}
 	}
-	if hasReturning(plan) {
-		return materializeReturning(plan, returnRows), nil
+	if returned != nil {
+		return materializeReturning(plan, returned), nil
 	}
 	return &SearchResults{Total: affected}, nil
+}
+
+func (e *Executor) stageConflictRow(ctx context.Context, plan *optimizer.PhysicalPlan, writer conflictWriter, current Record, proposed VectorEntry) (Record, error) {
+	if current.ID == "" {
+		if err := writer.Upsert(ctx, plan.CollectionName, proposed.ID, proposed.Vector, proposed.Metadata); err != nil {
+			return Record{}, fmt.Errorf("upsert %q: %w", proposed.ID, err)
+		}
+		return Record{ID: proposed.ID, Vector: proposed.Vector, Metadata: proposed.Metadata}, nil
+	}
+	return e.stageConflictUpdate(ctx, plan, writer, current, proposed)
+}
+
+func (e *Executor) stageConflictUpdate(ctx context.Context, plan *optimizer.PhysicalPlan, writer conflictWriter, current Record, proposed VectorEntry) (Record, error) {
+	if plan.InsertConflictAction == 1 {
+		return Record{}, nil
+	}
+	if plan.InsertConflictHasWhere {
+		condition, isNull, err := evalConflictExpr(plan, plan.InsertConflictWhereRoot, current, proposed)
+		if err != nil {
+			return Record{}, fmt.Errorf("evaluate ON CONFLICT WHERE: %w", err)
+		}
+		if isNull || !strings.EqualFold(condition, "true") {
+			return Record{}, nil
+		}
+	}
+	vector, metadata, err := e.applyConflictAssignments(current, proposed, plan)
+	if err != nil {
+		return Record{}, err
+	}
+	if err := writer.Update(ctx, plan.CollectionName, current.ID, vector, metadata); err != nil {
+		return Record{}, fmt.Errorf("ON CONFLICT DO UPDATE %q: %w", current.ID, err)
+	}
+	return updatedConflictRow(current, vector, metadata), nil
+}
+
+func updatedConflictRow(current Record, vector []float32, metadata map[string]interface{}) Record {
+	updated := current
+	if vector != nil {
+		updated.Vector = cloneVector(vector)
+	}
+	updated.Metadata = cloneMetadata(current.Metadata)
+	if updated.Metadata == nil {
+		updated.Metadata = make(map[string]interface{})
+	}
+	for key, value := range metadata {
+		updated.Metadata[key] = value
+	}
+	return updated
 }
 
 func namedConflictConstraintColumns(col *Collection, name string) ([]string, bool) {
@@ -3334,21 +3516,6 @@ func (e *Executor) validConflictTarget(collection string, target []string) bool 
 	return false
 }
 
-func sameConflictKey(record Record, proposed VectorEntry, target []string) bool {
-	for _, column := range target {
-		left, leftOK := conflictColumnValue(record.ID, record.Metadata, column)
-		right, rightOK := conflictColumnValue(proposed.ID, proposed.Metadata, column)
-		// SQL NULL never conflicts with another NULL in a UNIQUE key.
-		// Empty strings are valid SQL values and must participate in UNIQUE/PK
-		// conflict detection. Only an absent/nil value represents SQL NULL here;
-		// SQL NULL never conflicts with another NULL in a UNIQUE key.
-		if !leftOK || !rightOK || left != right {
-			return false
-		}
-	}
-	return true
-}
-
 func conflictColumnValue(id string, metadata map[string]interface{}, column string) (string, bool) {
 	if strings.EqualFold(column, "id") {
 		return id, id != ""
@@ -3391,14 +3558,18 @@ func sameColumnSet(a, b []string) bool {
 }
 
 func namedUniqueKey(id string, metadata map[string]interface{}, columns []string) (string, bool) {
+	if len(columns) == 1 {
+		return conflictColumnValue(id, metadata, columns[0])
+	}
 	var b strings.Builder
 	for _, column := range columns {
 		value, ok := conflictColumnValue(id, metadata, column)
 		if !ok {
 			return "", false
 		}
+		b.WriteString(strconv.Itoa(len(value)))
+		b.WriteByte(':')
 		b.WriteString(value)
-		b.WriteByte(0)
 	}
 	return b.String(), true
 }
@@ -3798,119 +3969,13 @@ func formatConflictVector(vector []float32) string {
 // graph transaction. Otherwise, a direct graph transaction is created, committed,
 // and the edge is immediately published.
 func (e *Executor) executeInsertGraphEdge(ctx context.Context, plan *optimizer.PhysicalPlan) (*SearchResults, error) {
-	if len(plan.InsertValues) < 3 {
-		return nil, fmt.Errorf("INSERT INTO GRAPH_EDGES requires 3 values (src, kind, tgt)")
+	if plan.EdgeBatch == nil {
+		return nil, fmt.Errorf("missing GRAPH_EDGES batch")
 	}
-
-	srcID := string(plan.InsertValues[0])
-	kindName := string(plan.InsertValues[1])
-	tgtID := string(plan.InsertValues[2])
-	var properties []byte
-	if len(plan.InsertValues) > 3 {
-		var err error
-		properties, err = graph.NormalizeEdgeProperties(plan.InsertValues[3])
-		if err != nil {
-			return nil, fmt.Errorf("invalid GRAPH_EDGES properties: %w", err)
-		}
-	}
-
-	kind := graph.ResolveEdgeKind(kindName)
-	if kind == 0 && kindName != "" {
-		return nil, fmt.Errorf("unknown edge kind %q", kindName)
-	}
-
-	col, srcNode, tgtNode, err := e.resolveGraphEdgeEndpoints(ctx, plan.GraphSourceTable, srcID, plan.GraphTargetTable, tgtID)
-	if err != nil {
+	if err := e.insertEdges(ctx, edgeInput{GraphEdgeBatch: *plan.EdgeBatch}); err != nil {
 		return nil, err
 	}
-
-	g := col.GetGraph()
-	if g == nil {
-		return nil, fmt.Errorf("collection %q has no graph", col.name)
-	}
-
-	// If we are inside an epoch, stage the edge via EpochTx.AddGraphEdge.
-	// This increments generation and routes through the ordered operation log.
-	// Direct gtx.AddEdge() bypasses generation accounting and ordered logging.
-	if epoch := epochFromContext(ctx); epoch != nil {
-		if err := epoch.AddGraphEdgeWithPropertiesJSON(col.name, srcNode, tgtNode, 1.0, kind, properties); err != nil {
-			return nil, fmt.Errorf("staging graph edge: %w", err)
-		}
-		return &SearchResults{Total: 1}, nil
-	}
-
-	// Direct path: stage via txn and commit immediately.
-	txn := g.BeginTxn()
-	if err := txn.AddEdgeWithPropertiesJSON(srcNode, tgtNode, 1.0, kind, properties); err != nil {
-		rollbackErr := txn.Rollback()
-		return nil, errors.Join(fmt.Errorf("staging graph edge: %w", err), rollbackErr)
-	}
-	if err := txn.Commit(ctx); err != nil {
-		return nil, fmt.Errorf("committing graph edge: %w", err)
-	}
-	return &SearchResults{Total: 1}, nil
-}
-
-// Resolve each endpoint independently. SQL tables share a graph, while
-// private collection graphs cannot safely accept each other's node IDs.
-func (e *Executor) resolveGraphEdgeEndpoints(ctx context.Context, srcTable, srcID, tgtTable, tgtID string) (*Collection, uint64, uint64, error) {
-	var names []string
-	if srcTable == "" {
-		names = e.db.graphCollectionNames("")
-	}
-	lookup := func(table, id string) (*Collection, uint64, error) {
-		candidates := names
-		if table != "" {
-			candidates = []string{table}
-		}
-		var owner *Collection
-		var node uint64
-		for _, name := range candidates {
-			col, err := e.db.GetCollection(name)
-			if err != nil {
-				return nil, 0, err
-			}
-			if col.GetGraph() == nil {
-				return nil, 0, fmt.Errorf("collection %q has no graph", name)
-			}
-			var n uint64
-			if epoch := epochFromContext(ctx); epoch != nil {
-				n, err = epoch.LookupNodeID(ctx, name, id)
-			} else {
-				n, err = col.LookupNodeID(ctx, id)
-			}
-			if err != nil || n == 0 {
-				if table != "" && err != nil {
-					return nil, 0, err
-				}
-				continue
-			}
-			if owner != nil {
-				return nil, 0, fmt.Errorf("ambiguous record ID %q, specify source_table and target_table", id)
-			}
-			owner, node = col, n
-		}
-		if owner == nil {
-			return nil, 0, fmt.Errorf("%w: %s", ErrRecordNotFound, id)
-		}
-		return owner, node, nil
-	}
-	src, a, err := lookup(srcTable, srcID)
-	if err != nil {
-		return nil, 0, 0, fmt.Errorf("resolving source node %q: %w", srcID, err)
-	}
-	tgt, b, err := lookup(tgtTable, tgtID)
-	if err != nil {
-		return nil, 0, 0, fmt.Errorf("resolving target node %q: %w", tgtID, err)
-	}
-	if src != tgt {
-		left, lok := src.GetGraph().(*collectionGraph)
-		right, rok := tgt.GetGraph().(*collectionGraph)
-		if !lok || !rok || left.Graph != right.Graph {
-			return nil, 0, 0, fmt.Errorf("graph endpoints must share a graph namespace")
-		}
-	}
-	return src, a, b, nil
+	return &SearchResults{Total: len(plan.EdgeBatch.Targets)}, nil
 }
 
 // executeAggregate scans a collection and computes COUNT/SUM/AVG/MIN/MAX.

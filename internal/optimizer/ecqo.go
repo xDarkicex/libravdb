@@ -488,8 +488,7 @@ type PhysicalPlan struct {
 	// seeded from every row of the left collection.
 	GraphJoins []GraphJoinPlan
 
-	GraphSourceTable string
-	GraphTargetTable string
+	EdgeBatch *GraphEdgeBatch
 
 	// CRUD fields — populated for INSERT/UPDATE/DELETE
 	GraphEdgeDelete     bool     // DELETE FROM GRAPH_EDGES uses graph edge predicates
@@ -3307,56 +3306,62 @@ func (o *Optimizer) lowerDMLLiteral(doc *parser.QueryDoc, src []byte, ref parser
 }
 
 func (o *Optimizer) optimizeInsertGraphEdge(doc *parser.QueryDoc, src []byte) (*PhysicalPlan, error) {
-	// Take the first statement; batch support can be added later.
-	stmt := &doc.InsertGraphEdgeStmts[0]
-	plan := &PhysicalPlan{
-		Kind: QueryKindInsertGraphEdge,
+	n := len(doc.InsertGraphEdgeStmts)
+	b := GraphEdgeBatch{Sources: make([]string, n), Kinds: make([]string, n), Targets: make([]string, n)}
+	tables := o.StatementOptions.EdgeTables
+	if len(tables) > 0 {
+		if len(tables) != n {
+			return nil, fmt.Errorf("GRAPH_EDGES table count mismatch")
+		}
+		b.SourceTables = make([]string, n)
+		b.TargetTables = make([]string, n)
 	}
-	if o.StatementOptions.SourceTable.Kind != parser.NodeKindUnknown {
-		for _, field := range []struct {
-			ref parser.NodeRef
-			dst *string
-		}{{o.StatementOptions.SourceTable, &plan.GraphSourceTable}, {o.StatementOptions.TargetTable, &plan.GraphTargetTable}} {
-			value, null, ok := o.lowerDMLLiteral(doc, src, field.ref)
-			if !ok || null || len(value) == 0 {
-				return nil, fmt.Errorf("GRAPH_EDGES table names must be non-empty literals or parameters")
+	for i, stmt := range doc.InsertGraphEdgeStmts {
+		refs := [5]parser.NodeRef{stmt.SrcExpr, stmt.EdgeKindExpr, stmt.TgtExpr}
+		if len(tables) > 0 {
+			refs[3], refs[4] = tables[i][0], tables[i][1]
+		}
+		if err := o.lowerEdge(doc, src, &b, i, refs); err != nil {
+			return nil, err
+		}
+		if stmt.HasProperties {
+			if err := o.lowerEdgeProperties(doc, src, &b, i, stmt.PropertiesExpr); err != nil {
+				return nil, err
 			}
-			*field.dst = string(value)
 		}
 	}
-	refs := []parser.NodeRef{stmt.SrcExpr, stmt.EdgeKindExpr, stmt.TgtExpr}
-	legacy := [][2]uint32{
-		{stmt.SrcStart, stmt.SrcEnd},
-		{stmt.EdgeKindStart, stmt.EdgeKindEnd},
-		{stmt.TgtStart, stmt.TgtEnd},
+	return &PhysicalPlan{Kind: QueryKindInsertGraphEdge, EdgeBatch: &b}, nil
+}
+
+func (o *Optimizer) lowerEdgeProperties(doc *parser.QueryDoc, src []byte, b *GraphEdgeBatch, i int, ref parser.NodeRef) error {
+	v, null, ok := o.lowerDMLLiteral(doc, src, ref)
+	if !ok || null {
+		return fmt.Errorf("GRAPH_EDGES row %d invalid properties", i+1)
 	}
-	for i, ref := range refs {
-		value, isNull, ok := o.lowerDMLLiteral(doc, src, ref)
-		if !ok {
-			if legacy[i][1] <= legacy[i][0] || legacy[i][1] > uint32(len(src)) {
-				return nil, fmt.Errorf("GRAPH_EDGES value %d is missing or unsupported", i+1)
-			}
-			value = src[legacy[i][0]:legacy[i][1]]
-		}
-		if isNull {
-			return nil, fmt.Errorf("GRAPH_EDGES value %d cannot be NULL", i+1)
-		}
-		plan.InsertValues = append(plan.InsertValues, value)
+	if b.Properties == nil {
+		b.Properties = make([][]byte, len(b.Targets))
 	}
-	if stmt.HasProperties {
-		value, isNull, ok := o.lowerDMLLiteral(doc, src, stmt.PropertiesExpr)
-		if !ok {
-			if stmt.PropertiesEnd <= stmt.PropertiesStart || stmt.PropertiesEnd > uint32(len(src)) {
-				return nil, fmt.Errorf("GRAPH_EDGES properties are missing or unsupported")
-			}
-			value = src[stmt.PropertiesStart:stmt.PropertiesEnd]
+	b.Properties[i] = v
+	return nil
+}
+
+type GraphEdgeBatch struct {
+	SourceTables, Sources, Kinds, TargetTables, Targets []string
+	Properties                                          [][]byte
+}
+
+func (o *Optimizer) lowerEdge(doc *parser.QueryDoc, src []byte, b *GraphEdgeBatch, row int, refs [5]parser.NodeRef) error {
+	for i, col := range [][]string{b.Sources, b.Kinds, b.Targets, b.SourceTables, b.TargetTables} {
+		if col == nil {
+			continue
 		}
-		if isNull {
-			return nil, fmt.Errorf("GRAPH_EDGES properties cannot be NULL")
+		value, null, ok := o.lowerDMLLiteral(doc, src, refs[i])
+		if !ok || null || len(value) == 0 {
+			return fmt.Errorf("GRAPH_EDGES row %d value %d must be a non-empty literal or parameter", row+1, i+1)
 		}
-		plan.InsertValues = append(plan.InsertValues, value)
+		col[row] = string(value)
 	}
-	return plan, nil
+	return nil
 }
 
 func (o *Optimizer) optimizeUpdate(doc *parser.QueryDoc, src []byte) (*PhysicalPlan, error) {

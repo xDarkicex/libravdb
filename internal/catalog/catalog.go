@@ -533,3 +533,18 @@ func (c *Catalog) JSONIndexName(idx *JSONIndexDef) string {
 	}
 	return string(c.data[idx.NameOff : idx.NameOff+idx.NameLen])
 }
+
+// HasOnlyRecordKey recognizes the implicit schema of a plain vector
+// collection. Be conservative when auxiliary constraints exist, even if
+// they may belong to a different table. Callers must also check config.
+func (c *Catalog) HasOnlyRecordKey(tableHash uint64) bool {
+	if c == nil || len(c.defaultValues) != 0 || len(c.checkConstraints) != 0 || len(c.foreignKeys) != 0 {
+		return false
+	}
+	table, err := c.GetTable(tableHash)
+	if err != nil || table.ColumnsCount != 1 {
+		return false
+	}
+	col, err := c.GetColumn(table, HashIdentifier("id"))
+	return err == nil && col.Flags == ColFlagPrimaryKey|ColFlagNotNull
+}

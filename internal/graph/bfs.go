@@ -122,11 +122,10 @@ func (g *graphStore) BFS(start uint64, maxDepth int, visit VisitAction, bitset *
 		if !g.hasUndirectedKinds() {
 			continue
 		}
-		reverseGuard, err := g.enterHyaline(g.reverse.pool, int(shard))
+		reversePage, reverseGuard, err := g.reverseTraversalPage(int(shard), node, 0, step, bitset, frontier, KindSet{}, WeightFilter{}, EdgePredicate{}, nil, 1, true)
 		if err != nil {
 			return err
 		}
-		reversePage := g.reverse.locator.Lookup(node)
 		if reversePage != nil {
 			reverseGen := g.enumerateTargets(reversePage, 0, step, bitset, frontier, KindSet{}, WeightFilter{}, EdgePredicate{}, nil, 1, true)
 			if atomic.LoadUint32(&reversePage.Header.Generation) != reverseGen {
@@ -246,12 +245,11 @@ func (g *graphStore) BFSPattern(start uint64, edges []EdgePlan, maxDepth int, vi
 			// Reverse direction (inbound), with the same undirected-only
 			// supplemental scan for an outbound arrow.
 			if dir <= 0 || (dir > 0 && g.hasUndirectedKinds()) {
-				guard, err := g.enterHyaline(g.reverse.pool, int(shard))
+				page, guard, err := g.reverseTraversalPage(int(shard), node, band, step, bitset, frontier, ks, edges[band].Weight, predicate, propertyDecoder, numBands, dir > 0)
 				if err != nil {
 					return err
 				}
 				oldTail := frontier.tail
-				page := g.reverse.locator.Lookup(node)
 				if page != nil {
 					gen := g.enumerateTargets(page, band, step, bitset, frontier, ks, edges[band].Weight, predicate, propertyDecoder, numBands, dir > 0)
 					if atomic.LoadUint32(&page.Header.Generation) != gen {
@@ -378,4 +376,25 @@ func (g *graphStore) matchesEdgeFilters(edge Edge, filterActive bool, kindFilter
 		return false
 	}
 	return predicate.MatchesWithPropertiesDecoder(edge, properties, propertyDecoder)
+}
+
+// Acquire the singleton shard before entering Hyaline. A writer promoting
+// an edge can take the page-pool lock while holding this shard. A singleton
+// is already a value copy, so it needs no guard during traversal.
+func (g *graphStore) reverseTraversalPage(shard int, node uint64, band, step int, bitset *Bitset, frontier *FrontierBuf, kind KindSet, weight WeightFilter, predicate EdgePredicate, decoder *apexjson.Decoder, bands int, undirected bool) (*EdgeTablePage, graphHyalineGuard, error) {
+	edge, ok := g.reverse.single(node)
+	if !ok {
+		guard, err := g.enterHyaline(g.reverse.pool, shard)
+		if err != nil {
+			return nil, guard, err
+		}
+		return g.reverse.locator.Lookup(node), guard, nil
+	}
+	if g.matchesTraversalEdge(edge, undirected, kind != (KindSet{}), kind, weight, predicate, decoder) {
+		key := VisitedKey(edge.Target, band, bands)
+		if !bitset.Test(key) && frontier.Push(edge.Target, band, step+1) {
+			bitset.Set(key)
+		}
+	}
+	return nil, graphHyalineGuard{}, nil
 }

@@ -58,6 +58,7 @@ var (
 )
 
 type sessionHandle struct {
+	edges   *edgeColumns
 	dbID    int
 	session *libravdb.SQLSession
 }
@@ -167,6 +168,23 @@ func GetCollection(dbID C.int, name *C.char) C.int {
 	return C.int(id)
 }
 
+// C.float has the float32 ABI. Borrow only for the bulk copy: async
+// indexes and storage may still use the owned block after the C call.
+func copyVectorBlock(ptr *C.float, rows, dim int) ([]float32, bool) {
+	const maxFloats = int(^uint(0)>>1) / 4
+	if rows < 0 || dim < 0 || rows > 0 && dim > maxFloats/rows {
+		return nil, false
+	}
+	n := rows * dim
+	if n != 0 && ptr == nil {
+		return nil, false
+	}
+	src := unsafe.Slice((*float32)(unsafe.Pointer(ptr)), n)
+	dst := make([]float32, n)
+	copy(dst, src)
+	return dst, true
+}
+
 //export InsertVector
 func InsertVector(colID C.int, id *C.char, vec *C.float, dim C.int, metadataJSON *C.char) *C.char {
 	mu.RLock()
@@ -178,13 +196,9 @@ func InsertVector(colID C.int, id *C.char, vec *C.float, dim C.int, metadataJSON
 	}
 
 	goID := C.GoString(id)
-	goDim := int(dim)
-
-	// Convert C float array to Go slice safely
-	slice := unsafe.Slice(vec, goDim)
-	goVec := make([]float32, goDim)
-	for i := 0; i < goDim; i++ {
-		goVec[i] = float32(slice[i])
+	goVec, ok := copyVectorBlock(vec, 1, int(dim))
+	if !ok {
+		return C.CString("error: invalid vector buffer")
 	}
 
 	var metadata map[string]interface{}
@@ -236,12 +250,9 @@ func UpsertVector(colID C.int, id *C.char, vec *C.float, dim C.int, metadataJSON
 	}
 
 	goID := C.GoString(id)
-	goDim := int(dim)
-
-	slice := unsafe.Slice(vec, goDim)
-	goVec := make([]float32, goDim)
-	for i := 0; i < goDim; i++ {
-		goVec[i] = float32(slice[i])
+	goVec, ok := copyVectorBlock(vec, 1, int(dim))
+	if !ok {
+		return C.CString("error: invalid vector buffer")
 	}
 
 	var metadata map[string]interface{}
@@ -455,8 +466,14 @@ func InsertBatch(colID C.int, ids **C.char, vecs *C.float, count C.int, dim C.in
 	goCount := int(count)
 	goDim := int(dim)
 
+	if goCount > 0 && ids == nil {
+		return C.CString("error: missing ids")
+	}
+	block, ok := copyVectorBlock(vecs, goCount, goDim)
+	if !ok {
+		return C.CString("error: invalid vector batch")
+	}
 	idsSlice := unsafe.Slice(ids, goCount)
-	vecsSlice := unsafe.Slice(vecs, goCount*goDim)
 
 	var metasSlice []*C.char
 	if metas != nil {
@@ -467,10 +484,8 @@ func InsertBatch(colID C.int, ids **C.char, vecs *C.float, count C.int, dim C.in
 	for i := 0; i < goCount; i++ {
 		goID := C.GoString(idsSlice[i])
 
-		v := make([]float32, goDim)
-		for j := 0; j < goDim; j++ {
-			v[j] = float32(vecsSlice[i*goDim+j])
-		}
+		end := (i + 1) * goDim
+		v := block[i*goDim : end : end]
 
 		var metadata map[string]interface{}
 		if metasSlice != nil && metasSlice[i] != nil {
@@ -1034,7 +1049,7 @@ func DatabaseOpenSQLSession(dbID C.int) *C.char {
 	mu.Lock()
 	id := nextSessionID
 	nextSessionID++
-	sessions[id] = sessionHandle{dbID: int(dbID), session: session}
+	sessions[id] = sessionHandle{dbID: int(dbID), session: session, edges: new(edgeColumns)}
 	mu.Unlock()
 
 	payload, marshalErr := apexjson.Marshal(map[string]interface{}{
@@ -1111,4 +1126,31 @@ func DatabaseLatestCommitLSN(dbID C.int) *C.char {
 
 func main() {
 	// Required for c-shared build mode, but ignored
+}
+
+//export DatabaseSessionAddOutgoingEdges
+func DatabaseSessionAddOutgoingEdges(sessionID C.int, payload *C.char) *C.char {
+	mu.RLock()
+	handle, ok := sessions[int(sessionID)]
+	mu.RUnlock()
+	if !ok || handle.session == nil {
+		return C.CString(sqlErrorJSON(fmt.Errorf("SQL session not found")))
+	}
+	var batch struct {
+		SourceTable string   `json:"source_table"`
+		Source      string   `json:"source"`
+		Kind        string   `json:"kind"`
+		TargetTable string   `json:"target_table"`
+		Targets     []string `json:"targets"`
+	}
+	if payload == nil {
+		return C.CString(sqlErrorJSON(fmt.Errorf("missing edge batch")))
+	}
+	if err := apexjson.Unmarshal([]byte(C.GoString(payload)), &batch); err != nil {
+		return C.CString(sqlErrorJSON(err))
+	}
+	if err := handle.session.AddOutgoingEdges(batch.SourceTable, batch.Source, batch.Kind, batch.TargetTable, batch.Targets); err != nil {
+		return C.CString(sqlErrorJSON(err))
+	}
+	return nil
 }
