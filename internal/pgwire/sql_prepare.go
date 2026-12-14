@@ -8,6 +8,7 @@ import (
 
 	"github.com/xDarkicex/lexer"
 	"github.com/xDarkicex/lexer/parser"
+	"github.com/xDarkicex/libravdb/internal/sqlparse"
 	"github.com/xDarkicex/libravdb/libravdb"
 )
 
@@ -20,7 +21,7 @@ func handleSQLPrepareExecute(rw interface{ Write([]byte) (int, error) }, db *lib
 	}
 	src := []byte(query)
 	doc := &parser.QueryDoc{}
-	if err := parser.Parse(src, doc); err != nil {
+	if err := sqlparse.Parse(src, doc); err != nil {
 		return false, nil // normal query path owns the diagnostic
 	}
 	if len(doc.PrepareStmts) == 1 {
@@ -34,7 +35,7 @@ func handleSQLPrepareExecute(rw interface{ Write([]byte) (int, error) }, db *lib
 			return true, sendSimpleError(rw, state, fmt.Errorf("PREPARE requires a name and query"))
 		}
 		bodyDoc := &parser.QueryDoc{}
-		if err := parser.Parse([]byte(body), bodyDoc); err != nil {
+		if err := sqlparse.Parse([]byte(body), bodyDoc); err != nil {
 			return true, sendSimpleError(rw, state, fmt.Errorf("PREPARE %q: %w", name, err))
 		}
 		if state.sqlPrepared == nil {

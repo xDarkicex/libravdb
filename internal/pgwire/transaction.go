@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/xDarkicex/lexer/parser"
+	"github.com/xDarkicex/libravdb/internal/sqlparse"
 	"github.com/xDarkicex/libravdb/libravdb"
 )
 
@@ -59,7 +60,7 @@ func (s *connState) readyStatus() byte {
 func parsePgwireTransactionControl(sql string) (parser.TransactionStmt, bool, error) {
 	sql = strings.TrimSpace(strings.TrimRight(sql, ";"))
 	var doc parser.QueryDoc
-	if err := parser.Parse([]byte(sql), &doc); err != nil {
+	if err := sqlparse.Parse([]byte(sql), &doc); err != nil {
 		return parser.TransactionStmt{}, false, nil
 	}
 	if len(doc.TransactionStmts) != 1 || len(doc.Nodes) != 0 ||

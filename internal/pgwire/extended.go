@@ -14,6 +14,7 @@ import (
 	"github.com/xDarkicex/lexer"
 	"github.com/xDarkicex/lexer/parser"
 	"github.com/xDarkicex/libravdb/internal/optimizer"
+	"github.com/xDarkicex/libravdb/internal/sqlparse"
 	"github.com/xDarkicex/libravdb/libravdb"
 )
 
@@ -253,7 +254,7 @@ func analyzeParams(query string) paramInfo {
 func analyzeParamsBytes(query []byte) paramInfo {
 	var pi paramInfo
 	doc := &parser.QueryDoc{}
-	if err := parser.Parse(query, doc); err != nil {
+	if err := sqlparse.Parse(query, doc); err != nil {
 		// System-catalog queries emitted by PostgreSQL drivers can contain
 		// schema-qualified relations and dialect-specific projection syntax
 		// that the SQL parser may reject before execution is intercepted. We

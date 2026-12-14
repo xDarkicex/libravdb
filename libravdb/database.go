@@ -362,7 +362,7 @@ func (db *Database) closeDefaultGraph() {
 // createSQLEdgeKind allocates, registers, and durably records a named graph
 // edge kind for CREATE EDGE TYPE. The numeric kind is an internal wire/storage
 // detail; SQL callers use the stable name.
-func (db *Database) createSQLEdgeKind(name string, undirected bool, directionSpecified bool) error {
+func (db *Database) createSQLEdgeKind(name string, undirected bool, directionSpecified, ifNotExists bool) error {
 	if name == "" {
 		return fmt.Errorf("edge type name must not be empty")
 	}
@@ -398,6 +398,9 @@ func (db *Database) createSQLEdgeKind(name string, undirected bool, directionSpe
 		}
 	}
 	if existing, exists := kinds[name]; exists {
+		if ifNotExists {
+			return nil
+		}
 		if ResolveEdgeKind(name) != 0 && ResolveEdgeKind(name) != existing {
 			return fmt.Errorf("edge type %q is already registered with kind %d", name, ResolveEdgeKind(name))
 		}

@@ -2,6 +2,16 @@
 
 All releases follow [Go module versioning](https://go.dev/doc/modules/version-numbers). The Go module path is `github.com/xDarkicex/libravdb` (major version 1). Human release numbers are mapped to Go module versions below.
 
+## 1.6.39 - 2026-12-13
+
+### Cross-table graph edges and repeatable schema setup
+
+- Added `IF NOT EXISTS` to `CREATE TABLE`, `CREATE GRAPH TABLE`, and `CREATE EDGE TYPE`. Repeated declarations preserve existing schemas and edge directions.
+- Added `source_table` and `target_table` to `INSERT INTO GRAPH_EDGES`. Bare endpoint IDs must now be unique across graph tables. Supply both table names when IDs overlap.
+- Added table-qualified single-path `MATCH` across SQL graph tables with the default configuration. Queries can project fields from both tables and the edge.
+- Added pgwire JSONB type inference for bound edge properties and regression tests for Python dictionaries, JSON strings, epoch rollback, and database reopen.
+- Updated tagged SDK builds to rebuild and test native libraries, derive the Python package version from the tag, and test the installed wheel.
+
 ## 1.6.38 - 2026-12-13
 
 ### SQL and native Cypher parity (Stage 5, opt-in)

@@ -8,6 +8,7 @@ import (
 
 	"github.com/xDarkicex/lexer/parser"
 	"github.com/xDarkicex/libravdb/internal/optimizer"
+	"github.com/xDarkicex/libravdb/internal/sqlparse"
 	"github.com/xDarkicex/libravdb/libravdb"
 )
 
@@ -35,7 +36,7 @@ func applySessionSettingSQL(state *connState, query string) (handled bool, comma
 		return true, tag, nil
 	}
 	doc := &parser.QueryDoc{}
-	if err := parser.Parse([]byte(query), doc); err != nil {
+	if err := sqlparse.Parse([]byte(query), doc); err != nil {
 		return false, "", nil
 	}
 	if len(doc.SessionSettingStmts) != 1 || len(doc.Nodes) != 1 || doc.Nodes[0].Kind != parser.NodeKindSessionSettingStmt ||

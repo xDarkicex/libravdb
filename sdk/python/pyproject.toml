@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "libravdb"
-version = "1.0.0"
+dynamic = ["version"]
 authors = [
   { name="LibraVDB Team" },
 ]
@@ -22,3 +22,6 @@ packages = ["libravdb"]
 
 [tool.setuptools.package-data]
 libravdb = ["ext/*"]
+
+[tool.setuptools.dynamic]
+version = {file = "VERSION"}

@@ -9,6 +9,7 @@ import (
 
 	"github.com/xDarkicex/lexer"
 	"github.com/xDarkicex/lexer/parser"
+	"github.com/xDarkicex/libravdb/internal/sqlparse"
 )
 
 var ErrSessionClosed = fmt.Errorf("session is closed")
@@ -161,7 +162,7 @@ func (s *SQLSession) handlePrepare(doc *parser.QueryDoc, src []byte) error {
 	// into the outer document. Validate the body now with the authoritative
 	// parser before publishing it in the session-local prepared map.
 	body := &parser.QueryDoc{}
-	if err := parser.Parse([]byte(query), body); err != nil {
+	if err := sqlparse.Parse([]byte(query), body); err != nil {
 		return fmt.Errorf("PREPARE %q: %w", name, err)
 	}
 	s.prepared[name] = query
@@ -329,7 +330,7 @@ func (s *SQLSession) executeStatements(sql string, params QueryParams) error {
 func parseSQL(sql string) (*parser.QueryDoc, error) {
 	src := []byte(sql)
 	doc := &parser.QueryDoc{}
-	if err := parser.Parse(src, doc); err != nil {
+	if err := sqlparse.Parse(src, doc); err != nil {
 		return nil, fmt.Errorf("parse error: %w", err)
 	}
 	// Count standalone statements. ComputeLeidenStmts referenced by a

@@ -1,6 +1,13 @@
 name: SDK Release Pipeline
 
 on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  workflow_call:
+    inputs:
+      version:
+        required: true
+        type: string
   workflow_dispatch:
     inputs:
       version:
@@ -22,7 +29,7 @@ jobs:
             goos: linux
             goarch: amd64
           - target: darwin-arm64
-            os: macos-14
+            os: macos-latest
             ext: dylib
             goos: darwin
             goarch: arm64
@@ -35,6 +42,8 @@ jobs:
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.version || github.ref_name }}
 
       - name: Setup Go
         uses: actions/setup-go@v5
@@ -47,32 +56,82 @@ jobs:
 
       - name: Compile CGO Library
         run: |
-          cd sdk/cgo
-          go build -buildmode=c-shared -o libravdb.${{ matrix.ext }} .
+          bash sdk/python/build-native.sh
         env:
           CGO_ENABLED: 1
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Smoke test the rebuilt library
+        run: python sdk/python/test_graph_schema.py
+
       - name: Upload Binary Artifact
         uses: actions/upload-artifact@v4
         with:
           name: libravdb-${{ matrix.target }}
-          path: sdk/cgo/libravdb.${{ matrix.ext }}
+          path: sdk/python/libravdb/ext/libravdb.${{ matrix.ext }}
           retention-days: 7
 
+  python-package:
+    needs: build-core-binaries
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.version || github.ref_name }}
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: libravdb-*
+          merge-multiple: true
+          path: sdk/python/libravdb/ext
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Package the tagged Python SDK
+        working-directory: sdk/python
+        env:
+          TAG: ${{ inputs.version || github.ref_name }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+          echo "${TAG#v}" > VERSION
+          python -m pip install build
+          python -m build
+          python -m pip install dist/*.whl
+          cd "$RUNNER_TEMP"
+          python -c 'import importlib.metadata as m, os; assert m.version("libravdb") == os.environ["TAG"][1:]'
+          python -I "$GITHUB_WORKSPACE/sdk/python/test_graph_schema.py"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: python-sdk
+          path: sdk/python/dist/*
+      - name: Publish Python Package
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          TWINE_USERNAME: __token__
+          TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
+        run: |
+          python -m pip install twine
+          python -m twine upload sdk/python/dist/*
+
   publish-sdks:
+    if: github.event_name == 'workflow_dispatch'
     name: Publish Language SDKs
     needs: build-core-binaries
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.version || github.ref_name }}
 
       # Download all artifacts built in the previous job
       - name: Download Built Binaries
         uses: actions/download-artifact@v4
         with:
+          pattern: libravdb-*
           path: bin
 
       # ---------------------------------------------------------
@@ -88,10 +147,6 @@ jobs:
           # Ruby
           mkdir -p sdk/ruby/lib/ext
           cp release-binaries/* sdk/ruby/lib/ext/
-
-          # Python
-          mkdir -p sdk/python/libravdb/ext
-          cp release-binaries/* sdk/python/libravdb/ext/
 
           # TypeScript
           mkdir -p sdk/typescript/ext
@@ -128,20 +183,3 @@ jobs:
           npm install
           npm run build
           npm publish
-
-      # ---------------------------------------------------------
-      # 4. Publish PyPI
-      # ---------------------------------------------------------
-      - name: Setup Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.10'
-      - name: Publish Python Package
-        env:
-          TWINE_USERNAME: __token__
-          TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
-        run: |
-          cd sdk/python
-          python -m pip install --upgrade pip build twine
-          python -m build
-          python -m twine upload dist/*

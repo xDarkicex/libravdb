@@ -3819,12 +3819,7 @@ func (e *Executor) executeInsertGraphEdge(ctx context.Context, plan *optimizer.P
 		return nil, fmt.Errorf("unknown edge kind %q", kindName)
 	}
 
-	// GRAPH_EDGES does not carry a collection column, so resolve both record
-	// IDs against the same graph-backed collection. The old first-collection
-	// lookup made SQL graph bootstrap fail as soon as a database contained more
-	// than one graph collection: CREATE GRAPH TABLE could create the nodes, but
-	// GRAPH_EDGES would search an unrelated graph first.
-	col, srcNode, tgtNode, err := e.resolveGraphEdgeEndpoints(ctx, srcID, tgtID)
+	col, srcNode, tgtNode, err := e.resolveGraphEdgeEndpoints(ctx, plan.GraphSourceTable, srcID, plan.GraphTargetTable, tgtID)
 	if err != nil {
 		return nil, err
 	}
@@ -3856,44 +3851,66 @@ func (e *Executor) executeInsertGraphEdge(ctx context.Context, plan *optimizer.P
 	return &SearchResults{Total: 1}, nil
 }
 
-// resolveGraphEdgeEndpoints resolves both endpoint record IDs within one
-// graph-backed collection. Record IDs are database-scoped graph identities,
-// but GRAPH_EDGES intentionally keeps its SQL shape compact and therefore
-// omits a collection column. Stable collection ordering preserves the
-// existing deterministic behavior when duplicate record IDs exist.
-func (e *Executor) resolveGraphEdgeEndpoints(ctx context.Context, srcID, tgtID string) (*Collection, uint64, uint64, error) {
-	names := e.db.graphCollectionNames("")
-	if len(names) == 0 {
-		return nil, 0, 0, fmt.Errorf("no collection with a graph found for edge insert")
+// Resolve each endpoint independently. SQL tables share a graph, while
+// private collection graphs cannot safely accept each other's node IDs.
+func (e *Executor) resolveGraphEdgeEndpoints(ctx context.Context, srcTable, srcID, tgtTable, tgtID string) (*Collection, uint64, uint64, error) {
+	var names []string
+	if srcTable == "" {
+		names = e.db.graphCollectionNames("")
 	}
-
-	var srcErr, tgtErr error
-	for _, name := range names {
-		col, err := e.db.GetCollection(name)
-		if err != nil || col.GetGraph() == nil {
-			continue
+	lookup := func(table, id string) (*Collection, uint64, error) {
+		candidates := names
+		if table != "" {
+			candidates = []string{table}
 		}
-
-		var srcNode, tgtNode uint64
-		if epoch := epochFromContext(ctx); epoch != nil {
-			srcNode, srcErr = epoch.LookupNodeID(ctx, name, srcID)
-			tgtNode, tgtErr = epoch.LookupNodeID(ctx, name, tgtID)
-		} else {
-			srcNode, srcErr = col.LookupNodeID(ctx, srcID)
-			tgtNode, tgtErr = col.LookupNodeID(ctx, tgtID)
+		var owner *Collection
+		var node uint64
+		for _, name := range candidates {
+			col, err := e.db.GetCollection(name)
+			if err != nil {
+				return nil, 0, err
+			}
+			if col.GetGraph() == nil {
+				return nil, 0, fmt.Errorf("collection %q has no graph", name)
+			}
+			var n uint64
+			if epoch := epochFromContext(ctx); epoch != nil {
+				n, err = epoch.LookupNodeID(ctx, name, id)
+			} else {
+				n, err = col.LookupNodeID(ctx, id)
+			}
+			if err != nil || n == 0 {
+				if table != "" && err != nil {
+					return nil, 0, err
+				}
+				continue
+			}
+			if owner != nil {
+				return nil, 0, fmt.Errorf("ambiguous record ID %q, specify source_table and target_table", id)
+			}
+			owner, node = col, n
 		}
-		if srcErr == nil && tgtErr == nil && srcNode != 0 && tgtNode != 0 {
-			return col, srcNode, tgtNode, nil
+		if owner == nil {
+			return nil, 0, fmt.Errorf("%w: %s", ErrRecordNotFound, id)
+		}
+		return owner, node, nil
+	}
+	src, a, err := lookup(srcTable, srcID)
+	if err != nil {
+		return nil, 0, 0, fmt.Errorf("resolving source node %q: %w", srcID, err)
+	}
+	tgt, b, err := lookup(tgtTable, tgtID)
+	if err != nil {
+		return nil, 0, 0, fmt.Errorf("resolving target node %q: %w", tgtID, err)
+	}
+	if src != tgt {
+		left, lok := src.GetGraph().(*collectionGraph)
+		right, rok := tgt.GetGraph().(*collectionGraph)
+		if !lok || !rok || left.Graph != right.Graph {
+			return nil, 0, 0, fmt.Errorf("graph endpoints must share a graph namespace")
 		}
 	}
-
-	if srcErr != nil {
-		return nil, 0, 0, fmt.Errorf("resolving source node %q: %w", srcID, srcErr)
-	}
-	if tgtErr != nil {
-		return nil, 0, 0, fmt.Errorf("resolving target node %q: %w", tgtID, tgtErr)
-	}
-	return nil, 0, 0, fmt.Errorf("resolving graph edge endpoints %q and %q failed", srcID, tgtID)
+	return src, a, b, nil
 }
 
 // executeAggregate scans a collection and computes COUNT/SUM/AVG/MIN/MAX.
@@ -4463,6 +4480,14 @@ func (e *Executor) executeDDL(ctx context.Context, plan *optimizer.PhysicalPlan)
 	}
 	switch plan.DDLKind {
 	case 0: // CREATE TABLE
+		if plan.DDLIfNotExists {
+			e.db.mu.RLock()
+			_, exists := e.db.collections[plan.DDLTableName]
+			e.db.mu.RUnlock()
+			if exists {
+				return &SearchResults{}, nil
+			}
+		}
 		opts := []CollectionOption{WithMetadataOnly()}
 		var graphLayer Graph
 		if plan.DDLGraph {
@@ -4733,7 +4758,7 @@ func (e *Executor) executeDDL(ctx context.Context, plan *optimizer.PhysicalPlan)
 		return &SearchResults{}, nil
 
 	case 5: // CREATE EDGE TYPE
-		if err := e.db.createSQLEdgeKind(plan.DDLEdgeTypeName, plan.DDLEdgeTypeUndirected, plan.DDLEdgeTypeDirectionSet); err != nil {
+		if err := e.db.createSQLEdgeKind(plan.DDLEdgeTypeName, plan.DDLEdgeTypeUndirected, plan.DDLEdgeTypeDirectionSet, plan.DDLIfNotExists); err != nil {
 			return nil, err
 		}
 		return &SearchResults{}, nil

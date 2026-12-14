@@ -58,3 +58,33 @@ compare nulls, scalar values, optional paths, correlated blocks, and property
 mutations with Neo4j 5.26. The [pgwire fixture](../internal/pgwire/graph_ddl_test.go)
 executes both mixed statements with positional parameters. The reference test uses a synthetic database given
 by `LIBRAVDB_NEO4J_HTTP`.
+
+## Linking rows across graph tables
+
+SQL graph tables share a graph. Each endpoint identifies a row by table and
+record ID, so both rows below can have the same ID. This single-path MATCH
+works with the default configuration. Execute each statement separately.
+
+```sql
+CREATE GRAPH TABLE IF NOT EXISTS pcf_runs (id TEXT PRIMARY KEY, name TEXT);
+CREATE GRAPH TABLE IF NOT EXISTS pcf_documents (id TEXT PRIMARY KEY, title TEXT);
+CREATE EDGE TYPE IF NOT EXISTS PCF_CONTAINS;
+
+INSERT INTO pcf_runs (id, name) VALUES ('1', 'Import');
+INSERT INTO pcf_documents (id, title) VALUES ('1', 'Report');
+
+INSERT INTO GRAPH_EDGES (source_table, source, type, target_table, target, properties)
+VALUES ('pcf_runs', '1', 'PCF_CONTAINS', 'pcf_documents', '1', $props);
+
+MATCH (r:pcf_runs)-[e:PCF_CONTAINS]->(d:pcf_documents)
+RETURN r.name AS run_name, d.title AS title, e.page AS page;
+```
+
+Bind `$props` to a JSON object such as `{"page": 3}` or its JSON text.
+Table names can also be bound parameters. Supply both table columns or omit
+both. Bare IDs must each identify exactly one graph row across the database.
+An existing SQL graph table name used as a vertex label restricts the vertex
+to that table. Private graphs in separate namespaces cannot be connected.
+
+`IF NOT EXISTS` also works on ordinary `CREATE TABLE`. Repeating a guarded
+declaration leaves the existing schema, records and edge direction intact.

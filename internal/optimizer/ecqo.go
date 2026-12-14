@@ -12,6 +12,7 @@ import (
 	"github.com/xDarkicex/lexer/parser"
 	"github.com/xDarkicex/libravdb/internal/catalog"
 	"github.com/xDarkicex/libravdb/internal/graph"
+	"github.com/xDarkicex/libravdb/internal/sqlparse"
 )
 
 var (
@@ -487,6 +488,9 @@ type PhysicalPlan struct {
 	// seeded from every row of the left collection.
 	GraphJoins []GraphJoinPlan
 
+	GraphSourceTable string
+	GraphTargetTable string
+
 	// CRUD fields — populated for INSERT/UPDATE/DELETE
 	GraphEdgeDelete     bool     // DELETE FROM GRAPH_EDGES uses graph edge predicates
 	InsertColumns       []string // column names
@@ -544,6 +548,7 @@ type PhysicalPlan struct {
 	DDLEdgeTypeUndirected   bool
 	DDLEdgeTypeDirectionSet bool
 	DDLGraph                bool
+	DDLIfNotExists          bool
 	DDLIndexName            string
 	DDLColumns              []struct {
 		Name            string
@@ -594,10 +599,11 @@ const (
 
 // Optimizer is the Exact Cardinality Quantized Optimizer (ECQO).
 type Optimizer struct {
-	catalog     *catalog.Catalog
-	src         []byte
-	params      map[string]interface{} // compatibility-only DML boundary
-	boundParams *ParameterSet
+	StatementOptions sqlparse.Options
+	catalog          *catalog.Catalog
+	src              []byte
+	params           map[string]interface{} // compatibility-only DML boundary
+	boundParams      *ParameterSet
 }
 
 func NewOptimizer(cat *catalog.Catalog) *Optimizer {
@@ -3306,6 +3312,18 @@ func (o *Optimizer) optimizeInsertGraphEdge(doc *parser.QueryDoc, src []byte) (*
 	plan := &PhysicalPlan{
 		Kind: QueryKindInsertGraphEdge,
 	}
+	if o.StatementOptions.SourceTable.Kind != parser.NodeKindUnknown {
+		for _, field := range []struct {
+			ref parser.NodeRef
+			dst *string
+		}{{o.StatementOptions.SourceTable, &plan.GraphSourceTable}, {o.StatementOptions.TargetTable, &plan.GraphTargetTable}} {
+			value, null, ok := o.lowerDMLLiteral(doc, src, field.ref)
+			if !ok || null || len(value) == 0 {
+				return nil, fmt.Errorf("GRAPH_EDGES table names must be non-empty literals or parameters")
+			}
+			*field.dst = string(value)
+		}
+	}
 	refs := []parser.NodeRef{stmt.SrcExpr, stmt.EdgeKindExpr, stmt.TgtExpr}
 	legacy := [][2]uint32{
 		{stmt.SrcStart, stmt.SrcEnd},
@@ -3405,6 +3423,7 @@ func (o *Optimizer) optimizeCreateTable(doc *parser.QueryDoc, src []byte) (*Phys
 	plan := &PhysicalPlan{
 		Kind:           QueryKindDDL,
 		DDLKind:        0,
+		DDLIfNotExists: o.StatementOptions.IfNotExists,
 		DDLTableName:   string(src[stmt.TableStart:stmt.TableEnd]),
 		CollectionName: string(src[stmt.TableStart:stmt.TableEnd]),
 		DDLGraph:       stmt.Graph,
@@ -3516,6 +3535,7 @@ func (o *Optimizer) optimizeCreateEdgeType(doc *parser.QueryDoc, src []byte) (*P
 	return &PhysicalPlan{
 		Kind:                    QueryKindDDL,
 		DDLKind:                 5,
+		DDLIfNotExists:          o.StatementOptions.IfNotExists,
 		DDLEdgeTypeName:         string(src[stmt.NameStart:stmt.NameEnd]),
 		DDLEdgeTypeUndirected:   stmt.Undirected,
 		DDLEdgeTypeDirectionSet: stmt.DirectionSpecified,

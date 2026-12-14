@@ -9,6 +9,7 @@ import (
 	"github.com/xDarkicex/lexer/parser"
 	"github.com/xDarkicex/libravdb/internal/catalog"
 	"github.com/xDarkicex/libravdb/internal/optimizer"
+	"github.com/xDarkicex/libravdb/internal/sqlparse"
 )
 
 // QueryParams holds typed query parameter values.
@@ -125,8 +126,9 @@ func (db *Database) queryWithBoundParamsAndConfigInternal(ctx context.Context, s
 
 	// 1 & 2. Lex & Parse
 	doc := &parser.QueryDoc{}
-	if err := parser.Parse(src, doc); err != nil {
-		return nil, fmt.Errorf("parse error: %w", err)
+	options, parseErr := sqlparse.ParseExtended(src, doc)
+	if parseErr != nil {
+		return nil, fmt.Errorf("parse error: %w", parseErr)
 	}
 	if doc.Explain {
 		return db.executeSQLExplain(ctx, src, doc, boundParams, legacyParams, sessionConfig, tracker)
@@ -135,6 +137,12 @@ func (db *Database) queryWithBoundParamsAndConfigInternal(ctx context.Context, s
 		stmt := &doc.SelectStmts[root]
 		if isMixedGraphRead(doc, stmt) {
 			return db.executeMixedGraphRead(ctx, src, doc, stmt, boundParams, legacyParams, sessionConfig)
+		}
+		// The physical join projects one collection. A table-labelled MATCH
+		// needs the shared graph reader to project each vertex from its owner.
+		if len(doc.SelectStmts) == 1 && stmt.FromTable.Kind == parser.NodeKindGraphTable &&
+			doc.GraphTables[stmt.FromTable.ID].TableEnd == 0 && db.matchGraphTable(src, doc) != nil {
+			return db.executeCypherMultiPath(ctx, src, doc, boundParams, legacyParams)
 		}
 	}
 	if len(doc.MergeStmts) > 0 {
@@ -326,6 +334,7 @@ func (db *Database) queryWithBoundParamsAndConfigInternal(ctx context.Context, s
 
 	// 4. Optimize (AST -> Physical Plan)
 	opt := optimizer.NewOptimizer(cat)
+	opt.StatementOptions = options
 	var plan *optimizer.PhysicalPlan
 	var err error
 	if boundParams != nil {

@@ -14,9 +14,34 @@ This SDK natively integrates with the LibraVDB Unified SQL Engine. You can execu
 
 *(Coming soon to PyPI)*
 
-To build and use it locally:
-1. Run `./build.sh` in the `sdk/cgo/` directory to compile the C-Shared library.
-2. Add the `sdk/python` directory to your `PYTHONPATH`.
+From the repository root, rebuild the native library and test the Python wrapper together.
+
+```sh
+./sdk/python/build-native.sh
+python3 sdk/python/test_graph_schema.py
+```
+
+Add `sdk/python` to your `PYTHONPATH` for local development. Rebuild after
+switching tags so the loaded library matches the checkout. Release builds
+use the tag for the package version and test each native library before
+assembling the wheel.
+
+## Cross-table edges
+
+Once both graph tables, their rows and the edge type exist, bind the properties
+as a Python dictionary. The two records can share the same ID.
+
+```python
+db.query_with_params(
+    "INSERT INTO GRAPH_EDGES (source_table, source, type, target_table, target, properties) "
+    "VALUES ('pcf_runs', $run, 'PCF_CONTAINS', 'pcf_documents', $doc, $props)",
+    {"run": "1", "doc": "1", "props": {"page": 3}},
+)
+rows = db.query(
+    "MATCH (r:pcf_runs)-[e:PCF_CONTAINS]->(d:pcf_documents) "
+    "RETURN r.id AS run_id, d.id AS doc_id, e.page AS page"
+)
+```
 
 ## Quick Start
 

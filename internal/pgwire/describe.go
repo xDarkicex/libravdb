@@ -9,6 +9,7 @@ import (
 	"github.com/xDarkicex/lexer"
 	"github.com/xDarkicex/lexer/parser"
 	"github.com/xDarkicex/libravdb/internal/catalog"
+	"github.com/xDarkicex/libravdb/internal/sqlparse"
 	"github.com/xDarkicex/libravdb/libravdb"
 )
 
@@ -63,7 +64,7 @@ func describeStatement(db *libravdb.Database, query string, paramCount int) ([]u
 
 	src := []byte(trimmed)
 	doc := &parser.QueryDoc{}
-	if err := parser.Parse(src, doc); err != nil {
+	if err := sqlparse.Parse(src, doc); err != nil {
 		return nil, nil, fmt.Errorf("parse error: %w", err)
 	}
 	// Native Cypher pipelines are executed by LibraVDB's graph pipeline
@@ -1399,6 +1400,20 @@ func inferParamOIDs(doc *parser.QueryDoc, src []byte, cat *catalog.Catalog, byOI
 		if oids[idx] == 0 {
 			oids[idx] = oid
 		}
+	}
+
+	// GRAPH_EDGES has no catalog entry. Its endpoint IDs, table names and
+	// kind are text, and properties use the normal JSONB codec.
+	if len(doc.InsertGraphEdgeStmts) > 0 {
+		for _, edge := range doc.InsertGraphEdgeStmts {
+			if edge.HasProperties && edge.PropertiesExpr.Kind == parser.NodeKindIdentifier {
+				setOID(edge.PropertiesExpr.ID, OIDJSONB)
+			}
+		}
+		for id := range ordinal {
+			setOID(id, OIDText)
+		}
+		return oids
 	}
 
 	// INSERT parameters inherit the declared type of their target columns even

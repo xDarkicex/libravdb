@@ -550,3 +550,45 @@ func TestPGWireSQLGraphParitySnapshotParameters(t *testing.T) {
 		t.Fatalf("graph subquery snapshot: (%s), %v", anchor, err)
 	}
 }
+
+func TestPGWireQualifiedGraphEdges(t *testing.T) {
+	db, err := libravdb.Open(libravdb.WithStoragePath(t.TempDir()+"/qualified.db"), libravdb.WithMetrics(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	srv := startTestServer(t, db)
+	defer srv.Close()
+	client, err := sql.Open("pgx", "postgres://test:test@"+srv.Addr()+"/test?sslmode=disable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	for _, query := range []string{
+		"CREATE GRAPH TABLE IF NOT EXISTS runs (name TEXT)",
+		"CREATE GRAPH TABLE IF NOT EXISTS runs (name TEXT)",
+		"CREATE GRAPH TABLE IF NOT EXISTS documents (title TEXT)",
+		"CREATE EDGE TYPE IF NOT EXISTS PG_OWNS_DOC",
+		"INSERT INTO runs (id,name) VALUES ('1','run')",
+		"INSERT INTO documents (id,title) VALUES ('1','report')",
+	} {
+		if _, err := client.Exec(query); err != nil {
+			t.Fatalf("%s: %v", query, err)
+		}
+	}
+	const insert = "INSERT INTO GRAPH_EDGES (source_table,source,type,target_table,target,properties) VALUES ($1,$2,$3,$4,$5,$6)"
+	oids, _, err := describeStatement(db, insert, 6)
+	if err != nil || len(oids) != 6 || oids[0] != OIDText || oids[5] != OIDJSONB {
+		t.Fatalf("graph edge parameter OIDs %v, %v", oids, err)
+	}
+	if _, err := client.Exec(insert, "runs", "1", "PG_OWNS_DOC", "documents", "1", `{"note":"O'Brien"}`); err != nil {
+		t.Fatal(err)
+	}
+	var title, note string
+	if err := client.QueryRow("MATCH (r:runs)-[e:PG_OWNS_DOC]->(d:documents) RETURN d.title AS title, e.note AS note").Scan(&title, &note); err != nil {
+		t.Fatal(err)
+	}
+	if title != "report" || note != "O'Brien" {
+		t.Fatalf("got %q, %q", title, note)
+	}
+}

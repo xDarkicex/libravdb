@@ -10,6 +10,8 @@ permissions:
 
 jobs:
   bump:
+    outputs:
+      version: ${{ steps.tag.outputs.next }}
     if: github.event.pull_request.merged == true
     runs-on: ubuntu-latest
     steps:
@@ -20,8 +22,9 @@ jobs:
 
       - name: Determine bump level from labels
         id: bump
+        env:
+          LABELS: ${{ toJson(github.event.pull_request.labels.*.name) }}
         run: |
-          LABELS='${{ toJson(github.event.pull_request.labels.*.name) }}'
           echo "PR labels: $LABELS"
 
           if echo "$LABELS" | grep -q 'bump:major'; then
@@ -70,8 +73,17 @@ jobs:
 
       - name: Create and push tag
         if: steps.bump.outputs.level != 'none'
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git tag -a "${{ steps.tag.outputs.next }}" -m "${{ steps.tag.outputs.next }}: ${{ github.event.pull_request.title }}"
+          git tag -a "${{ steps.tag.outputs.next }}" -m "${{ steps.tag.outputs.next }}: $PR_TITLE"
           git push origin "${{ steps.tag.outputs.next }}"
+
+  build-sdks:
+    needs: bump
+    if: needs.bump.outputs.version != ''
+    uses: ./.github/workflows/sdk-release.yml
+    with:
+      version: ${{ needs.bump.outputs.version }}

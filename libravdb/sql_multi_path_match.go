@@ -99,6 +99,7 @@ type cypherMultiPathQuery struct {
 	outerScope              map[string]cypherMatchAlias
 	nodesByOwner            map[graphRecordOwner]uint64
 	nodeOwners              map[uint64]string
+	tableLabels             map[string]bool
 	graphOwners             []string
 	db                      *Database
 	ctx                     context.Context
@@ -156,6 +157,10 @@ func (db *Database) executeCypherMultiPath(ctx context.Context, src []byte, doc 
 		db: db, ctx: ctx, src: src, doc: doc, stmt: stmt, params: params, legacy: legacy,
 		work:    db.config.cypherMultiPathWork,
 		binding: cypherMatchBinding{nodes: make(map[string]uint64), vertices: make(map[string]Record), edges: make(map[string]cypherEdgeBinding)},
+	}
+	// Single-path table MATCH does not require the grouped MATCH option.
+	if q.work == 0 && stmt.FromTable.Kind == parser.NodeKindGraphTable {
+		q.work = math.MaxInt
 	}
 	if tracker := sqlTrackerFromContext(ctx); tracker != nil {
 		defer func() {
@@ -255,10 +260,13 @@ func (q *cypherMultiPathQuery) prepareGraph(collection *Collection, epoch *Epoch
 	q.txn = txn
 
 	q.records = make(map[uint64]Record)
+	if _, shared := q.graph.(*collectionGraph); shared {
+		q.tableLabels = map[string]bool{collection.name: true}
+	}
 	if q.mixedRead != nil {
 		q.nodesByOwner = make(map[graphRecordOwner]uint64)
 		q.nodeOwners = make(map[uint64]string)
-	} else if q.write != nil || q.onBinding != nil || len(q.doc.VectorFuncs) != 0 {
+	} else if q.tableLabels != nil || q.write != nil || q.onBinding != nil || len(q.doc.VectorFuncs) != 0 {
 		q.nodeOwners = make(map[uint64]string)
 	}
 	for _, stage := range q.stages {
@@ -285,6 +293,7 @@ func (q *cypherMultiPathQuery) prepareGraph(collection *Collection, epoch *Epoch
 				return err
 			}
 			if candidate, ok := other.GetGraph().(*collectionGraph); ok && candidate.Graph == owner.Graph {
+				q.tableLabels[other.name] = true
 				q.graphOwners = append(q.graphOwners, other.name)
 				if err := q.loadVertices(epoch, other); err != nil {
 					return err
@@ -450,6 +459,9 @@ func (q *cypherMultiPathQuery) matchCollection(vertices, edges []parser.NodeRef,
 	}
 	if len(vertices) == 0 {
 		return nil, nil
+	}
+	if col := q.db.matchGraphTable(q.src, q.doc); col != nil {
+		return col, nil
 	}
 	return q.db.cypherMatchCollectionForElements(q.doc, q.src, vertices, edges, keys)
 }
@@ -868,10 +880,16 @@ func (q *cypherMultiPathQuery) graphOwnerName(node uint64) string {
 }
 
 func (q *cypherMultiPathQuery) matchesLabels(node uint64, labels []string) bool {
-	if len(q.pendingLabels) == 0 {
-		return graphLabelsMatch(q.graph, node, labels)
-	}
 	for _, label := range labels {
+		if q.tableLabels[label] {
+			if q.nodeOwners[node] != label {
+				return false
+			}
+			continue
+		}
+		if len(q.pendingLabels) == 0 && !graphHasVertexLabels(q.graph) {
+			continue
+		}
 		if _, ok := q.pendingLabels[node][strings.ToLower(label)]; ok {
 			continue
 		}
@@ -1425,4 +1443,18 @@ func checkCypherScalar(src []byte, doc *parser.QueryDoc, ref parser.NodeRef, has
 
 func isMultiPathFilter(src []byte, doc *parser.QueryDoc, ref parser.NodeRef, hasAlias func(string) bool, depth int) bool {
 	return checkCypherScalar(src, doc, ref, hasAlias, depth)
+}
+
+// matchGraphTable selects the shared namespace from an explicit table label.
+func (db *Database) matchGraphTable(src []byte, doc *parser.QueryDoc) *Collection {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	for _, label := range doc.VertexLabels {
+		if col := db.collections[sourceSpan(src, label.Start, label.End)]; col != nil {
+			if _, ok := col.GetGraph().(*collectionGraph); ok {
+				return col
+			}
+		}
+	}
+	return nil
 }
