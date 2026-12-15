@@ -277,16 +277,8 @@ func (e *Engine) endCommit() {
 // the refresh runs when size or inode identity differs.
 func (e *Engine) refreshIfBehind() error {
 	e.mu.RLock()
-	stat, err := e.file.Stat()
-	behind := err == nil && (e.fileChanged || stat.Size() != e.walAppliedOffset)
-	if err == nil {
-		current, pathErr := os.Stat(e.path)
-		if pathErr != nil {
-			err = pathErr
-		} else {
-			behind = behind || !os.SameFile(stat, current)
-		}
-	}
+	changed, err := storeFileChanged(e.file, e.path, e.walAppliedOffset)
+	behind := e.fileChanged || changed
 	e.mu.RUnlock()
 	if err != nil {
 		return fmt.Errorf("stat store file: %w", err)

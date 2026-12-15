@@ -13,6 +13,18 @@ const (
 	oNonBlock = syscall.O_NONBLOCK
 )
 
+func storeFileChanged(file *os.File, path string, offset int64) (bool, error) {
+	held, err := file.Stat()
+	if err != nil {
+		return false, err
+	}
+	current, err := os.Stat(path)
+	if err != nil {
+		return false, err
+	}
+	return held.Size() != offset || !os.SameFile(held, current), nil
+}
+
 func openDatabaseFile(path string, flag int, perm os.FileMode) (*os.File, error) {
 	return os.OpenFile(path, flag|oNoFollow, perm)
 }

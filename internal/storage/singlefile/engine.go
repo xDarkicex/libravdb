@@ -1,6 +1,7 @@
 package singlefile
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/binary"
@@ -2002,15 +2003,39 @@ func (e *Engine) replayWALFrom(lastApplied uint64, startOffset int64) error {
 	touchedCollections := make(map[string]struct{})
 	deltaProvider, _ := e.indexProvider.(IncrementalIndexRecoveryProvider)
 
+	// Read sequential WAL frames together while keeping the scan bounded by
+	// the initial file size. Seek past gaps and snapshots without copying them.
+	var reader *bufio.Reader
+	next := startOffset
+	read := func(dst []byte, pos int64) error {
+		if reader == nil {
+			if fileSize-pos < 4096 {
+				_, err := e.file.ReadAt(dst, pos)
+				return err
+			}
+			reader = bufio.NewReaderSize(io.NewSectionReader(e.file, pos, fileSize-pos), 16<<10)
+		} else if pos != next {
+			if gap := pos - next; gap > 0 && gap <= int64(reader.Buffered()) {
+				if _, err := reader.Discard(int(gap)); err != nil {
+					return err
+				}
+			} else {
+				reader.Reset(io.NewSectionReader(e.file, pos, fileSize-pos))
+			}
+		}
+		next = pos + int64(len(dst))
+		_, err := io.ReadFull(reader, dst)
+		return err
+	}
+	var headerBuf [16]byte
 	for fileSize >= 16 && offset >= 0 && offset <= fileSize-16 {
-		headerBuf := make([]byte, 16)
-		if _, err := e.file.ReadAt(headerBuf, offset); err != nil {
+		if err := read(headerBuf[:], offset); err != nil {
 			if errors.Is(err, io.EOF) {
 				break
 			}
 			return err
 		}
-		chunk := decodeChunkHeader(headerBuf)
+		chunk := decodeChunkHeader(headerBuf[:])
 		if chunk.Magic != chunkMagic {
 			// Page 3 is the fixed catalog page for normal checkpoints. The
 			// first appended chunk starts at page 4, while compacted files
@@ -2055,7 +2080,7 @@ func (e *Engine) replayWALFrom(lastApplied uint64, startOffset int64) error {
 		}
 
 		payload := make([]byte, chunk.PayloadLen)
-		if _, err := e.file.ReadAt(payload, offset+16); err != nil {
+		if err := read(payload, offset+16); err != nil {
 			return err
 		}
 		calculated := crc32.Checksum(payload, castagnoli)

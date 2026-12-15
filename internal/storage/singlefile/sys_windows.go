@@ -36,6 +36,31 @@ func windowsCommitLockOverlapped() *windows.Overlapped {
 	}
 }
 
+// Query the current path once. os.Stat followed by os.SameFile otherwise
+// looks up attributes and then opens the path again to obtain its file ID.
+func storeFileChanged(file *os.File, path string, offset int64) (bool, error) {
+	defer runtime.KeepAlive(file)
+	var held, current windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(windows.Handle(file.Fd()), &held); err != nil {
+		return false, err
+	}
+	name, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return false, err
+	}
+	h, err := windows.CreateFile(name, 0, windowsShareAll, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		return false, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	err = windows.GetFileInformationByHandle(h, &current)
+	if err := errors.Join(err, windows.CloseHandle(h)); err != nil {
+		return false, err
+	}
+	size := int64(held.FileSizeHigh)<<32 | int64(held.FileSizeLow)
+	return size != offset || held.VolumeSerialNumber != current.VolumeSerialNumber ||
+		held.FileIndexHigh != current.FileIndexHigh || held.FileIndexLow != current.FileIndexLow, nil
+}
+
 func openDatabaseFile(path string, flag int, _ os.FileMode) (*os.File, error) {
 	disposition := uint32(windows.OPEN_EXISTING)
 	if flag&(os.O_CREATE|os.O_EXCL) == os.O_CREATE|os.O_EXCL {

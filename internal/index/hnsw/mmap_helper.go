@@ -1,8 +1,10 @@
 package hnsw
 
 import (
+	"bufio"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"os"
 
 	internalmemory "github.com/xDarkicex/libravdb/internal/memory"
@@ -17,39 +19,34 @@ func (h *Index) createMmapRawVectorStore(mmapPath string) (*MmapRawVectorStore, 
 	defer file.Close()
 
 	bytesPerVector := h.config.Dimension * 4
+	writer := bufio.NewWriterSize(file, 64<<10)
+	row := make([]byte, bytesPerVector)
 	active := 0
 
 	for i := 0; i < h.nodes.Len(); i++ {
 		node := h.nodes.Get(uint32(i))
-		if node == nil {
-			// Write zeros for empty slots to maintain O(1) alignment
-			zeros := make([]byte, bytesPerVector)
-			if _, err := file.Write(zeros); err != nil {
-				return nil, err
-			}
-			continue
-		}
-
-		vec, err := h.getNodeVectorLocal(node)
-		if err != nil {
-			return nil, fmt.Errorf("get vector for ordinal %d: %w", node.Ordinal, err)
-		}
-		if len(vec) != h.config.Dimension {
-			// Write zeros if unavailable (e.g. deleted node)
-			zeros := make([]byte, bytesPerVector)
-			if _, err := file.Write(zeros); err != nil {
-				return nil, err
-			}
-			continue
-		}
-
-		// Write vector
-		for _, val := range vec {
-			if err := binary.Write(file, binary.LittleEndian, val); err != nil {
-				return nil, err
+		var vec []float32
+		if node != nil {
+			vec, err = h.getNodeVectorLocal(node)
+			if err != nil {
+				return nil, fmt.Errorf("get vector for ordinal %d: %w", node.Ordinal, err)
 			}
 		}
-		active++
+		if len(vec) == h.config.Dimension {
+			for j, val := range vec {
+				binary.LittleEndian.PutUint32(row[j*4:], math.Float32bits(val))
+			}
+			active++
+		} else {
+			// Preserve ordinal offsets for empty and deleted slots.
+			clear(row)
+		}
+		if _, err := writer.Write(row); err != nil {
+			return nil, err
+		}
+	}
+	if err := writer.Flush(); err != nil {
+		return nil, err
 	}
 
 	// Now memory map the file
@@ -73,12 +70,13 @@ func (h *Index) createMmapCompressedVectorStore(mmapPath string) (*internalmemor
 		numCodebooks = h.config.Quantization.Codebooks
 	}
 	bytesPerVector := numCodebooks // For typical PQ where 1 codebook = 1 byte
+	writer := bufio.NewWriterSize(file, min(64<<10, h.nodes.Len()*bytesPerVector))
+	zeros := make([]byte, bytesPerVector)
 
 	for i := 0; i < h.nodes.Len(); i++ {
 		node := h.nodes.Get(uint32(i))
 		if node == nil || node.CompressedVector == nil {
-			zeros := make([]byte, bytesPerVector)
-			if _, err := file.Write(zeros); err != nil {
+			if _, err := writer.Write(zeros); err != nil {
 				return nil, err
 			}
 			continue
@@ -88,9 +86,12 @@ func (h *Index) createMmapCompressedVectorStore(mmapPath string) (*internalmemor
 			return nil, fmt.Errorf("compressed vector length %d mismatch expected %d", len(node.CompressedVector), bytesPerVector)
 		}
 
-		if _, err := file.Write(node.CompressedVector); err != nil {
+		if _, err := writer.Write(node.CompressedVector); err != nil {
 			return nil, err
 		}
+	}
+	if err := writer.Flush(); err != nil {
+		return nil, err
 	}
 
 	// Now memory map the file
