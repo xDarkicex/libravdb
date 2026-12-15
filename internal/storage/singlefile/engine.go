@@ -848,26 +848,19 @@ func New(path string, opts ...Option) (storage.Engine, error) {
 	engine.batchBuffer.flushNow = make([]walRequestHandle, 0, batchSize)
 	engine.batchBuffer.spareFlushNow = make([]walRequestHandle, 0, batchSize)
 
-	stat, err = file.Stat()
-	if err != nil {
-		file.Close()
-		return nil, fmt.Errorf("stat database file: %w", err)
-	}
 	engine.walRequests, err = newWALRequestPool()
 	if err != nil {
 		file.Close()
 		return nil, fmt.Errorf("initialize WAL request pool: %w", err)
 	}
 
-	// Initialize reverse directory for both new and existing databases.
-	engine.reverseDir, err = newReverseDirectory(engine.reverseDirectoryLimit)
-	if err != nil {
-		_ = engine.walRequests.close()
-		file.Close()
-		return nil, fmt.Errorf("initialize reverse directory: %w", err)
-	}
-
 	if stat.Size() == 0 {
+		// Existing stores allocate this once during snapshot recovery.
+		engine.reverseDir, err = newReverseDirectory(engine.reverseDirectoryLimit)
+		if err != nil {
+			_ = engine.walRequests.close()
+			return nil, fmt.Errorf("initialize reverse directory: %w", err)
+		}
 		if err := engine.initializeEmpty(); err != nil {
 			_ = engine.walRequests.close()
 			file.Close()
@@ -1033,7 +1026,7 @@ func (e *Engine) openExistingWithHeader(header *fileHeader) error {
 		e.collectionsByID[col.ID] = name
 	}
 	e.nextGraphNodeID.Store(e.state.NextGraphNodeID)
-	// Reset reverse directory for this open (close the pre-allocated one, create fresh).
+	// A live engine following a replacement may already own a directory.
 	if e.reverseDir != nil {
 		if err := e.reverseDir.close(); err != nil {
 			e.fail(fmt.Errorf("close prior reverse directory: %w", err))
@@ -1164,6 +1157,22 @@ func (e *Engine) loadIndexes(chosen *metaPage) error {
 	// No index persisted — rebuild all from Records.
 	if chosen.IndexOffset == 0 || chosen.IndexLength == 0 {
 		return e.rebuildIndexesFromRecords()
+	}
+
+	// Skip the entire derived block only if the provider rejects every live
+	// collection regardless of the serialized format version. Mixed stores
+	// still need the normal checksum, frontier and version checks below.
+	if policy, ok := e.indexProvider.(interface{ MayRestoreIndexType(uint8) bool }); ok {
+		needed := false
+		for _, col := range e.state.Collections {
+			if !col.Deleted && policy.MayRestoreIndexType(uint8(col.Config.IndexType)) {
+				needed = true
+				break
+			}
+		}
+		if !needed {
+			return e.rebuildIndexesFromRecords()
+		}
 	}
 
 	// Read and validate the index chunk.

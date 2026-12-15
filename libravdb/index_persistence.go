@@ -140,7 +140,14 @@ func (b *indexPersistenceBridge) RebuildIndex(collectionName string, config *sto
 			idx.Close()
 			return fmt.Errorf("rebuild: prepare entries for %s: %w", collectionName, err)
 		}
-		if err := insertEntriesIntoIndex(context.Background(), idx, metric, entries); err != nil {
+		// Single-file Iterate clones each record and its vector. Reuse these
+		// private copies after training instead of cloning the whole batch again.
+		if metric == CosineDistance {
+			for _, entry := range entries {
+				entry.Vector = cosineVectorInto(entry.Vector, entry.Vector)
+			}
+		}
+		if err := idx.BatchInsert(context.Background(), entries); err != nil {
 			idx.Close()
 			return fmt.Errorf("rebuild: insert entries for %s: %w", collectionName, err)
 		}
@@ -271,6 +278,10 @@ func (b *indexPersistenceBridge) IndexTypeVersion(collectionName string) (indexT
 // CanRestoreIndex keeps HNSW recovery on the record-rebuild path until its
 // off-heap deserializer has independent lifetime and corruption validation.
 func (b *indexPersistenceBridge) CanRestoreIndex(_ string, indexType uint8, _ uint16) bool {
+	return b.MayRestoreIndexType(indexType)
+}
+
+func (b *indexPersistenceBridge) MayRestoreIndexType(indexType uint8) bool {
 	return IndexType(indexType) != HNSW
 }
 
