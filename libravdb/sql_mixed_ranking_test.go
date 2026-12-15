@@ -66,6 +66,11 @@ func TestMixedDistinctProjectedID(t *testing.T) {
 	if r.Total != 3 {
 		t.Fatalf("expected three projected IDs, got %d", r.Total)
 	}
+	for i, want := range []string{"b", "c", "d"} {
+		if got := r.Results[i].Metadata["id"]; got != want {
+			t.Fatalf("row %d got %v want %s", i, got, want)
+		}
+	}
 }
 
 const scoredSelfJoin = "SELECT l.pk AS item, r.vec <-> $q AS dist FROM docs l JOIN docs r ON r.pk=l.pk ORDER BY dist, item"
@@ -166,5 +171,19 @@ func TestTemporalTopKTies(t *testing.T) {
 				t.Fatalf("k=%d rank=%d got %s", k, i, h.ID)
 			}
 		}
+	}
+}
+
+func TestMixedDistinctJSON(t *testing.T) {
+	var rows []virtualSQLRow
+	for _, raw := range []string{`{"x":1}`, `{"x":2}`, `{ "x": 1 }`} {
+		rows = append(rows, virtualSQLRow{Values: map[string]any{"item": sqlLazyJSONValue{raw: []byte(raw)}}})
+	}
+	got, err := distinctGraphBlockRows(rows, []string{"item"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("got %d unique JSON projections, want 2", len(got))
 	}
 }

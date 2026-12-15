@@ -860,7 +860,8 @@ func distinctGraphBlockRows(rows []virtualSQLRow, columns []string) ([]virtualSQ
 	out := rows[:0]
 	for _, row := range rows {
 		for i, column := range columns {
-			values[i], _ = publicCypherValue(row.Values[column])
+			// Lazy JSON wrappers have no exported fields. Compare their SQL values.
+			values[i], _ = publicCypherValue(materializeSQLJSONValue(row.Values[column]))
 		}
 		bytes, err := json.Marshal(values)
 		if err != nil {
