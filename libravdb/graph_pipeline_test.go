@@ -198,3 +198,22 @@ func TestGraphFusionNumericSignal(t *testing.T) {
 		t.Fatal(first)
 	}
 }
+
+func BenchmarkSQLMixedRankHot(b *testing.B) {
+	db, _ := seedGraphParityFixture(b, 100000)
+	params := QueryParams{"q": []float32{0, 1}}
+	for _, tc := range []struct {
+		name, query string
+		count       int
+	}{{"fusion", graphFusion, 3}, {"correlated_topk", topNeighborsCTE, 2}} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				result, err := db.QueryWithParams(b.Context(), tc.query, params)
+				if err != nil || result.Total != tc.count {
+					b.Fatalf("result %v error %v", result, err)
+				}
+			}
+		})
+	}
+}

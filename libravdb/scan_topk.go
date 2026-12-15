@@ -127,15 +127,7 @@ func (selector *scanTopK) score(rec Record) (float64, error) {
 		}
 		text = recordMetaToString(value)
 	}
-	total := 0
-	for _, term := range predicate.terms {
-		count := countSimpleFTSTerm(text, term)
-		if count == 0 {
-			return 0, nil
-		}
-		total += count
-	}
-	return float64(total) / float64(len(predicate.terms)), nil
+	return predicate.rankConjunction(text), nil
 }
 func (selector *scanTopK) add(rec Record) error {
 	score, err := selector.score(rec)
