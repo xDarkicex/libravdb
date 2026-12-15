@@ -1,5 +1,8 @@
 # Cypher and Graph Query Support
 
+See the [unified query cookbook](unified-query-cookbook.md) for worked
+examples combining SQL, Cypher, vector ranking, and temporal history.
+
 LibraVDB provides a focused, production-oriented Cypher-style graph surface
 inside its unified SQL engine. It supports the graph query forms needed for
 connected-data retrieval, recommendation workloads, semantic graph search,

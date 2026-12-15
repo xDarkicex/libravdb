@@ -64,8 +64,17 @@ func describeStatement(db *libravdb.Database, query string, paramCount int) ([]u
 
 	src := []byte(trimmed)
 	doc := &parser.QueryDoc{}
+	var histories []sqlparse.GraphHistory
 	if err := sqlparse.Parse(src, doc); err != nil {
-		return nil, nil, fmt.Errorf("parse error: %w", err)
+		lowered, ranges := sqlparse.LowerGraphQuery(src)
+		if len(ranges) == 0 && len(lowered) == len(src) {
+			return nil, nil, fmt.Errorf("parse error: %w", err)
+		}
+		src, histories = lowered, ranges
+		doc = new(parser.QueryDoc)
+		if err := sqlparse.Parse(src, doc); err != nil {
+			return nil, nil, err
+		}
 	}
 	// Native Cypher pipelines are executed by LibraVDB's graph pipeline
 	// executor, not by the relational catalog binder.  In particular, aliases
@@ -157,6 +166,30 @@ func describeStatement(db *libravdb.Database, query string, paramCount int) ([]u
 	}
 
 	paramOIDs := inferParamOIDs(doc, src, cat, byOID, paramCount)
+	for _, h := range histories {
+		if h.CTE < 0 {
+			if h.Intervals {
+				columns = append(columns, ColumnMeta{Name: "valid_from_lsn", TypeOID: OIDInt8}, ColumnMeta{Name: "valid_until_lsn", TypeOID: OIDInt8})
+			} else {
+				columns = append(columns, ColumnMeta{Name: "snapshot_lsn", TypeOID: OIDInt8})
+			}
+			if h.Changes {
+				columns = append(columns, ColumnMeta{Name: "change_kind", TypeOID: OIDText})
+			}
+		}
+		for _, bound := range [][]byte{h.Lower, h.Upper} {
+			if len(bound) < 2 || bound[0] != '$' {
+				continue
+			}
+			i, _ := strconv.Atoi(string(bound[1:]))
+			if i > 0 && i <= len(paramOIDs) {
+				paramOIDs[i-1] = OIDInt8
+				if h.Timestamp {
+					paramOIDs[i-1] = OIDTimestamptz
+				}
+			}
+		}
+	}
 	return paramOIDs, columns, nil
 }
 

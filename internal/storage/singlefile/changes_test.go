@@ -651,3 +651,31 @@ func TestChangesCaptureStateZeroCopyConcurrentPublishRace(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestGraphCommitLSNsPaging(t *testing.T) {
+	e := feedEngine(t)
+	start, err := e.LatestCommitLSN()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 514; i++ {
+		feedWrite(t, e, 1)
+	}
+	end, err := e.LatestCommitLSN()
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, next, err := e.GraphCommitLSNs(t.Context(), start, end, 0)
+	if err != nil || len(first) != 512 || next != first[511] {
+		t.Fatalf("first page: %d %d %v", len(first), next, err)
+	}
+	rest, done, err := e.GraphCommitLSNs(t.Context(), next, end, 1)
+	if err != nil || len(rest) != 2 || rest[0] <= next || rest[1] != end || done != end {
+		t.Fatalf("second page: %v %d %v", rest, done, err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, _, err := e.GraphCommitLSNs(ctx, start, end, 0); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+}

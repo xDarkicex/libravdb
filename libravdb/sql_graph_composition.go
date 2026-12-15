@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -24,6 +25,34 @@ func graphSubquery(doc *parser.QueryDoc, ref parser.NodeRef) (string, parser.Nod
 		return source.GraphSubquery(ref)
 	}
 	return "", parser.NodeRef{}
+}
+
+// A scored JOIN ranks each binding independently. The
+// standalone vector and WHERE MATCH plans retain their indexed fast paths.
+func scoredJoin(doc *parser.QueryDoc, stmt *parser.SelectStmt) bool {
+	if stmt.FromTable.Kind != parser.NodeKindTableExpr || len(stmt.Joins) == 0 {
+		return false
+	}
+	// Pure SQL CTEs can compare independently pinned snapshots. Graph
+	// expansions always share the mixed reader's single epoch.
+	if stmt.CTEsCount > 0 {
+		for _, join := range stmt.Joins {
+			if join.MatchPath.Kind == parser.NodeKindMatchPath {
+				return hasBoundScore(doc, stmt)
+			}
+		}
+		return false
+	}
+	return hasBoundScore(doc, stmt)
+}
+
+func hasBoundScore(doc *parser.QueryDoc, stmt *parser.SelectStmt) bool {
+	for _, p := range doc.Projections[stmt.ProjectionsStart : stmt.ProjectionsStart+stmt.ProjectionsCount] {
+		if containsVectorScore(doc, p.Expr, true) {
+			return true
+		}
+	}
+	return orderByBoundScore(doc, stmt) || containsVectorScore(doc, stmt.OrderBy, true) || containsVectorScore(doc, stmt.WhereExpr, true)
 }
 
 func isMixedGraphRead(doc *parser.QueryDoc, stmt *parser.SelectStmt) bool {
@@ -92,11 +121,17 @@ func (r *mixedGraphRead) charge(ctx context.Context, work int) error {
 }
 
 func (db *Database) executeMixedGraphRead(ctx context.Context, src []byte, doc *parser.QueryDoc, stmt *parser.SelectStmt, params *optimizer.ParameterSet, legacy QueryParams, config *SessionConfig) (*SearchResults, error) {
-	if stmt.SetOp != 0 {
-		return nil, fmt.Errorf("unsupported mixed graph set operation outside a graph block")
-	}
-	if db.config.cypherMultiPathWork <= 0 {
-		return nil, catalog.ErrMultiPathSourceUnsupported
+	return db.executeMixedWithBudget(ctx, src, doc, stmt, params, legacy, config, nil)
+}
+
+func (db *Database) executeMixedWithBudget(ctx context.Context, src []byte, doc *parser.QueryDoc, stmt *parser.SelectStmt, params *optimizer.ParameterSet, legacy QueryParams, config *SessionConfig, remaining *int) (*SearchResults, error) {
+	work := db.config.cypherMultiPathWork
+	if work <= 0 {
+		if isMixedGraphRead(doc, stmt) || !scoredJoin(doc, stmt) {
+			return nil, catalog.ErrMultiPathSourceUnsupported
+		}
+		// As with single-path table MATCH, grouped syntax remains opt-in.
+		work = math.MaxInt
 	}
 	if len(doc.Nodes) == 0 || doc.Nodes[len(doc.Nodes)-1] != (parser.NodeRef{Kind: parser.NodeKindSelectStmt, ID: stmt.ID}) ||
 		len(doc.MergeStmts) != 0 || len(doc.DeleteStmts) != 0 || len(doc.UpdateStmts) != 0 || len(doc.InsertStmts) != 0 {
@@ -112,7 +147,11 @@ func (db *Database) executeMixedGraphRead(ctx context.Context, src []byte, doc *
 	}
 	ctx, jsonRuntime := withSQLJSONRuntime(epoch.Context(ctx))
 	defer jsonRuntime.Free()
-	runtime := &mixedGraphRead{epoch: epoch, work: db.config.cypherMultiPathWork, plans: make(map[int32]*cypherMultiPathQuery)}
+	runtime := &mixedGraphRead{epoch: epoch, work: work, plans: make(map[int32]*cypherMultiPathQuery)}
+	if remaining != nil {
+		runtime.work = *remaining
+		defer func() { *remaining = runtime.work }()
+	}
 	if explain, ok := ctx.Value(cypherExplainStagesKey{}).(*[]SQLExplainStage); ok {
 		runtime.explain = explain
 		runtime.stageTotals = make(map[int32][]SQLExplainStage)
@@ -134,13 +173,14 @@ func (db *Database) executeMixedGraphRead(ctx context.Context, src []byte, doc *
 			return nil, err
 		}
 	}
+	if stmt.SetOp != parser.SetOpNone {
+		return db.mixedUnion(ctx, src, doc, stmt, params, legacy)
+	}
 	if stmt.FromTable.Kind == parser.NodeKindMatchPattern {
 		var input []virtualSQLRow
 		if stmt.CTEsCount > 0 {
-			if stmt.CTEsCount != 1 {
-				return nil, fmt.Errorf("unsupported multiple implicit relational inputs to MATCH")
-			}
-			cte := doc.CTEs[stmt.CTEsStart]
+			// Earlier CTEs are dependencies. Only the last relation seeds MATCH.
+			cte := doc.CTEs[stmt.CTEsStart+stmt.CTEsCount-1]
 			alias := sourceSpan(src, cte.NameStart, cte.NameEnd)
 			rows := virtualCTEsFromContext(ctx)[virtualCTEName(alias)]
 			input = make([]virtualSQLRow, 0, len(rows))
@@ -158,7 +198,11 @@ func (db *Database) executeMixedGraphRead(ctx context.Context, src []byte, doc *
 	if err != nil {
 		return nil, err
 	}
-	if len(stmt.OrderTerms) != 0 {
+	if orderByBoundScore(doc, stmt) {
+		ordered := *stmt
+		ordered.OrderBy = parser.NodeRef{}
+		stmt = &ordered
+	} else if len(stmt.OrderTerms) != 0 {
 		names, err := cypherReturnOrderNames(src, doc, stmt)
 		if err != nil {
 			return nil, fmt.Errorf("mixed graph ORDER BY requires projected columns: %w", err)
@@ -173,6 +217,80 @@ func (db *Database) executeMixedGraphRead(ctx context.Context, src []byte, doc *
 	}
 
 	return finishVirtualRows(db, doc, src, stmt, rows, columns, params), nil
+}
+
+// mixedUnion keeps every arm on the same epoch and work budget. Map by
+// ordinal before deduplicating, since each SELECT can name its own outputs.
+func (db *Database) mixedUnion(ctx context.Context, src []byte, doc *parser.QueryDoc, root *parser.SelectStmt, params *optimizer.ParameterSet, legacy QueryParams) (*SearchResults, error) {
+	var rows []virtualSQLRow
+	var columns []string
+	stmt := root
+	all := true
+	for {
+		if stmt.FromTable.Kind == parser.NodeKindMatchPattern || stmt.SetOp != parser.SetOpNone && stmt.SetOp != parser.SetOpUnion {
+			return nil, fmt.Errorf("mixed set operations require SQL SELECT branches connected by UNION or UNION ALL")
+		}
+		if stmt.SetOp != parser.SetOpNone && (len(stmt.OrderTerms) > 0 || stmt.Limit >= 0 || stmt.Offset >= 0 || stmt.LimitExpr.Kind != parser.NodeKindUnknown || stmt.OffsetExpr.Kind != parser.NodeKindUnknown) {
+			return nil, fmt.Errorf("mixed UNION requires ordering and pagination after the final branch")
+		}
+		part, names, err := db.evaluateVirtualSelectRows(ctx, src, doc, stmt, nil, params, legacy)
+		if err != nil {
+			return nil, err
+		}
+		if stmt == root {
+			columns = names
+		}
+		if len(columns) != len(names) {
+			return nil, fmt.Errorf("mixed UNION column count mismatch")
+		}
+		if stmt.Distinct {
+			part, err = distinctGraphBlockRows(part, names)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if !slices.Equal(columns, names) {
+			for i := range part {
+				values := make(map[string]any, len(columns))
+				for j, name := range names {
+					values[columns[j]] = part[i].Values[name]
+				}
+				part[i].Values = values
+			}
+		}
+		rows = append(rows, part...)
+		if !all {
+			rows, err = distinctGraphBlockRows(rows, columns)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if stmt.SetOp == parser.SetOpNone {
+			break
+		}
+		if stmt.UnionNext.Kind != parser.NodeKindSelectStmt {
+			return nil, fmt.Errorf("missing mixed UNION branch")
+		}
+		all = stmt.SetOpAll
+		stmt = &doc.SelectStmts[stmt.UnionNext.ID]
+	}
+	out := *root
+	out.Distinct = false
+	out.OrderBy = parser.NodeRef{}
+	out.Limit, out.Offset = stmt.Limit, stmt.Offset
+	out.LimitExpr, out.OffsetExpr = stmt.LimitExpr, stmt.OffsetExpr
+	if len(stmt.OrderTerms) > 0 {
+		out.OrderTerms = stmt.OrderTerms
+		names, err := cypherReturnOrderNames(src, doc, &out)
+		if err != nil {
+			return nil, err
+		}
+		rows, err = applyGroupedCypherOrderTerms(ctx, src, doc, stmt.OrderTerms, rows, params, legacy, db, names...)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return finishVirtualRows(db, doc, src, &out, rows, columns, params), nil
 }
 
 func (db *Database) mixedReadEpoch(ctx context.Context, src []byte, doc *parser.QueryDoc, params *optimizer.ParameterSet) (*EpochTx, func(), error) {
@@ -364,7 +482,7 @@ func (db *Database) executeMixedGraphPipeline(ctx context.Context, src []byte, d
 	if len(input) != 0 {
 		template = input[0]
 	} else if stmt.CTEsCount > 0 {
-		cte := doc.CTEs[stmt.CTEsStart]
+		cte := doc.CTEs[stmt.CTEsStart+stmt.CTEsCount-1]
 		template.Scopes = []virtualSQLScope{{Alias: sourceSpan(src, cte.NameStart, cte.NameEnd)}}
 	}
 	runtime := mixedGraphReadFrom(ctx)

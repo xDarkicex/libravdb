@@ -1434,7 +1434,7 @@ func checkCypherScalar(src []byte, doc *parser.QueryDoc, ref parser.NodeRef, has
 		switch lexer.Kind(be.Operator) {
 		case lexer.KindAnd, lexer.KindOr, lexer.KindEquals, lexer.KindNotEqual, lexer.KindLessThan,
 			lexer.KindLessEqual, lexer.KindGreaterThan, lexer.KindGreaterEqual, lexer.KindPlus,
-			lexer.KindDash, lexer.KindAsterisk, lexer.KindSlash, lexer.KindPercent:
+			lexer.KindDash, lexer.KindAsterisk, lexer.KindSlash, lexer.KindPercent, lexer.KindCosineDist, lexer.KindL2Dist, lexer.KindIPDist:
 			return check(be.Left) && check(be.Right)
 		}
 	}

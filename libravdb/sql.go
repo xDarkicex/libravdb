@@ -128,6 +128,16 @@ func (db *Database) queryWithBoundParamsAndConfigInternal(ctx context.Context, s
 	doc := &parser.QueryDoc{}
 	options, parseErr := sqlparse.ParseExtended(src, doc)
 	if parseErr != nil {
+		lowered, histories := sqlparse.LowerGraphQuery(src)
+		if len(histories) > 0 {
+			return db.executeGraphHistory(ctx, lowered, histories, boundParams, legacyParams, sessionConfig)
+		}
+		if len(lowered) != len(src) {
+			src, doc = lowered, new(parser.QueryDoc)
+			options, parseErr = sqlparse.ParseExtended(src, doc)
+		}
+	}
+	if parseErr != nil {
 		return nil, fmt.Errorf("parse error: %w", parseErr)
 	}
 	if doc.Explain {
@@ -135,13 +145,13 @@ func (db *Database) queryWithBoundParamsAndConfigInternal(ctx context.Context, s
 	}
 	if root := rootSelectIndex(doc); root >= 0 && root < len(doc.SelectStmts) {
 		stmt := &doc.SelectStmts[root]
-		if isMixedGraphRead(doc, stmt) {
+		if isMixedGraphRead(doc, stmt) || scoredJoin(doc, stmt) {
 			return db.executeMixedGraphRead(ctx, src, doc, stmt, boundParams, legacyParams, sessionConfig)
 		}
 		// The physical join projects one collection. A table-labelled MATCH
 		// needs the shared graph reader to project each vertex from its owner.
 		if len(doc.SelectStmts) == 1 && stmt.FromTable.Kind == parser.NodeKindGraphTable &&
-			doc.GraphTables[stmt.FromTable.ID].TableEnd == 0 && db.matchGraphTable(src, doc) != nil {
+			doc.GraphTables[stmt.FromTable.ID].TableEnd == 0 && (db.matchGraphTable(src, doc) != nil || hasBoundScore(doc, stmt)) {
 			return db.executeCypherMultiPath(ctx, src, doc, boundParams, legacyParams)
 		}
 	}

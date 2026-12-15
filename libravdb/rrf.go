@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/xDarkicex/lexer/parser"
 	"github.com/xDarkicex/libravdb/internal/optimizer"
 )
 
@@ -93,26 +94,7 @@ func (e *Executor) executeRRF(ctx context.Context, plan *optimizer.PhysicalPlan,
 		k = defaultRRFK
 	}
 	for componentIndex, component := range plan.RRFComponents {
-		indices := make([]int, 0, len(candidates))
-		for i := range candidates {
-			if candidates[i].valid[componentIndex] {
-				indices = append(indices, i)
-			}
-		}
-		sort.SliceStable(indices, func(i, j int) bool {
-			left, right := candidates[indices[i]], candidates[indices[j]]
-			lv, rv := left.values[componentIndex], right.values[componentIndex]
-			if lv != rv {
-				if component.Ascending {
-					return lv < rv
-				}
-				return lv > rv
-			}
-			return left.record.ID < right.record.ID
-		})
-		for rank, candidateIndex := range indices {
-			candidates[candidateIndex].score += 1.0 / (k + float64(rank+1))
-		}
+		addRankSignal(candidates, componentIndex, component.Ascending, k, func(i int) string { return candidates[i].record.ID })
 	}
 
 	sort.SliceStable(candidates, func(i, j int) bool {
@@ -402,4 +384,109 @@ func recordMetadataValue(metadata map[string]interface{}, name string) (interfac
 		}
 	}
 	return nil, false
+}
+
+func addRankSignal(candidates []rrfCandidate, componentIndex int, ascending bool, k float64, tieKey func(int) string) {
+	indices := make([]int, 0, len(candidates))
+	for i := range candidates {
+		if candidates[i].valid[componentIndex] {
+			indices = append(indices, i)
+		}
+	}
+	sort.SliceStable(indices, func(i, j int) bool {
+		left, right := candidates[indices[i]], candidates[indices[j]]
+		lv, rv := left.values[componentIndex], right.values[componentIndex]
+		if lv != rv {
+			if ascending {
+				return lv < rv
+			}
+			return lv > rv
+		}
+		return tieKey(indices[i]) < tieKey(indices[j])
+	})
+	for rank, candidateIndex := range indices {
+		candidates[candidateIndex].score += 1.0 / (k + float64(rank+1))
+	}
+}
+
+// rankMixedRows keeps a candidate per binding, including repeated destinations.
+// Numeric graph signals (e.g. a projected path count) rank highest first.
+func (db *Database) rankMixedRows(ctx context.Context, src []byte, doc *parser.QueryDoc, ref parser.NodeRef, rows []virtualSQLRow, params *optimizer.ParameterSet, legacy QueryParams) ([]float64, error) {
+	fn := doc.FunctionExprs[ref.ID]
+	if fn.HasWindow || fn.ArgsCount < 2 {
+		return nil, fmt.Errorf("mixed RRF requires at least two signals and no OVER clause")
+	}
+	args := doc.FunctionArgs[fn.ArgsStart : fn.ArgsStart+fn.ArgsCount]
+	candidates := make([]rrfCandidate, len(rows))
+	values, valid := make([]float64, len(rows)), make([]bool, len(rows))
+	for i := range rows {
+		if err := mixedGraphReadFrom(ctx).charge(ctx, len(args)); err != nil {
+			return nil, err
+		}
+		candidates[i] = rrfCandidate{values: values[i : i+1], valid: valid[i : i+1]}
+	}
+	for _, arg := range args {
+		asc := arg.Kind == parser.NodeKindVectorFunc || nodeHasVectorDistanceExpression(doc, arg)
+		vector := arg.Kind == parser.NodeKindVectorFunc
+		if vector {
+			asc = !doc.VectorFuncs[arg.ID].IsMaxSim
+		}
+		var lexical []parser.NodeRef
+		if arg.Kind == parser.NodeKindFunctionExpr {
+			f := doc.FunctionExprs[arg.ID]
+			if !strings.EqualFold(sourceSpan(src, f.NameStart, f.NameEnd), "FTS_RANK") || f.ArgsCount != 2 {
+				return nil, fmt.Errorf("expected FTS_RANK(text, query) in mixed RRF")
+			}
+			lexical = doc.FunctionArgs[f.ArgsStart : f.ArgsStart+2]
+		} else if !vector && !asc && arg.Kind != parser.NodeKindIdentifier {
+			return nil, fmt.Errorf("unsupported mixed RRF signal")
+		}
+		for i, row := range rows {
+			c := &candidates[i]
+			c.valid[0] = false
+			value := func(r parser.NodeRef) (any, error) {
+				v, ok, err := db.virtualExprValue(ctx, src, doc, r, row, params, legacy)
+				if err != nil {
+					return nil, err
+				}
+				if !ok {
+					return nil, fmt.Errorf("unresolved mixed RRF operand")
+				}
+				return v, nil
+			}
+			if lexical != nil {
+				text, err := value(lexical[0])
+				if err != nil {
+					return nil, err
+				}
+				query, err := value(lexical[1])
+				if err != nil {
+					return nil, err
+				}
+				if text != nil && query != nil {
+					rank := ftsRankText(recordMetaToString(text), recordMetaToString(query), "plain")
+					c.values[0], c.valid[0] = rank, rank > 0
+				}
+			} else {
+				v, err := value(arg)
+				if err != nil {
+					return nil, err
+				}
+				if v == nil {
+					continue
+				}
+				score, ok := cypherNumber(v)
+				if !ok {
+					return nil, fmt.Errorf("mixed RRF expected numeric signal")
+				}
+				c.values[0], c.valid[0] = score, true
+			}
+		}
+		addRankSignal(candidates, 0, asc, defaultRRFK, func(i int) string { return rows[i].ID })
+	}
+	scores := make([]float64, len(rows))
+	for i := range candidates {
+		scores[i] = candidates[i].score
+	}
+	return scores, nil
 }

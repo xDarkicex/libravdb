@@ -1,5 +1,8 @@
 # Supported SQL
 
+See the [unified query cookbook](unified-query-cookbook.md) for worked
+examples combining SQL, Cypher, vector ranking, and temporal history.
+
 LibraVDB provides a SQL surface for relational data, vector search, graph
 traversal, and temporal snapshots. The dialect is intentionally focused: it
 uses familiar PostgreSQL syntax where that syntax maps cleanly to LibraVDB's

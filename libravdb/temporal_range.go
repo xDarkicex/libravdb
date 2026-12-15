@@ -141,6 +141,7 @@ func (db *Database) temporalRangeRows(ctx context.Context, src []byte, doc *pars
 		alias = collection
 	}
 	rows := make([]virtualSQLRow, 0)
+	vectorColumn := db.vectorColumnName(collection)
 	err = reader.ListVersionsBetween(collection, startSnap.LSN, endSnap.LSN, func(version *storage.TemporalVersion) bool {
 		if err := ctx.Err(); err != nil {
 			return false
@@ -150,6 +151,9 @@ func (db *Database) temporalRangeRows(ctx context.Context, src []byte, doc *pars
 			values = make(map[string]interface{})
 		}
 		values["id"] = version.ID
+		if vectorColumn != "" && len(version.Vector) > 0 {
+			values[vectorColumn] = cloneVector(version.Vector)
+		}
 		values["version"] = version.Version
 		values["ordinal"] = version.Ordinal
 		values["begin_lsn"] = version.BeginLSN
