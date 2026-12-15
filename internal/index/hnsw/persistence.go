@@ -117,7 +117,7 @@ func (h *Index) loadFromDiskImpl(ctx context.Context, path string) error {
 	}
 
 	// Rebuild internal state after loading
-	if err := h.rebuildIndexState(); err != nil {
+	if err := h.rebuildIndexState(false); err != nil {
 		return fmt.Errorf("failed to rebuild index state: %w", err)
 	}
 
@@ -690,7 +690,7 @@ func (h *Index) readMetadata(reader io.Reader) error {
 }
 
 // rebuildIndexState reconstructs internal state after loading from disk
-func (h *Index) rebuildIndexState() error {
+func (h *Index) rebuildIndexState(privateSnapshot bool) error {
 	// Reset state
 	h.size.Store(0)
 	h.nextOrdinal.Store(0)
@@ -730,7 +730,18 @@ func (h *Index) rebuildIndexState() error {
 					if int(linkID) < h.nodes.Len() {
 						linkNode := h.nodes.Get(linkID)
 						if linkNode != nil && level < (linkNode.Level+1) {
-							// Lock-free append to backlink
+							// Byte snapshots are private until recovery finishes. readLinks
+							// already deduplicated each source list, so every reverse edge
+							// is unique. Keep the same capacity and insertion order.
+							if privateSnapshot {
+								capacity := linkArrayCapacity(h.config.M, level)
+								count := linkNode.BacklinkCounts[level]
+								if int(count) < capacity {
+									unsafe.Slice(linkNode.Backlinks[level], capacity)[count] = uint32(i)
+									linkNode.BacklinkCounts[level] = count + 1
+								}
+								continue
+							}
 							h.appendWithSpinlock(linkNode, linkNode.Backlinks[level], uint32(i), h.config.M, level)
 						}
 					}

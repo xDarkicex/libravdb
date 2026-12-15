@@ -1824,7 +1824,7 @@ func (h *Index) DeserializeFromBytes(ctx context.Context, data []byte) error {
 		return fmt.Errorf("failed to read metadata: %w", err)
 	}
 
-	return h.rebuildIndexState()
+	return h.rebuildIndexState(true)
 }
 
 // GetPersistenceMetadata returns metadata about the current index state
