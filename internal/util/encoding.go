@@ -510,13 +510,17 @@ func (dec *BinaryDecoder) ReadVector() ([]float32, error) {
 	if uint64(size)*4 > MaxVectorSize {
 		return nil, fmt.Errorf("vector size %d exceeds limit", size)
 	}
+	// Check the complete payload before allocating or decoding any elements.
+	if uint64(size)*4 > uint64(len(dec.Data)-dec.Off) {
+		return nil, fmt.Errorf("unexpected end of data")
+	}
+	end := dec.Off + int(size)*4
+	data := dec.Data[dec.Off:end]
 	vector := make([]float32, int(size))
 	for i := range vector {
-		vector[i], err = dec.ReadFloat32()
-		if err != nil {
-			return nil, err
-		}
+		vector[i] = math.Float32frombits(binary.LittleEndian.Uint32(data[i*4:]))
 	}
+	dec.Off = end
 	return vector, nil
 }
 
