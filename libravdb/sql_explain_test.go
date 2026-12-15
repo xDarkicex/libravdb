@@ -87,13 +87,13 @@ func TestSQLExplainAnalyzeGraphJoin(t *testing.T) {
 	if plan.GraphExpansions == 0 {
 		t.Fatalf("graph expansions=%d, want non-zero", plan.GraphExpansions)
 	}
-	if plan.ExecutionTimeNanos == 0 {
-		t.Fatalf("execution time=%d, want non-zero", plan.ExecutionTimeNanos)
-	}
 	if plan.PlanReused {
 		t.Fatalf("first graph explain unexpectedly reused a plan: %#v", plan)
 	}
 	stats := db.SQLStats()
+	if plan.ExecutionTimeNanos > stats.TotalExecutionNanos {
+		t.Fatalf("plan duration %d exceeds query duration %d", plan.ExecutionTimeNanos, stats.TotalExecutionNanos)
+	}
 	if stats.Queries != 1 || stats.RowsReturned != 2 || stats.GraphExpansions != plan.GraphExpansions {
 		t.Fatalf("query-local stats leaked incorrectly: stats=%#v plan=%#v", stats, plan)
 	}

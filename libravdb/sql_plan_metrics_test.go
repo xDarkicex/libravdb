@@ -5,7 +5,18 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 )
+
+func TestSQLExecutionDuration(t *testing.T) {
+	db := &Database{sqlStats: newSQLStatsCounters()}
+	db.recordSQLQuery(time.Millisecond, nil, nil, nil)
+	db.recordSQLQuery(2*time.Millisecond, nil, nil, nil)
+	stats := db.SQLStats()
+	if stats.LastExecutionNanos != 2_000_000 || stats.TotalExecutionNanos != 3_000_000 {
+		t.Fatalf("incorrect query durations: %+v", stats)
+	}
+}
 
 func TestSQLPlanCacheIsCatalogGenerationAware(t *testing.T) {
 	ctx := context.Background()
@@ -38,8 +49,9 @@ func TestSQLPlanCacheIsCatalogGenerationAware(t *testing.T) {
 	if stats.Queries != 2 || stats.PlanCacheMisses != 1 || stats.PlanCacheHits != 1 {
 		t.Fatalf("reuse stats=%+v, want queries=2 miss=1 hit=1", stats)
 	}
-	if stats.RowsReturned != 2 || stats.RowsExamined == 0 || stats.LastExecutionNanos == 0 {
-		t.Fatalf("execution stats=%+v, want returned=2 examined>0 duration>0", stats)
+	// Both queries may finish within a single clock tick.
+	if stats.RowsReturned != 2 || stats.RowsExamined == 0 || stats.LastExecutionNanos > stats.TotalExecutionNanos {
+		t.Fatalf("inconsistent execution stats=%+v", stats)
 	}
 
 	// ALTER TABLE republishes the immutable catalog and increments its

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/xDarkicex/libravdb/internal/storage/fsdurability"
 	"github.com/xDarkicex/memory"
 )
 
@@ -227,9 +228,9 @@ func CompactSegment(inPath, outPath string) (retErr error) {
 		return err
 	}
 
-	if err := os.Rename(outPath+".tmp", outPath); err != nil {
+	if err := fsdurability.ReplaceFile(outPath+".tmp", outPath); err != nil {
 		return err
 	}
 
-	return syncDir(filepath.Dir(outPath))
+	return fsdurability.SyncParent(outPath)
 }

@@ -10,13 +10,16 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"time"
 
 	"golang.org/x/sys/windows"
 )
 
 const (
-	oNonBlock       = 0
-	windowsShareAll = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE
+	defaultCommitWindow    = 250 * time.Microsecond
+	defaultMaxCommitWindow = 500 * time.Microsecond
+	oNonBlock              = 0
+	windowsShareAll        = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE
 
 	// Lock a 1-byte sentinel at (1<<63)-2 so mandatory Windows byte-range locks
 	// serialize committers across handles and processes without colliding with
@@ -34,6 +37,31 @@ func windowsCommitLockOverlapped() *windows.Overlapped {
 		Offset:     windowsLockOffsetLow,
 		OffsetHigh: windowsLockOffsetHigh,
 	}
+}
+
+// Query the current path once. os.Stat followed by os.SameFile otherwise
+// looks up attributes and then opens the path again to obtain its file ID.
+func storeFileIdentity(file *os.File, path string) (int64, bool, error) {
+	defer runtime.KeepAlive(file)
+	var held, current windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(windows.Handle(file.Fd()), &held); err != nil {
+		return 0, false, err
+	}
+	name, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return 0, false, err
+	}
+	h, err := windows.CreateFile(name, 0, windowsShareAll, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		return 0, false, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	err = windows.GetFileInformationByHandle(h, &current)
+	if err := errors.Join(err, windows.CloseHandle(h)); err != nil {
+		return 0, false, err
+	}
+	size := int64(held.FileSizeHigh)<<32 | int64(held.FileSizeLow)
+	return size, held.VolumeSerialNumber == current.VolumeSerialNumber &&
+		held.FileIndexHigh == current.FileIndexHigh && held.FileIndexLow == current.FileIndexLow, nil
 }
 
 func openDatabaseFile(path string, flag int, _ os.FileMode) (*os.File, error) {

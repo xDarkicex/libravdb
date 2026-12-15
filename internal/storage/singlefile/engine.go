@@ -162,8 +162,8 @@ var (
 )
 
 func init() {
-	groupCommitWindow.Store(int64(1 * time.Millisecond))
-	groupCommitMaxWindow.Store(int64(5 * time.Millisecond))
+	groupCommitWindow.Store(int64(defaultCommitWindow))
+	groupCommitMaxWindow.Store(int64(defaultMaxCommitWindow))
 	groupCommitStepWindow.Store(int64(500 * time.Microsecond))
 }
 
@@ -848,26 +848,19 @@ func New(path string, opts ...Option) (storage.Engine, error) {
 	engine.batchBuffer.flushNow = make([]walRequestHandle, 0, batchSize)
 	engine.batchBuffer.spareFlushNow = make([]walRequestHandle, 0, batchSize)
 
-	stat, err = file.Stat()
-	if err != nil {
-		file.Close()
-		return nil, fmt.Errorf("stat database file: %w", err)
-	}
 	engine.walRequests, err = newWALRequestPool()
 	if err != nil {
 		file.Close()
 		return nil, fmt.Errorf("initialize WAL request pool: %w", err)
 	}
 
-	// Initialize reverse directory for both new and existing databases.
-	engine.reverseDir, err = newReverseDirectory(engine.reverseDirectoryLimit)
-	if err != nil {
-		_ = engine.walRequests.close()
-		file.Close()
-		return nil, fmt.Errorf("initialize reverse directory: %w", err)
-	}
-
 	if stat.Size() == 0 {
+		// Existing stores allocate this once during snapshot recovery.
+		engine.reverseDir, err = newReverseDirectory(engine.reverseDirectoryLimit)
+		if err != nil {
+			_ = engine.walRequests.close()
+			return nil, fmt.Errorf("initialize reverse directory: %w", err)
+		}
 		if err := engine.initializeEmpty(); err != nil {
 			_ = engine.walRequests.close()
 			file.Close()
@@ -1033,7 +1026,7 @@ func (e *Engine) openExistingWithHeader(header *fileHeader) error {
 		e.collectionsByID[col.ID] = name
 	}
 	e.nextGraphNodeID.Store(e.state.NextGraphNodeID)
-	// Reset reverse directory for this open (close the pre-allocated one, create fresh).
+	// A live engine following a replacement may already own a directory.
 	if e.reverseDir != nil {
 		if err := e.reverseDir.close(); err != nil {
 			e.fail(fmt.Errorf("close prior reverse directory: %w", err))
@@ -1249,6 +1242,9 @@ func (e *Engine) loadIndexes(chosen *metaPage) error {
 		}
 
 		if err := e.indexProvider.DeserializeIndex(entry.name, entry.payload, &collection.Config); err != nil {
+			if traceEnabled() {
+				log.Printf("singlefile: rebuilding index %q after restore failure: %v", entry.name, err)
+			}
 			if err := e.rebuildCollectionIndexFromRecords(entry.name, collection); err != nil {
 				return err
 			}
@@ -1639,7 +1635,7 @@ func (e *Engine) readHeaderAllowLegacy() (*fileHeader, error) {
 		return nil, fmt.Errorf("invalid database file magic")
 	}
 	version := binary.LittleEndian.Uint16(buf[8:10])
-	if version != formatVersion && !(version == 1 && string(buf[:8]) == legacyFileMagic) {
+	if version != formatVersion && (version != 1 || string(buf[:8]) != legacyFileMagic) {
 		return nil, fmt.Errorf("unsupported database format version %d (reader supports %d)", version, formatVersion)
 	}
 	header := &fileHeader{}
@@ -2002,15 +1998,16 @@ func (e *Engine) replayWALFrom(lastApplied uint64, startOffset int64) error {
 	touchedCollections := make(map[string]struct{})
 	deltaProvider, _ := e.indexProvider.(IncrementalIndexRecoveryProvider)
 
+	reader := replayReader{file: e.file, end: fileSize}
+	var headerBuf [16]byte
 	for fileSize >= 16 && offset >= 0 && offset <= fileSize-16 {
-		headerBuf := make([]byte, 16)
-		if _, err := e.file.ReadAt(headerBuf, offset); err != nil {
+		if err := reader.read(headerBuf[:], offset, false); err != nil {
 			if errors.Is(err, io.EOF) {
 				break
 			}
 			return err
 		}
-		chunk := decodeChunkHeader(headerBuf)
+		chunk := decodeChunkHeader(headerBuf[:])
 		if chunk.Magic != chunkMagic {
 			// Page 3 is the fixed catalog page for normal checkpoints. The
 			// first appended chunk starts at page 4, while compacted files
@@ -2055,7 +2052,7 @@ func (e *Engine) replayWALFrom(lastApplied uint64, startOffset int64) error {
 		}
 
 		payload := make([]byte, chunk.PayloadLen)
-		if _, err := e.file.ReadAt(payload, offset+16); err != nil {
+		if err := reader.read(payload, offset+16, true); err != nil {
 			return err
 		}
 		calculated := crc32.Checksum(payload, castagnoli)
@@ -3184,8 +3181,9 @@ func decodeIndexBlock(data []byte) ([]indexBlockEntry, error) {
 		if payloadLen > maxIndexEntrySize {
 			return nil, fmt.Errorf("index entry size %d exceeds limit %d", payloadLen, maxIndexEntrySize)
 		}
-		payload := make([]byte, payloadLen)
-		copy(payload, data[pos:pos+payloadLen])
+		// The verified block stays live through recovery. Limit capacity
+		// so appending to one payload cannot overwrite the next entry.
+		payload := data[pos : pos+payloadLen : pos+payloadLen]
 		pos += payloadLen
 		payloadChecksum := binary.LittleEndian.Uint32(data[pos:])
 		pos += 4
@@ -4280,19 +4278,19 @@ func (e *Engine) compactFile() error {
 	return err
 }
 
-// collectCommittedGraphWALLocked extracts committed WAL chunks containing
-// graph operations. Record frames are covered by the snapshot and are omitted;
-// transaction begin/commit frames are retained with graph frames so replay
-// preserves transaction atomicity. Caller must hold e.mu.
+// collectCommittedGraphWALLocked preserves committed graph frames and their
+// transaction boundaries in WAL order. Caller must hold e.mu.
 func (e *Engine) collectCommittedGraphWALLocked() ([]byte, error) {
 	stat, err := e.file.Stat()
 	if err != nil {
 		return nil, err
 	}
 	type graphWALChunk struct {
-		raw []byte
-		rec walRecord
+		raw  []byte
+		txID uint64
 	}
+	var scratch []byte
+	var headerBuf [16]byte
 	var chunks []graphWALChunk
 	graphTx := make(map[uint64]bool)
 	committedTx := make(map[uint64]bool)
@@ -4300,10 +4298,10 @@ func (e *Engine) collectCommittedGraphWALLocked() ([]byte, error) {
 	if offset < int64(3*pageSize) {
 		offset = int64(3 * pageSize)
 	}
+	reader := replayReader{file: e.file, end: stat.Size()}
 	started := false
 	for offset <= stat.Size()-16 {
-		var headerBuf [16]byte
-		if _, err := e.file.ReadAt(headerBuf[:], offset); err != nil {
+		if err := reader.read(headerBuf[:], offset, false); err != nil {
 			return nil, err
 		}
 		header := decodeChunkHeader(headerBuf[:])
@@ -4323,35 +4321,49 @@ func (e *Engine) collectCommittedGraphWALLocked() ([]byte, error) {
 		if chunkEnd < offset || chunkEnd > stat.Size() {
 			break
 		}
-		raw := make([]byte, 16+header.PayloadLen)
-		if _, err := e.file.ReadAt(raw, offset); err != nil {
-			return nil, err
-		}
 		if header.Kind == chunkTypeWAL {
-			record, err := decodeWALRecord(raw[16:])
+			if int64(cap(scratch)) < int64(header.PayloadLen) {
+				scratch = make([]byte, header.PayloadLen)
+			}
+			payload := scratch[:header.PayloadLen]
+			if err := reader.read(payload, offset+16, true); err != nil {
+				return nil, err
+			}
+			record, err := decodeWALRecord(payload)
 			if err != nil {
 				return nil, err
 			}
-			chunks = append(chunks, graphWALChunk{raw: raw, rec: record})
 			switch record.Header.RecordType {
 			case recordTypeGraphEdgeAdd, recordTypeGraphEdgeRemove,
 				recordTypeGraphNodeDrop, recordTypeGraphVertexLabel:
 				graphTx[record.Header.TxID] = true
 			case recordTypeTxCommit:
 				committedTx[record.Header.TxID] = true
+			case recordTypeTxBegin:
+				// A later frame determines whether this transaction contains graph data.
+			default:
+				offset = chunkEnd
+				continue
 			}
+			raw := make([]byte, 16+len(payload))
+			copy(raw, headerBuf[:])
+			copy(raw[16:], payload)
+			chunks = append(chunks, graphWALChunk{raw: raw, txID: record.Header.TxID})
 		}
 		offset = chunkEnd
 	}
-	var preserved []byte
+	total := 0
 	for _, chunk := range chunks {
-		if !graphTx[chunk.rec.Header.TxID] || !committedTx[chunk.rec.Header.TxID] {
-			continue
+		if graphTx[chunk.txID] && committedTx[chunk.txID] {
+			total += len(chunk.raw)
 		}
-		switch chunk.rec.Header.RecordType {
-		case recordTypeTxBegin, recordTypeTxCommit,
-			recordTypeGraphEdgeAdd, recordTypeGraphEdgeRemove,
-			recordTypeGraphNodeDrop, recordTypeGraphVertexLabel:
+	}
+	if total == 0 {
+		return nil, nil
+	}
+	preserved := make([]byte, 0, total)
+	for _, chunk := range chunks {
+		if graphTx[chunk.txID] && committedTx[chunk.txID] {
 			preserved = append(preserved, chunk.raw...)
 		}
 	}
@@ -6639,6 +6651,33 @@ func cloneMetadataValue(value interface{}) interface{} {
 	}
 }
 
+func cloneProjectedEntry(record *recordValue, columns []string) *index.VectorEntry {
+	if columns == nil {
+		return cloneEntry(record)
+	}
+	entry := &index.VectorEntry{Ordinal: record.Ordinal, Version: record.Version, GraphNodeID: record.GraphNodeID}
+	for _, column := range columns {
+		value, ok := record.Metadata[column]
+		if !ok {
+			// SQL identifiers are case insensitive. Match joinRecordValue's lookup.
+			for name, v := range record.Metadata {
+				if strings.EqualFold(name, column) {
+					value, ok = v, true
+					break
+				}
+			}
+		}
+		if !ok {
+			continue
+		}
+		if entry.Metadata == nil {
+			entry.Metadata = make(map[string]any, len(columns))
+		}
+		entry.Metadata[column] = cloneMetadataValue(value)
+	}
+	return entry
+}
+
 func cloneEntry(record *recordValue) *index.VectorEntry {
 	return &index.VectorEntry{
 		ID:          "",
@@ -6853,6 +6892,26 @@ func (c *Collection) Exists(ctx context.Context, id string) (bool, error) {
 	return record != nil && !record.Deleted, nil
 }
 
+// WithRecoveryVectors lends a lookup only during checkpoint recovery.
+// Records decoded by the storage codec own immutable Go arrays. Live
+// writes and WAL replay can replace them with recyclable off-heap slots.
+// The callback must not reenter storage or retain the lookup itself.
+func (c *Collection) WithRecoveryVectors(restore func(func(string) []float32) error) error {
+	c.engine.mu.RLock()
+	defer c.engine.mu.RUnlock()
+	col := c.engine.state.Collections[c.name]
+	if c.engine.status.Load() != int32(storage.StatusRecoveringIndexes) || col == nil || col.Deleted || len(col.vectorSlots) != 0 {
+		return restore(nil)
+	}
+	return restore(func(id string) []float32 {
+		r := col.Records[id]
+		if r == nil || r.Deleted {
+			return nil
+		}
+		return r.Vector
+	})
+}
+
 func (c *Collection) GetByOrdinal(ordinal uint32) ([]float32, error) {
 	c.engine.mu.RLock()
 	defer c.engine.mu.RUnlock()
@@ -6952,6 +7011,12 @@ func (c *Collection) Delete(ctx context.Context, id string) error {
 
 // Iterate walks all live records.
 func (c *Collection) Iterate(ctx context.Context, fn func(*index.VectorEntry) error) error {
+	return c.IterateProjected(ctx, nil, fn)
+}
+
+// IterateProjected copies only the requested metadata fields and omits vectors.
+// A nil projection preserves full Iterate semantics. Callbacks run unlocked.
+func (c *Collection) IterateProjected(ctx context.Context, columns []string, fn func(*index.VectorEntry) error) error {
 	if fn == nil {
 		return fmt.Errorf("iterate callback cannot be nil")
 	}
@@ -7004,7 +7069,7 @@ func (c *Collection) Iterate(ctx context.Context, fn func(*index.VectorEntry) er
 			if record == nil || record.Deleted || record.Ordinal != ordinal {
 				continue
 			}
-			entry := cloneEntry(record)
+			entry := cloneProjectedEntry(record, columns)
 			entry.ID = id
 			chunk = append(chunk, entry)
 		}

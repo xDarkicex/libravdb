@@ -2,10 +2,18 @@ package libravdb
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
 )
+
+func rollbackTestEpoch(t testing.TB, ctx context.Context, ep *EpochTx) {
+	t.Helper()
+	if err := ep.Rollback(ctx); err != nil && !errors.Is(err, ErrEpochClosed) {
+		t.Errorf("rollback epoch: %v", err)
+	}
+}
 
 func conflictScaleDB(t testing.TB, size int) *Database {
 	t.Helper()
@@ -90,7 +98,7 @@ func TestConflictEpochPointVisibility(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ep.Rollback(ctx)
+	defer rollbackTestEpoch(t, ctx, ep)
 	conflictSQL(t, db, "INSERT INTO docs (id,title) VALUES ('late','live')")
 	if err := ep.Delete(ctx, "docs", "d0"); err != nil {
 		t.Fatal(err)
@@ -137,7 +145,7 @@ func BenchmarkEpochEndpointVisibility(b *testing.B) {
 			if err != nil {
 				b.Fatal(err)
 			}
-			defer ep.Rollback(ctx)
+			defer rollbackTestEpoch(b, ctx, ep)
 			for i := 0; i < n; i += 128 {
 				if _, err := ep.Query(ctx, conflictValues(i+1, 128), nil); err != nil {
 					b.Fatal(err)
@@ -161,7 +169,7 @@ func TestEndpointVisibilityRewind(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ep.Rollback(ctx)
+	defer rollbackTestEpoch(t, ctx, ep)
 	if err := ep.Savepoint("start"); err != nil {
 		t.Fatal(err)
 	}

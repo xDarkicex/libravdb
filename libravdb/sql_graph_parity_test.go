@@ -222,7 +222,7 @@ func TestSQLGraphParityCrossCollectionWrites(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer epoch.Rollback(ctx)
+	defer rollbackTestEpoch(t, ctx, epoch)
 	txCtx := epoch.Context(ctx)
 	merge := match + " MERGE (b)-[r:STAGE5_LINK]->(a) ON CREATE SET a.tenant = 'left', b.tenant = 'right', r.note = 'cross'"
 	if _, err := db.Query(txCtx, merge); err != nil {

@@ -105,7 +105,7 @@ func TestHNSWRecoveryReplaysPostCheckpointDeltas(t *testing.T) {
 		t.Fatal("recovered storage is not single-file engine")
 	}
 	stats := engine.RecoveryStats()
-	if stats.RebuiltIndexes != 1 || stats.ReplayedIndexPuts != 2 || stats.ReplayedIndexDeletes != 1 {
-		t.Fatalf("recovery stats = %+v, want one base rebuild and 2/1 deltas", stats)
+	if stats.RebuiltIndexes != 0 || stats.ReplayedIndexPuts != 2 || stats.ReplayedIndexDeletes != 1 {
+		t.Fatalf("recovery stats = %+v, want snapshot restore without rebuilding and 2/1 deltas", stats)
 	}
 }

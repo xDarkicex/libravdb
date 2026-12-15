@@ -179,7 +179,7 @@ func TestHNSW_MemoryMappingErrors(t *testing.T) {
 	}
 
 	// Test enabling memory mapping with invalid path
-	err = index.EnableMemoryMapping("/invalid/path/that/does/not/exist")
+	err = index.EnableMemoryMapping("invalid\x00path")
 	if err == nil {
 		t.Error("Expected error when enabling memory mapping with invalid path")
 	}

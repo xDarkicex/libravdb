@@ -4,8 +4,10 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"math"
 	"os"
 	"runtime"
@@ -130,8 +132,12 @@ type Index struct {
 	quantizer         quant.Quantizer
 	compressedMu      sync.RWMutex
 	compressedKeep    map[uint32][]byte
-	rawVectorStore    RawVectorStore
-	idToIndex         *memory.TypedIDMap[Node]
+	// Off-heap nodes are invisible to GC. Keep shared checkpoint arrays
+	// rooted by ordinal until the last reader leaves its epoch.
+	sharedVectors  []*[sharedPageSize]*float32
+	sharedCount    int
+	rawVectorStore RawVectorStore
+	idToIndex      *memory.TypedIDMap[Node]
 
 	communityMu     sync.RWMutex
 	communities     *CommunityRegistry
@@ -843,7 +849,7 @@ sendLoop:
 func (h *Index) Search(ctx context.Context, query []float32, k int, filter interface {
 	Test(idx uint64) bool
 }) ([]*SearchResult, error) {
-	return h.search(ctx, query, k, 0, filter)
+	return h.search(ctx, query, k, 0, filter, h.provider == nil)
 }
 
 // SearchWithEf performs a KNN search with a per-query lower bound for ef.
@@ -852,12 +858,18 @@ func (h *Index) Search(ctx context.Context, query []float32, k int, filter inter
 func (h *Index) SearchWithEf(ctx context.Context, query []float32, k, efOverride int, filter interface {
 	Test(idx uint64) bool
 }) ([]*SearchResult, error) {
-	return h.search(ctx, query, k, efOverride, filter)
+	return h.search(ctx, query, k, efOverride, filter, h.provider == nil)
+}
+
+// SearchIDsWithEf skips vector materialization when the collection will
+// hydrate hits from authoritative storage, including after snapshot restore.
+func (h *Index) SearchIDsWithEf(ctx context.Context, query []float32, k, ef int, filter interface{ Test(uint64) bool }) ([]*SearchResult, error) {
+	return h.search(ctx, query, k, ef, filter, false)
 }
 
 func (h *Index) search(ctx context.Context, query []float32, k, efOverride int, filter interface {
 	Test(idx uint64) bool
-}) ([]*SearchResult, error) {
+}, includeVectors bool) ([]*SearchResult, error) {
 
 	if k <= 0 {
 		return nil, fmt.Errorf("k must be positive, got %d: %w", k, util.ErrInvalidK)
@@ -891,7 +903,7 @@ func (h *Index) search(ctx context.Context, query []float32, k, efOverride int, 
 	size := int(h.size.Load())
 	exactCutoff := max(h.config.EfConstruction*2, h.config.EfSearch, k)
 	if size <= exactCutoff {
-		return h.searchExact(ctx, query, k, filter)
+		return h.searchExact(ctx, query, k, filter, includeVectors)
 	}
 
 	var queryState any
@@ -941,8 +953,10 @@ func (h *Index) search(ctx context.Context, query []float32, k, efOverride int, 
 		// Decompression is off the hot path — the collection layer hydrates
 		// vectors from storage. Standalone path reads from off-heap rawVectorStore.
 		var resultVector []float32
-		if h.provider == nil {
-			resultVector, _ = h.getNodeVector(node)
+		if includeVectors {
+			// Local slots, shared arrays and mapped views all belong to the index.
+			v, _ := h.getNodeVector(node)
+			resultVector = append([]float32(nil), v...)
 		}
 
 		results = append(results, &SearchResult{
@@ -958,7 +972,7 @@ func (h *Index) search(ctx context.Context, query []float32, k, efOverride int, 
 
 func (h *Index) searchExact(ctx context.Context, query []float32, k int, filter interface {
 	Test(idx uint64) bool
-}) ([]*SearchResult, error) {
+}, includeVectors bool) ([]*SearchResult, error) {
 	type exactCandidate struct {
 		id       uint32
 		distance float32
@@ -1029,8 +1043,10 @@ func (h *Index) searchExact(ctx context.Context, query []float32, k int, filter 
 			continue
 		}
 		var resultVector []float32
-		if h.provider == nil {
-			resultVector, _ = h.getNodeVector(node)
+		if includeVectors {
+			// Local slots, shared arrays and mapped views all belong to the index.
+			v, _ := h.getNodeVector(node)
+			resultVector = append([]float32(nil), v...)
 		}
 		results = append(results, &SearchResult{
 			Ordinal: node.Ordinal,
@@ -1078,9 +1094,14 @@ func (h *Index) RawVectorStoreProfile() map[string]any {
 		return nil
 	}
 	profile := h.rawVectorStore.Profile()
+	h.compressedMu.RLock()
+	shared := h.sharedCount
+	h.compressedMu.RUnlock()
 	return map[string]any{
 		"backend":              profile.Backend,
-		"vector_count":         profile.VectorCount,
+		"vector_count":         profile.VectorCount + shared,
+		"shared_vector_count":  shared,
+		"local_vector_count":   profile.VectorCount,
 		"dimension":            profile.Dimension,
 		"bytes_per_vector":     profile.BytesPerVector,
 		"memory_usage":         profile.MemoryUsage,
@@ -1165,6 +1186,8 @@ func (h *Index) Close() error {
 	}
 	h.compressedMu.Lock()
 	clear(h.compressedKeep)
+	h.sharedVectors = nil
+	h.sharedCount = 0
 	h.compressedMu.Unlock()
 	for i := range h.searchScratches {
 		if arena := h.searchScratches[i].arena; arena != nil {
@@ -1229,6 +1252,28 @@ func (h *Index) Close() error {
 			closeErrs = append(closeErrs, fmt.Errorf("close raw vector store: %w", err))
 		}
 	}
+	// The index owns the mappings. The raw store only releases its copy
+	// pool, and Windows requires unmapping before removing the files.
+	for _, mapping := range []*internalmemory.MemoryMap{h.vecMmap, h.pqMmap} {
+		if mapping == nil {
+			continue
+		}
+		path := mapping.Path()
+		if err := mapping.Close(); err != nil {
+			closeErrs = append(closeErrs, fmt.Errorf("close vector mapping: %w", err))
+		}
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			closeErrs = append(closeErrs, err)
+		}
+	}
+	h.vecMmap, h.pqMmap = nil, nil
+	if h.mmapPath != "" {
+		if err := os.Remove(h.mmapPath); err != nil && !os.IsNotExist(err) {
+			closeErrs = append(closeErrs, err)
+		}
+		h.mmapPath = ""
+	}
+	h.memoryMapped = false
 	if h.reclamation != nil {
 		h.reclamation.close()
 		h.reclamation = nil
@@ -1438,6 +1483,9 @@ func (h *Index) rawVectorRef(node *Node) (VectorRef, bool) {
 func (h *Index) refreshNodeVectorViewsFromRawStore(slotByOrdinal bool) {
 	if h.rawVectorStore == nil {
 		return
+	}
+	if store, ok := h.rawVectorStore.(*MmapRawVectorStore); ok && store.mmap != nil {
+		store.mmap.PrepareScan()
 	}
 	for i := 0; i < h.nodes.Len(); i++ {
 		node := h.nodes.Get(uint32(i))
@@ -1653,6 +1701,10 @@ func (h *Index) EnableMemoryMapping(basePath string) error {
 		_ = oldStore.Reset()
 		h.rawVectorStore = mmapStore
 		h.refreshNodeVectorViewsFromRawStore(true)
+		h.compressedMu.Lock()
+		h.sharedVectors = nil
+		h.sharedCount = 0
+		h.compressedMu.Unlock()
 	} else if h.quantizer != nil {
 		pqMmapPath := fmt.Sprintf("%s/hnsw_pq_%p.mmap", basePath, h)
 		pqMmap, err := h.createMmapCompressedVectorStore(pqMmapPath)
@@ -1744,7 +1796,7 @@ func (h *Index) LoadFromDisk(ctx context.Context, path string) error {
 }
 
 // SerializeToBytes serializes the index to an in-memory byte slice using the
-// same binary format as SaveToDisk.
+// disk layout with a versioned checksum over the complete body.
 func (h *Index) SerializeToBytes() ([]byte, error) {
 	scratch := h.acquireSearchScratch()
 	defer h.releaseSearchScratch(scratch)
@@ -1768,12 +1820,30 @@ func (h *Index) SerializeToBytes() ([]byte, error) {
 		return nil, fmt.Errorf("failed to write metadata: %w", err)
 	}
 
-	writer.Flush()
-	return buf.Bytes(), nil
+	if err := writer.Flush(); err != nil {
+		return nil, err
+	}
+	data := buf.Bytes()
+	binary.LittleEndian.PutUint32(data[8:], snapshotVersion)
+	binary.LittleEndian.PutUint32(data[20:], crc32.ChecksumIEEE(data[24:]))
+	return data, nil
 }
 
-// DeserializeFromBytes restores the index from an in-memory byte slice.
+// DeserializeFromBytes populates a fresh, unpublished index. On failure
+// the caller must close it, releasing all partially allocated stores.
 func (h *Index) DeserializeFromBytes(ctx context.Context, data []byte) error {
+	return h.RestoreWithVectors(ctx, data, nil)
+}
+
+// RestoreWithVectors may retain immutable Go-owned record vectors when their
+// bits match the validated graph. The lookup itself is used only during restore.
+func (h *Index) RestoreWithVectors(ctx context.Context, data []byte, lookup func(string, []float32) ([]float32, error)) error {
+	if h.nodes == nil || h.nodes.Len() != 0 || h.size.Load() != 0 {
+		return fmt.Errorf("HNSW restore requires a fresh index")
+	}
+	if err := h.validateSnapshot(ctx, data); err != nil {
+		return err
+	}
 	reader := bufio.NewReader(bytes.NewReader(data))
 
 	if err := h.readHeader(reader); err != nil {
@@ -1800,7 +1870,7 @@ func (h *Index) DeserializeFromBytes(ctx context.Context, data []byte) error {
 		}
 	}
 
-	if err := h.readNodes(ctx, reader); err != nil {
+	if err := h.readNodesWithVectors(ctx, reader, lookup); err != nil {
 		return fmt.Errorf("failed to read nodes: %w", err)
 	}
 	if err := h.readLinks(ctx, reader); err != nil {
@@ -1810,7 +1880,7 @@ func (h *Index) DeserializeFromBytes(ctx context.Context, data []byte) error {
 		return fmt.Errorf("failed to read metadata: %w", err)
 	}
 
-	return h.rebuildIndexState()
+	return h.rebuildIndexState(true)
 }
 
 // GetPersistenceMetadata returns metadata about the current index state
@@ -1933,7 +2003,7 @@ func (h *Index) releaseUnpublishedNode(node *Node) {
 	}
 	h.releaseUnpublishedVector(node)
 	h.freeNodeLinks(node)
-	h.releaseCompressedVector(node.Ordinal)
+	h.releaseNodeRoots(node)
 	node.CompressedVector = nil
 	node.setVector(nil)
 	if h.nodeSFL == nil {
@@ -1956,12 +2026,20 @@ func (h *Index) retainCompressedVector(ordinal uint32, compressed []byte) {
 	h.compressedMu.Unlock()
 }
 
-func (h *Index) releaseCompressedVector(ordinal uint32) {
+func (h *Index) releaseNodeRoots(node *Node) {
 	if h == nil {
 		return
 	}
 	h.compressedMu.Lock()
-	delete(h.compressedKeep, ordinal)
+	delete(h.compressedKeep, node.Ordinal)
+	// A retired ordinal may have been reused by a new node. Only the
+	// original snapshot node can release this reference.
+	if page := node.Ordinal / sharedPageSize; node.VectorPtr != nil && int(page) < len(h.sharedVectors) {
+		if roots := h.sharedVectors[page]; roots != nil && unsafe.Pointer(roots[node.Ordinal%sharedPageSize]) == node.VectorPtr {
+			roots[node.Ordinal%sharedPageSize] = nil
+			h.sharedCount--
+		}
+	}
 	h.compressedMu.Unlock()
 }
 

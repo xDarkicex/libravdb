@@ -645,18 +645,26 @@ func vectorForIndex(metric DistanceMetric, vector []float32) []float32 {
 	if metric != CosineDistance || len(vector) == 0 {
 		return vector
 	}
+	return cosineVectorInto(nil, vector)
+}
+
+// cosineVectorInto allows recovery to reuse an owned vector as its destination.
+func cosineVectorInto(dst, vector []float32) []float32 {
 	var normSq float64
 	for _, v := range vector {
 		normSq += float64(v) * float64(v)
 	}
 	if normSq == 0 {
-		return append([]float32(nil), vector...)
+		return append(dst[:0], vector...)
 	}
 	norm := math.Sqrt(normSq)
 	if math.Abs(norm-1) <= 1e-5 {
 		return vector
 	}
-	normalized := make([]float32, len(vector))
+	normalized := dst
+	if normalized == nil {
+		normalized = make([]float32, len(vector))
+	}
 	invNorm := float32(1 / norm)
 	for i, v := range vector {
 		normalized[i] = v * invNorm
@@ -2346,6 +2354,10 @@ func (c *Collection) withCAS(ctx context.Context, fn func(tx Tx) error) error {
 
 // Iterate walks all persisted records in the collection.
 func (c *Collection) Iterate(ctx context.Context, fn func(Record) error) error {
+	return c.iterateProjected(ctx, nil, fn)
+}
+
+func (c *Collection) iterateProjected(ctx context.Context, columns []string, fn func(Record) error) error {
 	if fn == nil {
 		return fmt.Errorf("iterate callback cannot be nil")
 	}
@@ -2357,22 +2369,26 @@ func (c *Collection) Iterate(ctx context.Context, fn func(Record) error) error {
 		return ErrCollectionClosed
 	}
 
-	// Sharded path: iterate over all shards
-	if c.shards != nil {
-		for i := range c.shards {
-			err := c.shards[i].storage.Iterate(ctx, func(entry *index.VectorEntry) error {
-				return fn(recordFromIndexEntry(entry))
-			})
-			if err != nil {
-				return err
+	visit := func(entry *index.VectorEntry) error { return fn(recordFromIndexEntry(entry)) }
+	iterate := func(store storage.Collection) error {
+		if columns != nil {
+			if projected, ok := store.(interface {
+				IterateProjected(context.Context, []string, func(*index.VectorEntry) error) error
+			}); ok {
+				return projected.IterateProjected(ctx, columns, visit)
 			}
 		}
-		return nil
+		return store.Iterate(ctx, visit)
 	}
-
-	return c.storage.Iterate(ctx, func(entry *index.VectorEntry) error {
-		return fn(recordFromIndexEntry(entry))
-	})
+	if c.shards == nil {
+		return iterate(c.storage)
+	}
+	for i := range c.shards {
+		if err := iterate(c.shards[i].storage); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ListAll returns all persisted records in the collection.
@@ -4165,57 +4181,53 @@ func (c *Collection) searchWithGraphFilterAndEf(ctx context.Context, vector []fl
 		shardIdx int
 	}
 
-	var resultsCh chan shardResult
-	var wg sync.WaitGroup
-
-	if c.shards != nil {
-		// Sharded search: query all shards in parallel
-		resultsCh = make(chan shardResult, len(c.shards))
-		for i := range c.shards {
-			wg.Add(1)
-			go func(shardIdx int) {
-				defer wg.Done()
-				// Each shard only needs its local top-k; the parent merges all shard results.
-				shardK := k
-				shardFilter := indexFilter
-				if factory, ok := filter.(interface{ ForShard(int) GraphFilter }); ok {
-					shardFilter = factory.ForShard(shardIdx)
-				}
-				results, err := searchIndexWithEf(shardIndexes[shardIdx], ctx, indexVector, shardK, ef, shardFilter)
-				resultsCh <- shardResult{results: results, err: err, shardIdx: shardIdx}
-			}(i)
-		}
-	} else {
-		// Non-sharded search
-		resultsCh = make(chan shardResult, 1)
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			results, err := searchIndexWithEf(idx, ctx, indexVector, k, ef, indexFilter)
-			resultsCh <- shardResult{results: results, err: err, shardIdx: -1}
-		}()
-	}
-
-	go func() {
-		wg.Wait()
-		close(resultsCh)
-	}()
-
-	// Collect all shard results
 	var allResults []indexedResult
-	for sr := range resultsCh {
+	collect := func(sr shardResult) error {
 		if sr.err != nil {
-			// Handle empty index gracefully - just means no results from this shard
 			if strings.Contains(sr.err.Error(), "index is empty") {
-				continue
+				return nil
 			}
 			if c.metrics != nil {
 				c.metrics.SearchErrors.Inc()
 			}
-			return nil, fmt.Errorf("shard search failed: %w", sr.err)
+			return fmt.Errorf("shard search failed: %w", sr.err)
+		}
+		if allResults == nil {
+			allResults = make([]indexedResult, 0, len(sr.results))
 		}
 		for _, result := range sr.results {
 			allResults = append(allResults, indexedResult{result: result, shardIdx: sr.shardIdx})
+		}
+		return nil
+	}
+	if c.shards == nil {
+		results, err := searchIndexWithEf(idx, ctx, indexVector, k, ef, indexFilter)
+		if err := collect(shardResult{results: results, err: err, shardIdx: -1}); err != nil {
+			return nil, err
+		}
+	} else {
+		// Each shard sends exactly once. Drain all replies before releasing
+		// the collection lock, even when an earlier shard failed.
+		resultsCh := make(chan shardResult, len(c.shards))
+		for i := range c.shards {
+			go func() {
+				shardFilter := indexFilter
+				if factory, ok := filter.(interface{ ForShard(int) GraphFilter }); ok {
+					shardFilter = factory.ForShard(i)
+				}
+				results, err := searchIndexWithEf(shardIndexes[i], ctx, indexVector, k, ef, shardFilter)
+				resultsCh <- shardResult{results: results, err: err, shardIdx: i}
+			}()
+		}
+		var firstErr error
+		for range c.shards {
+			reply := <-resultsCh
+			if firstErr == nil {
+				firstErr = collect(reply)
+			}
+		}
+		if firstErr != nil {
+			return nil, firstErr
 		}
 	}
 
@@ -4287,25 +4299,16 @@ func (c *Collection) searchWithGraphFilterAndEf(ctx context.Context, vector []fl
 	}
 
 	if c.shards != nil && len(allResults) > 0 {
-		workerCount := len(c.shards)
-		if workerCount > len(allResults) {
-			workerCount = len(allResults)
-		}
-		if workerCount < 1 {
-			workerCount = 1
-		}
-
+		// Bound goroutine creation as well as concurrent storage lookups.
+		// Striding distributes consecutive hits from each shard across workers.
+		workerCount := min(len(c.shards), len(allResults))
 		var hydrateWG sync.WaitGroup
-		sem := make(chan struct{}, workerCount)
-		for i, result := range allResults {
-			i, result := i, result
-			hydrateWG.Add(1)
-			go func() {
-				defer hydrateWG.Done()
-				sem <- struct{}{}
-				defer func() { <-sem }()
-				hydrateResult(i, result)
-			}()
+		for worker := range workerCount {
+			hydrateWG.Go(func() {
+				for i := worker; i < len(allResults); i += workerCount {
+					hydrateResult(i, allResults[i])
+				}
+			})
 		}
 		hydrateWG.Wait()
 	} else {
@@ -4331,6 +4334,11 @@ func (c *Collection) searchWithGraphFilterAndEf(ctx context.Context, vector []fl
 }
 
 func searchIndexWithEf(idx index.Index, ctx context.Context, query []float32, k, ef int, filter index.GraphFilter) ([]*index.SearchResult, error) {
+	if searchable, ok := idx.(interface {
+		SearchIDsWithEf(context.Context, []float32, int, int, index.GraphFilter) ([]*index.SearchResult, error)
+	}); ok {
+		return searchable.SearchIDsWithEf(ctx, query, k, ef, filter)
+	}
 	if ef > 0 {
 		if searchable, ok := idx.(interface {
 			SearchWithEf(context.Context, []float32, int, int, index.GraphFilter) ([]*index.SearchResult, error)

@@ -2,6 +2,7 @@ package hnsw
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -9,13 +10,12 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
+	"slices"
 	"sync/atomic"
 	"time"
 	"unsafe"
 
 	"github.com/xDarkicex/libravdb/internal/util"
-	"github.com/xDarkicex/memory"
 )
 
 const (
@@ -118,7 +118,7 @@ func (h *Index) loadFromDiskImpl(ctx context.Context, path string) error {
 	}
 
 	// Rebuild internal state after loading
-	if err := h.rebuildIndexState(); err != nil {
+	if err := h.rebuildIndexState(false); err != nil {
 		return fmt.Errorf("failed to rebuild index state: %w", err)
 	}
 
@@ -180,6 +180,9 @@ func (h *Index) writeConfig(writer io.Writer) error {
 }
 
 func (h *Index) writeNodes(writer io.Writer) error {
+	if h.pqMmap != nil {
+		h.pqMmap.PrepareScan()
+	}
 	// Write total node count
 	nodeCount := uint32(h.nodes.Len())
 	if err := binary.Write(writer, binary.LittleEndian, nodeCount); err != nil {
@@ -472,24 +475,37 @@ func (h *Index) readConfig(reader io.Reader) error {
 	return nil
 }
 
+// Reuse the scalar buffer across a snapshot section. binary.Read
+// allocates temporary storage for each scalar read through io.Reader.
+func snapshotUint32Reader(r io.Reader) func(*uint32) error {
+	var buf [4]byte
+	return func(dst *uint32) error {
+		if _, err := io.ReadFull(r, buf[:]); err != nil {
+			return err
+		}
+		*dst = binary.LittleEndian.Uint32(buf[:])
+		return nil
+	}
+}
+
 func (h *Index) readNodes(ctx context.Context, reader io.Reader) error {
+	return h.readNodesWithVectors(ctx, reader, nil)
+}
+
+const sharedPageSize = 256
+
+func (h *Index) readNodesWithVectors(ctx context.Context, reader io.Reader, lookup func(string, []float32) ([]float32, error)) error {
+	readUint32 := snapshotUint32Reader(reader)
 	// Read total node count
 	var nodeCount uint32
-	if err := binary.Read(reader, binary.LittleEndian, &nodeCount); err != nil {
+	if err := readUint32(&nodeCount); err != nil {
 		return err
 	}
 
-	// Initialize nodes slice
-	// h.nodes = newSegmentedNodeArray() handled
-
-	// Use the scratch arena for temporary per-node buffers (id bytes, vector
-	// data) so deserialization doesn't allocate on the Go heap.
-	arena := h.scratchPool.Get().(*memory.Arena)
-	defer func() {
-		arena.Reset()
-		h.scratchPool.Put(arena)
-	}()
-
+	// Reuse scratch space for the marker, ordinal, ID length and short IDs.
+	var scratch [64]byte
+	// Put copies each vector into the index-owned store before reuse.
+	vector := make([]float32, h.config.Dimension)
 	// Read nodes
 	for i := uint32(0); i < nodeCount; i++ {
 		if i%1024 == 0 {
@@ -500,52 +516,38 @@ func (h *Index) readNodes(ctx context.Context, reader io.Reader) error {
 			}
 		}
 
-		// Read node marker
-		var marker uint8
-		if err := binary.Read(reader, binary.LittleEndian, &marker); err != nil {
+		if _, err := io.ReadFull(reader, scratch[:1]); err != nil {
 			return err
 		}
-
-		if marker == 0 {
-			// Nil node
-			// nil removed
+		if scratch[0] == 0 {
 			continue
 		}
-
-		var ordinal uint32
-		if err := binary.Read(reader, binary.LittleEndian, &ordinal); err != nil {
+		if _, err := io.ReadFull(reader, scratch[:8]); err != nil {
 			return err
 		}
-
-		var idLen uint32
-		if err := binary.Read(reader, binary.LittleEndian, &idLen); err != nil {
-			return err
+		ordinal := binary.LittleEndian.Uint32(scratch[:4])
+		idLen := binary.LittleEndian.Uint32(scratch[4:8])
+		if idLen == 0 || uint64(idLen) > h.config.idMapKeyBytes() {
+			return fmt.Errorf("invalid ID length %d", idLen)
 		}
-		idBytes, err := memory.ArenaSlice[byte](arena, int(idLen))
-		if err != nil {
-			return fmt.Errorf("arena allocate id bytes: %w", err)
+		idBytes := scratch[:]
+		if idLen > uint32(len(idBytes)) {
+			idBytes = make([]byte, idLen)
 		}
 		idBytes = idBytes[:idLen]
 		if _, err := io.ReadFull(reader, idBytes); err != nil {
 			return err
 		}
-		// Clone to heap: idBytes is arena-backed and will be invalidated
-		// when the arena is Reset+returned to scratchPool below.
-		nodeID := strings.Clone(string(idBytes))
-
+		nodeID := string(idBytes)
 		// Read vector dimension
 		var vectorLen uint32
-		if err := binary.Read(reader, binary.LittleEndian, &vectorLen); err != nil {
+		if err := readUint32(&vectorLen); err != nil {
 			return err
 		}
 
-		// Read vector data — arena-backed bulk read instead of
-		// binary.Read per element (reflection overhead × dim).
-		vector, err := memory.ArenaSlice[float32](arena, int(vectorLen))
-		if err != nil {
-			return fmt.Errorf("arena allocate vector: %w", err)
+		if vectorLen == 0 || int(vectorLen) != len(vector) {
+			return fmt.Errorf("invalid vector dimension %d", vectorLen)
 		}
-		vector = vector[:vectorLen]
 		raw := unsafe.Slice((*byte)(unsafe.Pointer(&vector[0])), int(vectorLen)*4)
 		if _, err := io.ReadFull(reader, raw); err != nil {
 			return err
@@ -553,7 +555,7 @@ func (h *Index) readNodes(ctx context.Context, reader io.Reader) error {
 
 		// Read level
 		var level uint32
-		if err := binary.Read(reader, binary.LittleEndian, &level); err != nil {
+		if err := readUint32(&level); err != nil {
 			return err
 		}
 		if level >= MaxLevel {
@@ -571,16 +573,43 @@ func (h *Index) readNodes(ctx context.Context, reader io.Reader) error {
 			Level:   int(level),
 			Slot:    SentinelNodeID,
 		}
-		if h.rawVectorStore != nil {
+		var shared []float32
+		if lookup != nil {
+			v, err := lookup(nodeID, vector)
+			if err != nil {
+				h.releaseUnpublishedNode(node)
+				return err
+			}
+			// Cosine indexes may contain normalized values while records retain
+			// the original vector. Never replace one representation with another.
+			if len(v) == len(vector) && bytes.Equal(raw, unsafe.Slice((*byte)(unsafe.Pointer(&v[0])), len(raw))) {
+				shared = v
+			}
+		}
+		if shared != nil {
+			if h.sharedVectors == nil {
+				h.sharedVectors = make([]*[sharedPageSize]*float32, (nodeCount+sharedPageSize-1)/sharedPageSize)
+			}
+			page := ordinal / sharedPageSize
+			if h.sharedVectors[page] == nil {
+				h.sharedVectors[page] = new([sharedPageSize]*float32)
+			}
+			h.sharedVectors[page][ordinal%sharedPageSize] = &shared[0]
+			h.sharedCount++
+			node.setVector(shared)
+		} else if h.rawVectorStore != nil {
 			ref, err := h.rawVectorStore.Put(vector)
 			if err != nil {
 				h.releaseUnpublishedNode(node)
 				return fmt.Errorf("failed to restore raw vector into store: %w", err)
 			}
 			node.Slot = ref.Slot
-			if vec, err := h.rawVectorStore.Get(ref); err == nil {
-				node.setVector(vec)
+			vec, err := h.rawVectorStore.Get(ref)
+			if err != nil || len(vec) != h.config.Dimension {
+				h.releaseUnpublishedNode(node)
+				return fmt.Errorf("invalid restored vector for ordinal %d: %v", ordinal, err)
 			}
+			node.setVector(vec)
 		}
 
 		h.nodes.Set(ordinal, node)
@@ -592,20 +621,22 @@ func (h *Index) readNodes(ctx context.Context, reader io.Reader) error {
 			h.ordinalToID.Set(ordinal, nodeID)
 		}
 
-		// Reset the arena after each node to prevent exhaustion on large files
-		arena.Reset()
 	}
 
 	return nil
 }
 
 func (h *Index) readLinks(ctx context.Context, reader io.Reader) error {
+	readUint32 := snapshotUint32Reader(reader)
 	// Read total node count with links
 	var nodeCount uint32
-	if err := binary.Read(reader, binary.LittleEndian, &nodeCount); err != nil {
+	if err := readUint32(&nodeCount); err != nil {
 		return err
 	}
 
+	// Reuse one buffer for whole adjacency lists, decoding little-endian
+	// ordinals without a binary.Read allocation for every edge.
+	var edges []byte
 	// Read links for each node
 	for i := uint32(0); i < nodeCount; i++ {
 		if i%1024 == 0 {
@@ -618,7 +649,7 @@ func (h *Index) readLinks(ctx context.Context, reader io.Reader) error {
 
 		// Read node index
 		var nodeIndex uint32
-		if err := binary.Read(reader, binary.LittleEndian, &nodeIndex); err != nil {
+		if err := readUint32(&nodeIndex); err != nil {
 			return err
 		}
 
@@ -631,7 +662,7 @@ func (h *Index) readLinks(ctx context.Context, reader io.Reader) error {
 
 		// Read number of levels
 		var levelCount uint32
-		if err := binary.Read(reader, binary.LittleEndian, &levelCount); err != nil {
+		if err := readUint32(&levelCount); err != nil {
 			return err
 		}
 
@@ -640,12 +671,12 @@ func (h *Index) readLinks(ctx context.Context, reader io.Reader) error {
 		h.initNodeArrays(node, node.Level, h.config.M)
 		for j := uint32(0); j < levelCount; j++ {
 			var level uint32
-			if err := binary.Read(reader, binary.LittleEndian, &level); err != nil {
+			if err := readUint32(&level); err != nil {
 				return err
 			}
 
 			var connectionCount uint32
-			if err := binary.Read(reader, binary.LittleEndian, &connectionCount); err != nil {
+			if err := readUint32(&connectionCount); err != nil {
 				return err
 			}
 
@@ -654,18 +685,27 @@ func (h *Index) readLinks(ctx context.Context, reader io.Reader) error {
 				if connectionCount > maxCount {
 					return fmt.Errorf("connection count %d exceeds level %d capacity %d", connectionCount, level, maxCount)
 				}
-				destSlice := unsafe.Slice(node.Links[level], int(maxCount))
-				for k := uint32(0); k < connectionCount; k++ {
-					if err := binary.Read(reader, binary.LittleEndian, &destSlice[k]); err != nil {
-						return err
+				size := int(connectionCount) * 4
+				if cap(edges) < size {
+					edges = make([]byte, int(maxCount)*4)
+				}
+				if _, err := io.ReadFull(reader, edges[:size]); err != nil {
+					return err
+				}
+				// Older graphs may contain redundant self edges and repeated neighbors.
+				valid := unsafe.Slice(node.Links[level], int(maxCount))[:0]
+				for offset := 0; offset < size; offset += 4 {
+					target := binary.LittleEndian.Uint32(edges[offset:])
+					if target != nodeIndex && !slices.Contains(valid, target) {
+						valid = append(valid, target)
 					}
 				}
-				atomic.StoreUint32(&node.LinkCounts[level], connectionCount)
+				atomic.StoreUint32(&node.LinkCounts[level], uint32(len(valid)))
 			} else {
 				// Skip the bytes if the level is invalid, to keep reader in sync
 				for k := uint32(0); k < connectionCount; k++ {
 					var dummy uint32
-					if err := binary.Read(reader, binary.LittleEndian, &dummy); err != nil {
+					if err := readUint32(&dummy); err != nil {
 						return err
 					}
 				}
@@ -697,12 +737,11 @@ func (h *Index) readMetadata(reader io.Reader) error {
 }
 
 // rebuildIndexState reconstructs internal state after loading from disk
-func (h *Index) rebuildIndexState() error {
+func (h *Index) rebuildIndexState(privateSnapshot bool) error {
 	// Reset state
 	h.size.Store(0)
 	h.nextOrdinal.Store(0)
-	/* maxLevel handled by globalState */
-	h.setEntryPoint(nil)
+	// Keep the serialized entry point when several nodes share the top level.
 
 	// Rebuild state from loaded nodes
 	for i := 0; i < h.nodes.Len(); i++ {
@@ -738,7 +777,18 @@ func (h *Index) rebuildIndexState() error {
 					if int(linkID) < h.nodes.Len() {
 						linkNode := h.nodes.Get(linkID)
 						if linkNode != nil && level < (linkNode.Level+1) {
-							// Lock-free append to backlink
+							// Byte snapshots are private until recovery finishes. readLinks
+							// already deduplicated each source list, so every reverse edge
+							// is unique. Keep the same capacity and insertion order.
+							if privateSnapshot {
+								capacity := linkArrayCapacity(h.config.M, level)
+								count := linkNode.BacklinkCounts[level]
+								if int(count) < capacity {
+									unsafe.Slice(linkNode.Backlinks[level], capacity)[count] = uint32(i)
+									linkNode.BacklinkCounts[level] = count + 1
+								}
+								continue
+							}
 							h.appendWithSpinlock(linkNode, linkNode.Backlinks[level], uint32(i), h.config.M, level)
 						}
 					}

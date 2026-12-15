@@ -97,9 +97,51 @@ func (b *indexPersistenceBridge) DeserializeIndex(collectionName string, indexBy
 	if err != nil {
 		return fmt.Errorf("deserialize: create index for %s: %w", collectionName, err)
 	}
-	if err := idx.DeserializeFromBytes(context.Background(), indexBytes); err != nil {
+	restore := idx.DeserializeFromBytes
+	count := -1
+	if IndexType(config.IndexType) == HNSW && b.engine != nil {
+		col, err := b.engine.GetCollection(collectionName)
+		if err != nil {
+			idx.Close()
+			return err
+		}
+		count, err = col.Count(context.Background())
+		if err != nil {
+			idx.Close()
+			return err
+		}
+		source, canShare := col.(interface {
+			WithRecoveryVectors(func(func(string) []float32) error) error
+		})
+		dest, canRestore := idx.(interface {
+			RestoreWithVectors(context.Context, []byte, func(string, []float32) ([]float32, error)) error
+		})
+		if canShare && canRestore {
+			restore = func(ctx context.Context, data []byte) error {
+				return source.WithRecoveryVectors(func(lookup func(string) []float32) error {
+					if lookup == nil {
+						return idx.DeserializeFromBytes(ctx, data)
+					}
+					// A checksum and node count do not prove the graph represents
+					// these records. Check the same normalization used for inserts.
+					return dest.RestoreWithVectors(ctx, data, func(id string, indexed []float32) ([]float32, error) {
+						raw := lookup(id)
+						if !matchesIndexVector(DistanceMetric(config.Metric), raw, indexed) {
+							return nil, fmt.Errorf("HNSW snapshot disagrees with record %q", id)
+						}
+						return raw, nil
+					})
+				})
+			}
+		}
+	}
+	if err := restore(context.Background(), indexBytes); err != nil {
 		idx.Close()
 		return fmt.Errorf("deserialize: load index for %s: %w", collectionName, err)
+	}
+	if size := idx.Size(); count >= 0 && count != size {
+		idx.Close()
+		return fmt.Errorf("HNSW snapshot has %d nodes for %d records", size, count)
 	}
 	b.mu.Lock()
 	b.cache[collectionName] = idx
@@ -140,7 +182,14 @@ func (b *indexPersistenceBridge) RebuildIndex(collectionName string, config *sto
 			idx.Close()
 			return fmt.Errorf("rebuild: prepare entries for %s: %w", collectionName, err)
 		}
-		if err := insertEntriesIntoIndex(context.Background(), idx, metric, entries); err != nil {
+		// Single-file Iterate clones each record and its vector. Reuse these
+		// private copies after training instead of cloning the whole batch again.
+		if metric == CosineDistance {
+			for _, entry := range entries {
+				entry.Vector = cosineVectorInto(entry.Vector, entry.Vector)
+			}
+		}
+		if err := idx.BatchInsert(context.Background(), entries); err != nil {
 			idx.Close()
 			return fmt.Errorf("rebuild: insert entries for %s: %w", collectionName, err)
 		}
@@ -266,12 +315,6 @@ func (b *indexPersistenceBridge) IndexTypeVersion(collectionName string) (indexT
 		return 0, 1
 	}
 	return uint8(col.config.IndexType), 1
-}
-
-// CanRestoreIndex keeps HNSW recovery on the record-rebuild path until its
-// off-heap deserializer has independent lifetime and corruption validation.
-func (b *indexPersistenceBridge) CanRestoreIndex(_ string, indexType uint8, _ uint16) bool {
-	return IndexType(indexType) != HNSW
 }
 
 // SnapshotVectors copies node vectors from provider-backed indexes into local

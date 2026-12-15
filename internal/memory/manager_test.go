@@ -182,6 +182,21 @@ func TestStartStop(t *testing.T) {
 		t.Fatalf("Stop failed: %v", err)
 	}
 
+	// Stop must join even a monitor that has not yet acquired its first read lock.
+	for range 10 {
+		if err := mgr.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := mgr.Stop(); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-mgr.(*manager).done:
+		default:
+			t.Fatal("monitor still running after Stop")
+		}
+	}
+
 	// Test stopping again (should fail)
 	err = mgr.Stop()
 	if err == nil {

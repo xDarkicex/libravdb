@@ -192,7 +192,7 @@ func TestMemoryMapManager(t *testing.T) {
 
 func TestMemoryMap_ErrorCases(t *testing.T) {
 	// Test invalid path
-	_, err := NewMemoryMap("/invalid/path/test.mmap", 1024, false)
+	_, err := NewMemoryMap("invalid\x00path", 1024, false)
 	if err == nil {
 		t.Error("Expected error for invalid path")
 	}

@@ -11,6 +11,7 @@ import (
 	"sort"
 	"sync/atomic"
 
+	"github.com/xDarkicex/libravdb/internal/storage/fsdurability"
 	"github.com/xDarkicex/memory"
 )
 
@@ -175,11 +176,11 @@ func (g *graphStore) FlushToSegment(path string) error {
 		return err
 	}
 
-	if err := os.Rename(path+".tmp", path); err != nil {
+	if err := fsdurability.ReplaceFile(path+".tmp", path); err != nil {
 		return err
 	}
 
-	if err := syncDir(filepath.Dir(path)); err != nil {
+	if err := fsdurability.SyncParent(path); err != nil {
 		return err
 	}
 
@@ -356,14 +357,4 @@ func (g *graphStore) LoadFromSegment(path string) (retErr error) {
 	g.rebuildReverseIndex()
 
 	return nil
-}
-
-// syncDir fsyncs a directory to ensure rename durability
-func syncDir(dirPath string) error {
-	d, err := os.Open(dirPath)
-	if err != nil {
-		return err
-	}
-	defer d.Close()
-	return d.Sync()
 }

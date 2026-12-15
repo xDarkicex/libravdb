@@ -3,10 +3,10 @@
 package memory
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 
 	"golang.org/x/sys/unix"
@@ -157,7 +157,7 @@ func (m *MemoryMap) Close() error {
 	return err
 }
 
-// Resize changes the size of the memory mapping
+// Resize changes the mapping size. Stop using slices returned by Data before resizing.
 func (m *MemoryMap) Resize(newSize int64) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -170,27 +170,39 @@ func (m *MemoryMap) Resize(newSize int64) error {
 		return fmt.Errorf("memory map is closed")
 	}
 
-	// Unmap current mapping
-	if err := unix.Munmap(m.data); err != nil {
-		return fmt.Errorf("failed to unmap memory: %w", err)
+	if newSize <= 0 || int64(int(newSize)) != newSize {
+		return fmt.Errorf("invalid mapping size: %d", newSize)
+	}
+	if newSize == m.size {
+		return nil
 	}
 
-	// Resize file
-	if err := m.file.Truncate(newSize); err != nil {
-		return fmt.Errorf("failed to truncate file: %w", err)
+	// Grow the file before exposing new pages. For a shrink, prepare the
+	// smaller mapping first so a failed mmap cannot leave a truncated view.
+	if newSize > m.size {
+		if err := m.file.Truncate(newSize); err != nil {
+			return fmt.Errorf("failed to grow file: %w", err)
+		}
+		if data := tryGrowMapping(m.data, int(newSize)); data != nil {
+			m.data, m.size = data, newSize
+			return nil
+		}
 	}
 
-	// Remap with new size
 	data, err := unix.Mmap(int(m.file.Fd()), 0, int(newSize),
 		unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
 	if err != nil {
 		return fmt.Errorf("failed to remap file: %w", err)
 	}
-
+	if newSize < m.size {
+		if err := m.file.Truncate(newSize); err != nil {
+			return errors.Join(fmt.Errorf("failed to shrink file: %w", err), unix.Munmap(data))
+		}
+	}
+	err = unix.Munmap(m.data)
 	m.data = data
 	m.size = newSize
-
-	return nil
+	return err
 }
 
 // MemoryMapManager manages multiple memory mappings
@@ -206,25 +218,6 @@ func NewMemoryMapManager(basePath string) *MemoryMapManager {
 		mappings: make(map[string]*MemoryMap),
 		basePath: basePath,
 	}
-}
-
-// validateMappingName rejects names that would escape basePath via path
-// traversal. Names must be non-empty, single path components, and free of
-// reserved names and ".." sequences.
-func validateMappingName(name string) error {
-	if name == "" {
-		return fmt.Errorf("mapping name must not be empty")
-	}
-	if name == "." || name == ".." {
-		return fmt.Errorf("mapping name %q is reserved", name)
-	}
-	if strings.ContainsAny(name, `/\`) {
-		return fmt.Errorf("mapping name %q must not contain path separators", name)
-	}
-	if filepath.Clean(name) != name {
-		return fmt.Errorf("mapping name %q must not contain traversal sequences", name)
-	}
-	return nil
 }
 
 // CreateMapping creates a new memory mapping

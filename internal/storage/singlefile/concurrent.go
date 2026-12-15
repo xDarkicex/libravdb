@@ -45,17 +45,12 @@ func (e *Engine) lockFile() error {
 		if err := lockFileExclusive(e.file); err != nil {
 			return fmt.Errorf("lock store file: %w", err)
 		}
-		held, err := e.file.Stat()
+		_, same, err := storeFileIdentity(e.file, e.path)
 		if err != nil {
 			e.unlockFile()
 			return err
 		}
-		current, err := os.Stat(e.path)
-		if err != nil {
-			e.unlockFile()
-			return err
-		}
-		if os.SameFile(held, current) {
+		if same {
 			return nil
 		}
 		e.unlockFile()
@@ -277,16 +272,8 @@ func (e *Engine) endCommit() {
 // the refresh runs when size or inode identity differs.
 func (e *Engine) refreshIfBehind() error {
 	e.mu.RLock()
-	stat, err := e.file.Stat()
-	behind := err == nil && (e.fileChanged || stat.Size() != e.walAppliedOffset)
-	if err == nil {
-		current, pathErr := os.Stat(e.path)
-		if pathErr != nil {
-			err = pathErr
-		} else {
-			behind = behind || !os.SameFile(stat, current)
-		}
-	}
+	size, same, err := storeFileIdentity(e.file, e.path)
+	behind := e.fileChanged || !same || size != e.walAppliedOffset
 	e.mu.RUnlock()
 	if err != nil {
 		return fmt.Errorf("stat store file: %w", err)

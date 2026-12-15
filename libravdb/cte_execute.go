@@ -3573,7 +3573,7 @@ func sqlValueEqual(left, right interface{}) bool {
 }
 
 func virtualIdentifierValue(src []byte, id *parser.Identifier, row virtualSQLRow) (interface{}, bool) {
-	return resolveVirtualIdentifier(nil, src, id, row)
+	return resolveVirtualIdentifier(context.Background(), src, id, row)
 }
 
 func resolveVirtualIdentifier(ctx context.Context, src []byte, id *parser.Identifier, row virtualSQLRow) (interface{}, bool) {

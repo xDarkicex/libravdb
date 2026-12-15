@@ -1002,10 +1002,6 @@ func (db *Database) mergePropertyMapInRow(ctx context.Context, src []byte, doc *
 	return properties, nil
 }
 
-func (db *Database) mergeEdgeProperties(ctx context.Context, src []byte, doc *parser.QueryDoc, ref parser.NodeRef, params *optimizer.ParameterSet, legacy QueryParams) (map[string]interface{}, float32, error) {
-	return db.mergeEdgePropertiesInRow(ctx, src, doc, ref, virtualSQLRow{}, params, legacy)
-}
-
 func (db *Database) mergeEdgePropertiesInRow(ctx context.Context, src []byte, doc *parser.QueryDoc, ref parser.NodeRef, row virtualSQLRow, params *optimizer.ParameterSet, legacy QueryParams) (map[string]interface{}, float32, error) {
 
 	properties, err := db.mergePropertyMapInRow(ctx, src, doc, ref, row, params, legacy)

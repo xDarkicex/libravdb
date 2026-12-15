@@ -202,3 +202,37 @@ func TestCollectionConfigReturnsDefensiveCopy(t *testing.T) {
 		t.Fatal("quantization levels mutation changed collection configuration")
 	}
 }
+
+func TestProjectedIterationIsolation(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(WithStoragePath(testDBPath(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, sharded := range []bool{false, true} {
+		col, err := db.CreateCollection(ctx, fmt.Sprintf("projection_%t", sharded), WithDimension(2), WithFlat(), WithSharding(sharded))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := col.Insert(ctx, "row", []float32{1, 2}, map[string]any{"Category": []any{"original"}, "unrelated": "skip"}); err != nil {
+			t.Fatal(err)
+		}
+		seen := 0
+		err = col.iterateProjected(ctx, []string{"category", "missing"}, func(r Record) error {
+			seen++
+			if r.ID != "row" || len(r.Vector) != 0 || len(r.Metadata) != 1 {
+				t.Fatalf("unexpected projection %#v", r)
+			}
+			r.Metadata["category"].([]any)[0] = "edited"
+			return nil
+		})
+		if err != nil || seen != 1 {
+			t.Fatalf("saw %d rows: %v", seen, err)
+		}
+		all, err := col.ListAll(ctx)
+		if err != nil || len(all) != 1 || len(all[0].Vector) != 2 || all[0].Metadata["Category"].([]any)[0] != "original" || all[0].Metadata["unrelated"] != "skip" {
+			t.Fatalf("unexpected full rows %#v: %v", all, err)
+		}
+	}
+}

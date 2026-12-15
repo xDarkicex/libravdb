@@ -58,7 +58,7 @@ func TestSQLCypherGroupedWriteDurability(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer epoch.Rollback(ctx)
+	defer rollbackTestEpoch(t, ctx, epoch)
 	tx := epoch.Context(ctx)
 	if err := epoch.Savepoint("outer"); err != nil {
 		t.Fatal(err)
@@ -118,7 +118,7 @@ func TestSQLCypherMergeWithOptionalPrefixAndBudgetRollback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer epoch.Rollback(ctx)
+	defer rollbackTestEpoch(t, ctx, epoch)
 	tx := epoch.Context(ctx)
 	// Find the exact threshold using the same query with and without its last
 	// assignment. At that threshold the earlier assignment can be staged.
@@ -166,12 +166,12 @@ func TestSQLCypherGroupedConcurrentWrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer first.Rollback(ctx)
+	defer rollbackTestEpoch(t, ctx, first)
 	second, err := db.BeginEpochTx(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer second.Rollback(ctx)
+	defer rollbackTestEpoch(t, ctx, second)
 	if _, err := db.Query(first.Context(ctx), "MATCH (a {id:'a'}), (b {id:'b'}) SET a.label = 'winner'"); err != nil {
 		t.Fatal(err)
 	}
@@ -198,12 +198,12 @@ func TestSQLCypherGroupedConcurrentRelationshipWrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer first.Rollback(ctx)
+	defer rollbackTestEpoch(t, ctx, first)
 	second, err := db.BeginEpochTx(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer second.Rollback(ctx)
+	defer rollbackTestEpoch(t, ctx, second)
 	match := "MATCH (a {id:'a'})-[r:MULTIPATH_LINK]->(b {id:'b'}), (b)"
 	if _, err := db.Query(first.Context(ctx), match+" SET r.note = 'winner'"); err != nil {
 		t.Fatal(err)

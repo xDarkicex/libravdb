@@ -171,12 +171,12 @@ func (e cypherValueEvaluator) compareOrAdd(expr parser.BinaryExpr, row virtualSQ
 		l, leftNumber := cypherNumber(left)
 		r, rightNumber := cypherNumber(right)
 		if !leftNumber || !rightNumber {
-			return nil, fmt.Errorf("Cypher + expects numbers, lists, or strings")
+			return nil, fmt.Errorf("operator + expects numbers, lists, or strings")
 		}
 		if li, ok := cypherInteger(left); ok {
 			if ri, ok := cypherInteger(right); ok {
 				if (ri > 0 && li > math.MaxInt64-ri) || (ri < 0 && li < math.MinInt64-ri) {
-					return nil, fmt.Errorf("Cypher integer overflow")
+					return nil, fmt.Errorf("integer overflow in Cypher expression")
 				}
 				return li + ri, nil
 			}

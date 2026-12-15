@@ -1496,8 +1496,9 @@ acknowledgement, graph readiness, vector ownership, recall target, and index
 configuration measure different work.
 
 CI runs unit, integration, race, graph, HNSW, and SIMD tests across the
-configured Linux amd64 and macOS arm64 matrix. The release validation described
-under Cross-Compilation additionally builds Linux arm64 and Windows amd64.
+configured Linux amd64 and macOS arm64 matrix. A native Windows amd64 runner
+also runs `go test ./...` with CGO disabled. See Cross-Compilation for the
+full list of build targets.
 
 ## 🤝 Contributing
 

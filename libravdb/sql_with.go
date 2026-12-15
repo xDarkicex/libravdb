@@ -7,7 +7,6 @@ import (
 	"strings"
 
 	"github.com/xDarkicex/lexer/parser"
-	"github.com/xDarkicex/libravdb/internal/graph"
 	"github.com/xDarkicex/libravdb/internal/optimizer"
 )
 
@@ -86,7 +85,12 @@ func (db *Database) cypherBindingRow(binding cypherMatchBinding, vectorColumn st
 }
 
 func (db *Database) cypherBindingRowWithKinds(binding cypherMatchBinding, vectorColumn string, kinds map[uint8][]string) virtualSQLRow {
-	aliases := make([]string, 0, len(binding.vertices)+len(binding.edges))
+	// Most path matches bind only a handful of aliases.
+	var localAliases [8]string
+	aliases := localAliases[:0]
+	if n := len(binding.vertices) + len(binding.edges); n > cap(aliases) {
+		aliases = make([]string, 0, n)
+	}
 	for alias := range binding.vertices {
 		aliases = append(aliases, alias)
 	}
@@ -95,7 +99,9 @@ func (db *Database) cypherBindingRowWithKinds(binding cypherMatchBinding, vector
 	}
 	sort.Strings(aliases)
 	row := binding.base
-	row.Scopes = append([]virtualSQLScope(nil), virtualRowScopes(binding.base)...)
+	baseScopes := virtualRowScopes(binding.base)
+	row.Scopes = make([]virtualSQLScope, len(baseScopes), len(baseScopes)+len(aliases))
+	copy(row.Scopes, baseScopes)
 	if row.Values != nil {
 		row.Values = cloneMetadata(row.Values)
 	}
@@ -128,10 +134,6 @@ func (db *Database) cypherBindingRowWithKinds(binding cypherMatchBinding, vector
 		}
 	}
 	return row
-}
-
-func graphEdgeKindName(kind uint8) string {
-	return graph.EdgeKindName(kind)
 }
 
 func (db *Database) applyCypherWith(ctx context.Context, src []byte, doc *parser.QueryDoc, clause *parser.WithClause, rows []virtualSQLRow, params *optimizer.ParameterSet, legacy QueryParams) ([]virtualSQLRow, error) {

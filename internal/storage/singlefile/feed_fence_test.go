@@ -836,29 +836,44 @@ func TestFeedReplacementIndexRefreshFailureFreesDetachedOldSlabs(t *testing.T) {
 	}
 }
 
-func TestFeedFenceUpgradesScalarGraphFileOnce(t *testing.T) {
-	path, cursor := makeFeedWithMagic(t, feedFileMagic)
-	before, err := os.Stat(path)
+// Capture identity from the open handle. On Windows os.Stat can defer
+// looking up the file ID until SameFile, after the path was replaced.
+func feedFileIdentity(t *testing.T, path string) os.FileInfo {
+	t.Helper()
+	f, err := os.Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
+	info, err := f.Stat()
+	if closeErr := f.Close(); closeErr != nil {
+		t.Fatal(closeErr)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return info
+}
+
+func TestFeedFenceUpgradesScalarGraphFileOnce(t *testing.T) {
+	path, cursor := makeFeedWithMagic(t, feedFileMagic)
+	before := feedFileIdentity(t, path)
 	id := readTestFileID(t, path)
 	e := coordinationEngine(t, path)
 	assertFileMagic(t, path, fileMagic)
 	if id != readTestFileID(t, path) || len(feedRead(t, e, cursor, 10).Rows.Operations) != 2 {
 		t.Fatal("lost identity or changes")
 	}
-	after, err := os.Stat(path)
-	if err != nil || os.SameFile(before, after) {
-		t.Fatalf("expected atomic replacement: %v", err)
+	after := feedFileIdentity(t, path)
+	if os.SameFile(before, after) {
+		t.Fatal("expected atomic replacement")
 	}
 	if err := e.Close(); err != nil {
 		t.Fatal(err)
 	}
 	coordinationEngine(t, path)
-	again, err := os.Stat(path)
-	if err != nil || !os.SameFile(after, again) {
-		t.Fatalf("repeated migration: %v", err)
+	again := feedFileIdentity(t, path)
+	if !os.SameFile(after, again) {
+		t.Fatal("repeated migration")
 	}
 }
 
