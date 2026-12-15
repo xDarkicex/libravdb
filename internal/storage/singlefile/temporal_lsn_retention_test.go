@@ -175,9 +175,10 @@ func BenchmarkCommitTimeLookup(b *testing.B) {
 		b.Run(name, func(b *testing.B) {
 			id := uint64(1)
 			for b.Loop() {
-				if name == "mixed" {
+				switch name {
+				case "mixed":
 					id = (id+7919)%65536 + 1
-				} else if name == "latest" {
+				case "latest":
 					id = 65536
 				}
 				if ts, ok := e.commitTimestampForLSN(id); !ok || ts != int64(id-1) {

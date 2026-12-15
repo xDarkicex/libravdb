@@ -150,9 +150,12 @@ func (db *Database) queryWithBoundParamsAndConfigInternal(ctx context.Context, s
 		}
 		// The physical join projects one collection. A table-labelled MATCH
 		// needs the shared graph reader to project each vertex from its owner.
-		if len(doc.SelectStmts) == 1 && stmt.FromTable.Kind == parser.NodeKindGraphTable &&
-			doc.GraphTables[stmt.FromTable.ID].TableEnd == 0 && (db.matchGraphTable(src, doc) != nil || hasBoundScore(doc, stmt)) {
-			return db.executeCypherMultiPath(ctx, src, doc, boundParams, legacyParams)
+		if len(doc.SelectStmts) == 1 && stmt.FromTable.Kind == parser.NodeKindGraphTable && doc.GraphTables[stmt.FromTable.ID].TableEnd == 0 {
+			// The physical graph join can stop at LIMIT before ordering vertex IDs.
+			orderedIDs := len(stmt.OrderTerms) > 0 && qualifiedIDReturn(src, doc, stmt)
+			if orderedIDs || db.matchGraphTable(src, doc) != nil || hasBoundScore(doc, stmt) {
+				return db.executeCypherMultiPath(ctx, src, doc, boundParams, legacyParams)
+			}
 		}
 	}
 	if len(doc.MergeStmts) > 0 {

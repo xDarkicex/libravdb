@@ -36,6 +36,10 @@ func (e *Executor) executeRRF(ctx context.Context, plan *optimizer.PhysicalPlan,
 		return nil, err
 	}
 
+	// An omitted LIMIT is -1. A zero-sized page needs no candidate scan.
+	if plan.Limit == 0 {
+		return &SearchResults{Columns: plan.Projections}, nil
+	}
 	records, err := e.rrfRecords(ctx, col, plan, snapshotLSN)
 	if err != nil {
 		return nil, err

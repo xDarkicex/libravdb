@@ -21,20 +21,27 @@ type cypherIDStream struct {
 	seen            int
 }
 
+func qualifiedIDReturn(src []byte, doc *parser.QueryDoc, stmt *parser.SelectStmt) bool {
+	if stmt.ProjectionsCount == 0 {
+		return false
+	}
+	for _, p := range doc.Projections[stmt.ProjectionsStart : stmt.ProjectionsStart+stmt.ProjectionsCount] {
+		if p.Star || p.Expr.Kind != parser.NodeKindIdentifier || p.Expr.ID < 0 || int(p.Expr.ID) >= len(doc.Identifiers) {
+			return false
+		}
+		id := doc.Identifiers[p.Expr.ID]
+		if id.QualEnd <= id.QualStart || sourceSpan(src, id.Start, id.End) != "id" {
+			return false
+		}
+	}
+	return true
+}
+
 // Stream only qualified vertex IDs from read-only terminal projections.
 // Predicates, WITH, writes and whole-vertex returns still get full bindings.
 func (q *cypherMultiPathQuery) prepareIDReturn() {
-	if q.stmt.ProjectionsCount == 0 || q.vectorName == "id" || len(q.graphOwners) > 0 {
+	if q.vectorName == "id" || len(q.graphOwners) > 0 || !qualifiedIDReturn(q.src, q.doc, q.stmt) {
 		return
-	}
-	for _, p := range q.doc.Projections[q.stmt.ProjectionsStart : q.stmt.ProjectionsStart+q.stmt.ProjectionsCount] {
-		if p.Star || p.Expr.Kind != parser.NodeKindIdentifier || p.Expr.ID < 0 || int(p.Expr.ID) >= len(q.doc.Identifiers) {
-			return
-		}
-		id := q.doc.Identifiers[p.Expr.ID]
-		if id.QualEnd <= id.QualStart || sourceSpan(q.src, id.Start, id.End) != "id" {
-			return
-		}
 	}
 	s := &cypherIDStream{projections: q.doc.Projections[q.stmt.ProjectionsStart : q.stmt.ProjectionsStart+q.stmt.ProjectionsCount], remaining: -1}
 	for _, p := range s.projections {
