@@ -124,6 +124,21 @@ func (db *Database) projectVirtualWindowRows(ctx context.Context, src []byte, do
 		}
 		out = append(out, virtualSQLRow{ID: row.ID, Values: values})
 	}
+	if orderByBoundScore(doc, stmt) {
+		// Window aliases are available only now. Keep original bindings for
+		// unprojected vector operands until the sort is complete.
+		for i := range out {
+			out[i].Scopes = overlayVirtualRow(rows[i], out[i]).Scopes
+		}
+		ordered, err := applyGroupedCypherOrderTerms(ctx, src, doc, stmt.OrderTerms, out, params, legacy, db)
+		if err != nil {
+			return nil, nil, err
+		}
+		for i := range ordered {
+			ordered[i].Scopes = nil
+		}
+		out = ordered
+	}
 	return out, columns, nil
 }
 

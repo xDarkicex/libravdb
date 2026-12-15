@@ -4976,7 +4976,6 @@ func (e *Engine) ResolveTimestamp(t time.Time) (uint64, time.Time, error) {
 		return 0, time.Time{}, ErrNoCommits
 	}
 
-	target := t.UTC().UnixNano()
 	first := e.commitCatalog[0]
 
 	// Before the earliest retained commit.
@@ -4989,7 +4988,7 @@ func (e *Engine) ResolveTimestamp(t time.Time) (uint64, time.Time, error) {
 			}
 		}
 	}
-	if target < first.Timestamp {
+	if t.Before(time.Unix(0, first.Timestamp)) {
 		return 0, time.Time{}, fmt.Errorf("%w: requested %s, oldest retained %s",
 			ErrRetentionExpired, t.UTC().Format(time.RFC3339Nano),
 			time.Unix(0, first.Timestamp).UTC().Format(time.RFC3339Nano))
@@ -4999,7 +4998,7 @@ func (e *Engine) ResolveTimestamp(t time.Time) (uint64, time.Time, error) {
 	lo, hi := 0, len(e.commitCatalog)-1
 	for lo < hi {
 		mid := (lo + hi + 1) / 2
-		if e.commitCatalog[mid].Timestamp <= target {
+		if !t.Before(time.Unix(0, e.commitCatalog[mid].Timestamp)) {
 			lo = mid
 		} else {
 			hi = mid - 1

@@ -65,7 +65,7 @@ func TestTemporalAnalytics(t *testing.T) {
 		v, _ := scalarNumber(r.Metadata["pagerank"])
 		sum += v
 	}
-	if math.Abs(sum-1) > 1e-10 {
+	if math.IsNaN(sum) || math.Abs(sum-1) > 1e-10 {
 		t.Fatal(sum)
 	}
 }

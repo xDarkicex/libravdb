@@ -142,6 +142,10 @@ func (db *Database) temporalRangeRows(ctx context.Context, src []byte, doc *pars
 	}
 	rows := make([]virtualSQLRow, 0)
 	vectorColumn := db.vectorColumnName(collection)
+	switch strings.ToLower(vectorColumn) {
+	case "id", "version", "ordinal", "begin_lsn", "end_lsn", "version_start", "version_end":
+		return nil, fmt.Errorf("vector column %q conflicts with a reserved VERSIONS field", vectorColumn)
+	}
 	err = reader.ListVersionsBetween(collection, startSnap.LSN, endSnap.LSN, func(version *storage.TemporalVersion) bool {
 		if err := ctx.Err(); err != nil {
 			return false

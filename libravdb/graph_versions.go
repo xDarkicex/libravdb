@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 
 	"github.com/xDarkicex/lexer/parser"
@@ -143,7 +144,12 @@ func (db *Database) readGraphHistory(ctx context.Context, h sqlparse.GraphHistor
 		if page.StartLSN > first {
 			return nil, fmt.Errorf("graph range precedes available change history")
 		}
-		for _, lsn := range page.Rows.CommitLSNs {
+		commits := page.Rows.CommitLSNs
+		if len(page.EmptyCommitLSNs) > 0 {
+			commits = append(slices.Clone(commits), page.EmptyCommitLSNs...)
+			slices.Sort(commits)
+		}
+		for _, lsn := range commits {
 			if lsn > last {
 				break
 			}
@@ -155,7 +161,7 @@ func (db *Database) readGraphHistory(ctx context.Context, h sqlparse.GraphHistor
 			}
 			seen = lsn
 		}
-		if !page.More || len(page.Rows.CommitLSNs) > 0 && page.Rows.CommitLSNs[len(page.Rows.CommitLSNs)-1] >= last {
+		if !page.More || len(commits) > 0 && commits[len(commits)-1] >= last {
 			break
 		}
 		cursor = page.Next
@@ -170,6 +176,7 @@ func (db *Database) readGraphHistory(ctx context.Context, h sqlparse.GraphHistor
 
 type graphHistoryKey struct{}
 type graphHistoryRows map[*parser.SelectStmt][]virtualSQLRow
+type historyColumnsKey struct{}
 
 // Materialize histories before the outer reader opens its point epoch.
 // Each range has its own retained bounds and shares the statement budget.
@@ -194,6 +201,7 @@ func (db *Database) executeGraphHistory(ctx context.Context, src []byte, histori
 	}
 	stmt := &doc.SelectStmts[root]
 	materialized := make(graphHistoryRows, len(histories))
+	schemas := make(map[string][]string, len(histories))
 	for _, h := range histories {
 		if h.CTE < 0 || h.CTE >= int(stmt.CTEsCount) {
 			return nil, fmt.Errorf("invalid graph history source")
@@ -211,8 +219,10 @@ func (db *Database) executeGraphHistory(ctx context.Context, src []byte, histori
 			rows[i] = virtualSQLRow{ID: row.ID, Values: row.Metadata}
 		}
 		materialized[&doc.SelectStmts[cte.Body.ID]] = rows
+		schemas[virtualCTEName(sourceSpan(src, cte.NameStart, cte.NameEnd))] = res.Columns
 	}
 	ctx = context.WithValue(ctx, graphHistoryKey{}, materialized)
+	ctx = context.WithValue(ctx, historyColumnsKey{}, schemas)
 	return db.executeMixedWithBudget(ctx, src, doc, stmt, params, legacy, config, &work)
 }
 

@@ -58,7 +58,19 @@ func TestOrderedGraphEvents(t *testing.T) {
 	check("WITH periods AS ("+strings.Replace(historyLinks, "CHANGES", "INTERVALS", 1)+"), events AS ("+historyLinks+`)
  SELECT p.src AS origin,e.dst AS next_id FROM periods p JOIN events e ON p.dst=e.src
  WHERE p.valid_until_lsn < e.snapshot_lsn AND e.change_kind='added'`, "d:b")
-	check(strings.Replace(historyLinks, "LSN $lo AND $hi", "TIMESTAMP $start AND $end", 1), events...)
+	// Timestamp lookup selects the last commit in a tie.
+	resolved, err := db.SnapshotAt(t.Context(), first.Timestamp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resolved.Close()
+	skip := 0
+	for _, lsn := range []uint64{appeared, disappeared, last} {
+		if lsn <= resolved.LSN {
+			skip++
+		}
+	}
+	check(strings.Replace(historyLinks, "LSN $lo AND $hi", "TIMESTAMP $start AND $end", 1), events[skip:]...)
 	check("WITH events AS ("+historyLinks+`)
  SELECT e.src AS origin,e.dst AS via,f.dst AS destination,e.snapshot_lsn AS sent,f.snapshot_lsn AS received
  FROM events e JOIN events f ON e.dst=f.src

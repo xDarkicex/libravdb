@@ -7,8 +7,6 @@ import (
 	"math"
 	"sort"
 	"time"
-
-	"github.com/xDarkicex/libravdb/internal/util"
 )
 
 // A time axis uses either integer ticks (including commit LSNs) or instants.
@@ -169,7 +167,7 @@ func walkTemporalEvents(ctx context.Context, rows []virtualSQLRow, origin string
 	if lineage {
 		from, to = "cause_id", "event_id"
 	}
-	seen := make(map[string]bool)
+	parents := make(map[string]string)
 	for _, r := range rows {
 		if err := budget.charge(ctx, 1); err != nil {
 			return nil, err
@@ -186,10 +184,10 @@ func walkTemporalEvents(ctx context.Context, rows []virtualSQLRow, origin string
 		}
 		e := temporalEvent{row: r, dst: dst}
 		if lineage {
-			if seen[dst] {
+			if _, exists := parents[dst]; exists {
 				return nil, fmt.Errorf("duplicate event_id %q", dst)
 			}
-			seen[dst] = true
+			parents[dst] = src
 			e.trace, _ = r.lookup("", "provenance")
 			if v == nil || v == "" {
 				continue
@@ -207,7 +205,7 @@ func walkTemporalEvents(ctx context.Context, rows []virtualSQLRow, origin string
 			e.trace = instant
 			if v, exists := r.lookup("", "embedding"); exists && v != nil {
 				e.embedding = vectorOperand(v)
-				if len(e.embedding) == 0 {
+				if !finiteVector(e.embedding) {
 					return nil, fmt.Errorf("invalid event embedding")
 				}
 			}
@@ -217,7 +215,22 @@ func walkTemporalEvents(ctx context.Context, rows []virtualSQLRow, origin string
 		}
 		adjacency[src] = append(adjacency[src], e)
 	}
-	if !lineage {
+	if lineage {
+		// Each event has one parent. A reachable cycle must include the
+		// origin, even when the output depth stops before its closing edge.
+		for id := parents[origin]; id != ""; {
+			if err := budget.charge(ctx, 1); err != nil {
+				return nil, err
+			}
+			if id == origin {
+				return nil, fmt.Errorf("cycle in causal lineage at %q", origin)
+			}
+			// A cycle upstream of the origin is not reachable from it.
+			parent := parents[id]
+			delete(parents, id)
+			id = parent
+		}
+	} else {
 		for _, edges := range adjacency {
 			sort.SliceStable(edges, func(i, j int) bool { return edges[i].tick < edges[j].tick })
 		}
@@ -243,9 +256,7 @@ func walkTemporalEvents(ctx context.Context, rows []virtualSQLRow, origin string
 			if err := budget.charge(ctx, len(p.ids)+1); err != nil {
 				return nil, err
 			}
-			if lineage && e.dst == origin {
-				return nil, fmt.Errorf("cycle in causal lineage at %q", origin)
-			}
+
 			ids := make([]string, len(p.ids)+1)
 			copy(ids, p.ids)
 			ids[len(p.ids)] = e.dst
@@ -258,12 +269,18 @@ func walkTemporalEvents(ctx context.Context, rows []virtualSQLRow, origin string
 			copy(trace, p.trace)
 			trace[len(p.trace)] = e.trace
 			next := path{ids: ids, last: e.tick, trace: trace, previous: e.embedding, drift: p.drift, missing: p.missing || e.embedding == nil}
+			if !lineage {
+				values["vector_drift"] = nil
+			}
 			if !lineage && !next.missing {
 				if p.previous != nil {
 					if len(p.previous) != len(e.embedding) {
 						return nil, fmt.Errorf("event vector dimension mismatch")
 					}
-					next.drift += float64(util.L2Distance_func(p.previous, e.embedding))
+					for j, x := range p.previous {
+						d := float64(x) - float64(e.embedding[j])
+						next.drift += d * d
+					}
 				}
 				values["vector_drift"] = next.drift
 			}

@@ -888,7 +888,7 @@ func (db *Database) evaluateVirtualSelectRows(ctx context.Context, src []byte, d
 		filtered = append(filtered, row)
 	}
 
-	if orderByBoundScore(doc, stmt) {
+	if orderByBoundScore(doc, stmt) && !virtualSelectHasWindow(doc, stmt) {
 		filtered, err = applyGroupedCypherOrderTerms(ctx, src, doc, boundOrderTerms(src, doc, stmt), filtered, params, legacy, db)
 		if err != nil {
 			return nil, nil, err
@@ -1585,6 +1585,11 @@ func (db *Database) projectVirtualRows(ctx context.Context, src []byte, doc *par
 				rows[0].forEachVisibleVirtualValue(func(key string, _ interface{}) {
 					columns = append(columns, key)
 				})
+				sort.Strings(columns)
+			} else if stmt.FromTable.Kind == parser.NodeKindTableExpr {
+				schemas, _ := ctx.Value(historyColumnsKey{}).(map[string][]string)
+				table := doc.TableExprs[stmt.FromTable.ID]
+				columns = append(columns, schemas[virtualCTEName(sourceSpan(src, table.Start, table.End))]...)
 				sort.Strings(columns)
 			}
 			continue
@@ -3381,7 +3386,7 @@ func (db *Database) virtualExprValue(ctx context.Context, src []byte, doc *parse
 		}
 		queryValue, ok, err := db.virtualExprValue(ctx, src, doc, vf.VectorB, row, params, legacy)
 		if err != nil || !ok || queryValue == nil {
-			return nil, false, err
+			return nil, ok, err
 		}
 		query := vectorOperand(queryValue)
 		if len(stored) == 0 || len(query) == 0 || len(stored) != len(query) {
