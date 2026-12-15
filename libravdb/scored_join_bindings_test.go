@@ -172,6 +172,16 @@ WHERE s.tenant = n.tenant GROUP BY n.id ORDER BY note`
 			check(rows, err, []string{"b:1", "d:2"})
 			rows, err = db.QueryAtLSN(t.Context(), snap.LSN, query, nil, nil)
 			check(rows, err, []string{"b:1", "d:1"})
+
+			// Only d has two distinct same-tenant sources after the new edge.
+			const distinct = `SELECT n.id AS note, COUNT(DISTINCT s.id) AS links
+FROM docs s JOIN MATCH (s)-[:STAGE5_LINK]->(n)
+WHERE n.tenant = s.tenant GROUP BY n.id
+HAVING COUNT(DISTINCT s.id) > 1 ORDER BY note`
+			rows, err = db.Query(t.Context(), distinct)
+			check(rows, err, []string{"d:2"})
+			rows, err = db.QueryAtLSN(t.Context(), snap.LSN, distinct, nil, nil)
+			check(rows, err, nil)
 		})
 	}
 }
