@@ -14,6 +14,11 @@ on:
         description: 'Release version (e.g., v1.2.0)'
         required: true
         type: string
+      build_only:
+        description: 'Build and test without publishing packages'
+        required: false
+        default: false
+        type: boolean
 
 jobs:
   build-core-binaries:
@@ -52,6 +57,7 @@ jobs:
           cache: true
 
       - name: Resolve published lexer module
+        shell: bash
         run: go mod edit -dropreplace=github.com/xDarkicex/lexer
 
       - name: Compile CGO Library
@@ -108,7 +114,7 @@ jobs:
           name: python-sdk
           path: sdk/python/dist/*
       - name: Publish Python Package
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' && !inputs.build_only
         env:
           TWINE_USERNAME: __token__
           TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
@@ -117,7 +123,7 @@ jobs:
           python -m twine upload sdk/python/dist/*
 
   publish-sdks:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && !inputs.build_only
     name: Publish Language SDKs
     needs: build-core-binaries
     runs-on: ubuntu-latest
