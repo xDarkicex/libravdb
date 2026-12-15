@@ -21,11 +21,10 @@ type EdgeTableHeader struct {
 	PropertyRoot uint32 // Root of the node-owned edge-property byte chain
 	Generation   uint32 // MVCC version counter
 	PageSlot     uint32 // The ID registered in PageRegistry
-	Count        uint16 // Total edge count (inline + overflow)
-	InlineCap    uint16 // Always 8 for inline-first-8 layout
+	Count        uint32 // Total across the entire chain, not just this page
 	HyalineSlot  uint16 // Shard index for Hyaline SMR
 	LayoutTag    uint8  // Layout version tag (0 for backwards compat, 1=V1, 2=V2, 3=properties)
-	_            uint8  // Padding to 32 bytes
+	InlineCap    uint8  // Always 8; keep the header at 32 bytes
 }
 
 const (

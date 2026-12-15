@@ -14,9 +14,19 @@ import (
 	"github.com/xDarkicex/memory"
 )
 
+// Wide counts use two previously reserved bytes of each 16-byte node
+// record. Mark only segments that need them so older readers fail closed.
+const wideCountSegmentVersion uint32 = 3
 const SegmentVersion uint32 = 2
 const LegacySegmentVersion uint32 = 1
 const SegmentHeaderSize = 32
+
+func segmentDegree(version uint32, node []byte) uint32 {
+	if version == wideCountSegmentVersion {
+		return binary.LittleEndian.Uint32(node[8:12])
+	}
+	return uint32(binary.LittleEndian.Uint16(node[8:10]))
+}
 
 // SegmentHeader represents the 32-byte header of a segment file.
 type SegmentHeader struct {
@@ -102,15 +112,18 @@ func (g *graphStore) FlushToSegment(path string) error {
 			return err
 		}
 
-		if len(edges) > 65535 {
-			return fmt.Errorf("node %d has %d edges, exceeding uint16 limit for segment serialization", nodeID, len(edges))
+		if uint64(len(edges)) > math.MaxUint32 {
+			return fmt.Errorf("node %d has %d edges, exceeding uint32 limit for segment serialization", nodeID, len(edges))
 		}
 
+		if len(edges) > math.MaxUint16 {
+			header.Version = wideCountSegmentVersion
+		}
 		totalEdges += uint64(len(edges))
 
 		buf := make([]byte, 16)
 		binary.LittleEndian.PutUint64(buf[0:8], nodeID)
-		binary.LittleEndian.PutUint16(buf[8:10], uint16(len(edges)))
+		binary.LittleEndian.PutUint32(buf[8:12], uint32(len(edges)))
 
 		if _, err = f.Write(buf); err != nil {
 			return err
@@ -209,7 +222,7 @@ func (g *graphStore) LoadFromSegment(path string) (retErr error) {
 		return err
 	}
 
-	if header.Version != LegacySegmentVersion && header.Version != SegmentVersion {
+	if header.Version < LegacySegmentVersion || header.Version > wideCountSegmentVersion {
 		return fmt.Errorf("unsupported segment version: %d", header.Version)
 	}
 
@@ -283,7 +296,7 @@ func (g *graphStore) LoadFromSegment(path string) (retErr error) {
 		}
 
 		nodeID := binary.LittleEndian.Uint64(data[offset : offset+8])
-		edgeCount := binary.LittleEndian.Uint16(data[offset+8 : offset+10])
+		edgeCount := segmentDegree(header.Version, data[offset:offset+16])
 		offset += 16
 
 		if header.Version == LegacySegmentVersion {
@@ -310,7 +323,7 @@ func (g *graphStore) LoadFromSegment(path string) (retErr error) {
 			continue
 		}
 
-		for j := 0; j < int(edgeCount); j++ {
+		for j := uint32(0); j < edgeCount; j++ {
 			if offset+20 > len(data) {
 				return fmt.Errorf("unexpected EOF reading edge record")
 			}

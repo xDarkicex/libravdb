@@ -43,7 +43,7 @@ func CompactSegment(inPath, outPath string) (retErr error) {
 	if err != nil {
 		return err
 	}
-	if header.Version != LegacySegmentVersion && header.Version != SegmentVersion {
+	if header.Version < LegacySegmentVersion || header.Version > wideCountSegmentVersion {
 		return fmt.Errorf("unsupported segment version: %d", header.Version)
 	}
 
@@ -117,7 +117,7 @@ func CompactSegment(inPath, outPath string) (retErr error) {
 
 	manifestBytes := manifest.Serialize()
 	outHeader := &SegmentHeader{
-		Version:        SegmentVersion,
+		Version:        max(header.Version, SegmentVersion),
 		NodeCount:      header.NodeCount,
 		EdgeCount:      header.EdgeCount,
 		ManifestOffset: SegmentHeaderSize,
@@ -146,7 +146,7 @@ func CompactSegment(inPath, outPath string) (retErr error) {
 		}
 
 		nodeBytes := data[offset : offset+16]
-		edgeCount := binary.LittleEndian.Uint16(nodeBytes[8:10])
+		edgeCount := segmentDegree(header.Version, nodeBytes)
 		offset += 16
 
 		if _, err = fOut.Write(nodeBytes); err != nil {
@@ -155,7 +155,7 @@ func CompactSegment(inPath, outPath string) (retErr error) {
 		crc.Write(nodeBytes)
 		writtenNodes++
 
-		for i := 0; i < int(edgeCount); i++ {
+		for i := uint32(0); i < edgeCount; i++ {
 			var fixed [20]byte
 			if header.Version == LegacySegmentVersion {
 				if offset+16 > dataEnd {

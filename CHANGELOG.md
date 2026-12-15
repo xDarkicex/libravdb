@@ -2,6 +2,14 @@
 
 All releases follow [Go module versioning](https://go.dev/doc/modules/version-numbers). The Go module path is `github.com/xDarkicex/libravdb` (major version 1). Human release numbers are mapped to Go module versions below.
 
+## 1.6.42 - 2026-12-14
+
+### High degree graph adjacency
+
+- Widen per-node adjacency counts to 32 bits so nodes can retain more than 65,535 edges without counter wraparound or overwriting earlier edges.
+- Extend graph segment serialization and compaction to preserve wide counts while continuing to read existing segment formats.
+- Add regression coverage for reused native edge buffers and edge scratch reset.
+
 ## 1.6.41 - 2026-12-14
 
 ### Cross-table SQL JOIN MATCH

@@ -160,21 +160,33 @@ def test_packed_edge_ownership(tmp_path):
         db.query("CREATE GRAPH TABLE points (id TEXT PRIMARY KEY)")
         db.query("INSERT INTO points (id) VALUES ('a'), ('b')")
         db.query("CREATE EDGE TYPE IF NOT EXISTS PACKED_EDGE")
-        with db.begin_epoch() as ep:
-            cells = [b"points", b"a", b"PACKED_EDGE", b"points", b"b", b'{"note":"owned"}']
-            buffers = [ctypes.create_string_buffer(cell) for cell in cells]
+        db.query("CREATE EDGE TYPE IF NOT EXISTS PACKED_NEXT")
+        buffers = [ctypes.create_string_buffer(64) for _ in range(6)]
+
+        def stage(ep, src, kind, dst, props):
+            cells = [b"points", src, kind, b"points", dst, props]
+            for buf, cell in zip(buffers, cells):
+                buf.value = cell
             columns = [
-                _EdgeColumn(None, 1, ctypes.cast(buf, ctypes.c_char_p), len(buf))
-                for buf in buffers
+                _EdgeColumn(None, 1, ctypes.cast(buf, ctypes.c_char_p), len(cell) + 1)
+                for buf, cell in zip(buffers, cells)
             ]
             result = _lib.DatabaseSessionAddGraphEdges(ep._session_id, *columns)
-            if result:
-                raise AssertionError(_from_c_string(result))
             for buf in buffers:
                 ctypes.memset(buf, 0x58, len(buf))
+            return _from_c_string(result) if result else None
+
+        with db.begin_epoch() as ep:
+            assert stage(ep, b"a", b"PACKED_EDGE", b"b", b'{"note":"owned"}') is None
+            assert stage(ep, b"b", b"PACKED_NEXT", b"a", b"[]")
+            assert stage(ep, b"b", b"PACKED_NEXT", b"a", b'{"note":"second"}') is None
         rows = db.query(
             "MATCH (a:points)-[e:PACKED_EDGE]->(b:points) RETURN b.id AS dst, e.note AS note"
         )["results"]
         assert [(r["metadata"]["dst"], r["metadata"]["note"]) for r in rows] == [("b", "owned")]
+        rows = db.query(
+            "MATCH (a:points)-[e:PACKED_NEXT]->(b:points) RETURN b.id AS dst, e.note AS note"
+        )["results"]
+        assert [(r["metadata"]["dst"], r["metadata"]["note"]) for r in rows] == [("a", "second")]
     finally:
         db.close()

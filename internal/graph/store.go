@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand"
 	"runtime"
 	"slices"
@@ -960,6 +961,10 @@ func (g *graphStore) appendPagedEdge(nodeID uint64, edge Edge, properties []byte
 		}
 
 		totalCount := page.Header.Count
+		if totalCount == math.MaxUint32 {
+			unlockPage(&page.Header.Mutex)
+			return fmt.Errorf("node %d exceeds the graph edge count limit", nodeID)
+		}
 		if len(properties) > 0 {
 			ref, err := g.appendPropertyBytes(page, properties, pool, int(shard))
 			if err != nil {
@@ -1076,7 +1081,7 @@ func (g *graphStore) removePagedEdge(nodeID uint64, targetToRemove uint64, kindT
 			if inlineLimit > 8 {
 				inlineLimit = 8
 			}
-			for i := uint16(0); i < inlineLimit; i++ {
+			for i := uint32(0); i < inlineLimit; i++ {
 				edge := &currPage.Inline[i]
 				if targetEdgePtr == nil && edge.Target == targetToRemove && edge.GetKind() == kindToRemove {
 					targetEdgePtr = edge
@@ -1090,7 +1095,7 @@ func (g *graphStore) removePagedEdge(nodeID uint64, targetToRemove uint64, kindT
 			if pageCount > EdgePageInlineCapacity {
 				extraCount := pageCount - EdgePageInlineCapacity
 				extra := unsafe.Slice((*Edge)(unsafe.Pointer(&currPage.Padding[0])), EdgePageOverflowCapacity)
-				for i := uint16(0); i < extraCount; i++ {
+				for i := uint32(0); i < extraCount; i++ {
 					edge := &extra[i]
 					if targetEdgePtr == nil && edge.Target == targetToRemove && edge.GetKind() == kindToRemove {
 						targetEdgePtr = edge

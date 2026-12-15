@@ -304,7 +304,7 @@ func (g *graphStore) enumerateTargets(page *EdgeTablePage, band int, step int, b
 		}
 
 		if pageCount <= EdgePageInlineCapacity {
-			for i := uint16(0); i < pageCount; i++ {
+			for i := uint32(0); i < pageCount; i++ {
 				if !g.matchesTraversalEdge(currPage.Inline[i], onlyUndirected, filterActive, kindFilter, weightFilter, predicate, propertyDecoder) {
 					continue
 				}
@@ -317,7 +317,7 @@ func (g *graphStore) enumerateTargets(page *EdgeTablePage, band int, step int, b
 				}
 			}
 		} else {
-			for i := uint16(0); i < EdgePageInlineCapacity; i++ {
+			for i := uint32(0); i < EdgePageInlineCapacity; i++ {
 				if !g.matchesTraversalEdge(currPage.Inline[i], onlyUndirected, filterActive, kindFilter, weightFilter, predicate, propertyDecoder) {
 					continue
 				}
@@ -331,7 +331,7 @@ func (g *graphStore) enumerateTargets(page *EdgeTablePage, band int, step int, b
 			}
 			extra := unsafe.Slice((*Edge)(unsafe.Pointer(&currPage.Padding[0])), EdgePageOverflowCapacity)
 			extraCount := pageCount - EdgePageInlineCapacity
-			for i := uint16(0); i < extraCount; i++ {
+			for i := uint32(0); i < extraCount; i++ {
 				if !g.matchesTraversalEdge(extra[i], onlyUndirected, filterActive, kindFilter, weightFilter, predicate, propertyDecoder) {
 					continue
 				}

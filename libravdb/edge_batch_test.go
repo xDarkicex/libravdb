@@ -107,12 +107,15 @@ func TestNativeGraphEdgesScratch(t *testing.T) {
 		t.Fatal("accepted bad properties")
 	}
 	w := &s.epoch.edgeScratch
+	if len(w.nodes) != 0 || len(w.kinds) != 0 || len(w.rows) != 0 {
+		t.Fatal("failed batch retained endpoint, kind or row scratch")
+	}
 	base := &w.rows[:cap(w.rows)][0]
 	b.Properties = nil
 	if err := s.AddGraphEdges(b); err != nil {
 		t.Fatal(err)
 	}
-	if len(w.nodes) != 0 || base != &w.rows[:cap(w.rows)][0] || base.Collection != "" {
+	if len(w.nodes) != 0 || len(w.kinds) != 0 || len(w.rows) != 0 || base != &w.rows[:cap(w.rows)][0] || base.Collection != "" {
 		t.Fatal("scratch retained data or not reused")
 	}
 	b.Kinds = b.Kinds[:1]
