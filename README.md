@@ -9,122 +9,70 @@
 [![Go 1.25.7+](https://img.shields.io/badge/Go-1.25.7%2B-00ADD8)](go.mod)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 
-**LibraVDB is an embedded Go database for relational, vector, graph and temporal queries.**
-Store records, embeddings and relationships in one database file. Use SQL
-and Cypher-style patterns together to filter rows, follow edges and rank
-the results at a specific commit.
+**Relational tables, graph relationships, vector search and history in one file.**
+
+LibraVDB embeds in your Go application. A single SQL query can follow graph
+edges, filter rows and rank matches by similarity. Run it against a past
+commit to see what your application could have returned at that moment.
 
 [Quick start](#quick-start) · [Query cookbook](docs/unified-query-cookbook.md) · [Documentation](docs/README.md) · [Go API](docs/api/go.md) · [Benchmarks](docs/README.md#benchmarks)
 
+![Relational SQL, Cypher graph patterns, vector search, temporal snapshots and causal lineage share one LibraVDB SQL engine and one database file.](assets/unified-query.svg)
+
 ## Quick start
 
-**Which note cited by a manual is closest to a query vector?** The example
-below asks twice, once before a new citation and once after. Both notes
-already exist. Only the relationship changes.
+**Checkout is timing out. Which troubleshooting guide would your app have
+recommended when the incident started? What would it recommend now?**
 
-```mermaid
-flowchart LR
-    guide["Manual · guide"] -->|CITES| intro["Note · intro · 1,0"]
-    guide -.->|CITES added later| faq["Note · faq · 0,1"]
-```
-
-### 1. Choose how to run it
-
-Use **Go 1.25.7 or later**. For this checkout, save the program below as
-`/tmp/libra-demo.go` and run `go run /tmp/libra-demo.go` from the repository
-root. The embedded example needs no database server or embedding service.
-
-For a new project using the latest published module, run these commands
-and save the program as `main.go`. Features on this branch may precede a release.
+Run the [complete Go example](examples/quickstart/main.go) with Go 1.25.7
+or later. It creates a temporary `demo.libravdb` file and removes it on exit.
+You only need Go and Git.
 
 ```sh
-mkdir libra-demo
-cd libra-demo
-go mod init example.com/libra-demo
+git clone https://github.com/xDarkicex/libravdb.git
+cd libravdb
+go run ./examples/quickstart
+```
+
+If you already have the repository, run just the last command from its root.
+
+```text
+At incident start: general-triage (distance 2)
+Now: payment-timeouts (distance 1)
+```
+
+### Why the answer changed
+
+During the incident, the team linked an existing payment timeout guide
+to checkout. The app runs the same query against both versions of the database.
+
+```sql
+SELECT r.id AS runbook, r.embedding <-> $symptoms AS distance
+FROM resources s JOIN MATCH (s)-[:USES]->(r)
+WHERE s.name = 'checkout' AND r.status = 'approved'
+ORDER BY distance, runbook
+LIMIT 1
+```
+
+- **Graph** — `JOIN MATCH` follows the checkout service’s `USES` links to its guides.
+- **Relational** — `WHERE` selects checkout and excludes drafts, including the closest vector match.
+- **Vector** — `<->` measures squared distance from the reported symptoms. The lower score wins.
+- **Temporal** — `db.QueryAtLSN` reads the commit saved before the new link. `db.QueryWithParams` reads the current state.
+
+The demo supplies small vectors by hand so you can reproduce the result
+without an embedding service. In your app, supply embeddings from the
+same model for both the guides and the symptoms.
+
+### Add LibraVDB to a Go project
+
+```sh
 go get github.com/xDarkicex/libravdb/libravdb
 ```
 
-### 2. Create the graph and query both snapshots
-
-The demo creates a temporary database and removes it on exit. It uses
-two-dimensional vectors so you can check the distances by hand.
-
-```go
-package main
-
-import (
-	"context"
-	"fmt"
-	"os"
-	"path/filepath"
-
-	"github.com/xDarkicex/libravdb/libravdb"
-)
-
-func check(err error) {
-	if err != nil {
-		panic(err)
-	}
-}
-
-func main() {
-	ctx := context.Background()
-	dir, err := os.MkdirTemp("", "libra-demo")
-	check(err)
-	defer os.RemoveAll(dir)
-	db, err := libravdb.Open(libravdb.WithStoragePath(filepath.Join(dir, "demo.libravdb")))
-	check(err)
-	defer db.Close()
-
-	exec := func(sql string) {
-		_, err := db.Query(ctx, sql)
-		check(err)
-	}
-	exec("CREATE GRAPH TABLE docs (id TEXT PRIMARY KEY, kind TEXT, vec VECTOR(2))")
-	exec("CREATE EDGE TYPE CITES")
-	exec(`INSERT INTO docs (id, kind, vec) VALUES
-        ('guide', 'manual', '[1,0]'),
-        ('intro', 'note',   '[1,0]'),
-        ('faq',   'note',   '[0,1]')`)
-	exec("INSERT INTO GRAPH_EDGES VALUES ('guide','CITES','intro')")
-	before, err := db.LatestCommitLSN(ctx)
-	check(err)
-	exec("INSERT INTO GRAPH_EDGES VALUES ('guide','CITES','faq')")
-
-	const query = `SELECT m.id AS target, m.vec <=> $q AS distance
-        FROM docs d JOIN MATCH (d)-[:CITES]->(m)
-        WHERE d.kind = 'manual' AND m.kind = 'note'
-        ORDER BY distance, target LIMIT 1`
-	params := libravdb.QueryParams{"q": []float32{0, 1}}
-	past, err := db.QueryAtLSN(ctx, before, query, params, nil)
-	check(err)
-	now, err := db.QueryWithParams(ctx, query, params)
-	check(err)
-	for _, result := range []*libravdb.SearchResults{past, now} {
-		for _, row := range result.Results {
-			fmt.Println(row.Metadata["target"], row.Metadata["distance"])
-		}
-	}
-}
-```
-
-### 3. Check the result
-
-Run `go run .` in the new project, or use the checkout command above.
-
-```text
-intro 1
-faq 0
-```
-
-The first read uses a saved **log sequence number (LSN)** to select the
-earlier commit. Only `intro` is reachable. The current read also sees the
-citation to `faq`. Its vector matches `$q` exactly, so its cosine distance
-(`<=>`) is zero and it ranks first.
-
-Try changing `$q` to `[]float32{1, 0}`. Both reads now return `intro 0`.
-For persistent data, use a stable file path outside the temporary directory
-and run the schema and seed statements only once.
+Import `github.com/xDarkicex/libravdb/libravdb` and open a persistent file
+with `libravdb.Open(libravdb.WithStoragePath("app.libravdb"))`.
+See [your first query](docs/getting-started.md) for a standalone program
+or [the cookbook](docs/unified-query-cookbook.md) for more combinations.
 
 ## Query guide
 

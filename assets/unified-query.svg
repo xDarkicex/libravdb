@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 324" width="1000" height="324" role="img" aria-labelledby="title desc">
+  <title id="title">Five query capabilities, one LibraVDB SQL engine</title>
+  <desc id="desc">Combine relational SQL, Cypher graph patterns, vector distance, temporal snapshots and declared causal lineage in a single statement over one database file.</desc>
+  <defs>
+    <pattern id="grid" width="16" height="16" patternUnits="userSpaceOnUse">
+      <circle cx="8" cy="8" r=".8" fill="#38342b"/>
+    </pattern>
+    <linearGradient id="engine">
+      <stop stop-color="#ffac45"/>
+      <stop offset="1" stop-color="#ff812b"/>
+    </linearGradient>
+    <style>
+      text { text-anchor:middle; font-family:Arial,sans-serif; font-size:20px; font-weight:600; fill:#f6ead5 }
+      .code text { font-family:monospace; font-size:16px; font-weight:normal; fill:#dfbf92 }
+      .lines { stroke:#ff993e; stroke-width:2.3; stroke-linejoin:round; stroke-linecap:round; fill:none }
+    </style>
+  </defs>
+  <rect width="1000" height="324" rx="18" fill="#0d0e0e"/>
+  <rect width="1000" height="324" rx="18" fill="url(#grid)"/>
+  <!-- The five expressions are parts of one statement. -->
+  <g class="lines" transform="translate(0 36)">
+    <g transform="translate(112)">
+      <rect x="-16" y="-13" width="32" height="26" rx="3"/>
+      <path d="M-16-4H16M-16 5H16M-5-4V13"/>
+    </g>
+    <g transform="translate(306)">
+      <path d="M-10 5L-3-6M3-6L10 5M-8 9H8"/>
+      <circle cy="-10" r="5"/><circle cx="-13" cy="9" r="5"/><circle cx="13" cy="9" r="5"/>
+    </g>
+    <g transform="translate(500)">
+      <path d="M-13 12L12-13M2-13H12V-3M-13-11V12H11"/>
+      <circle cx="-5" cy="-7" r="1.5"/><circle cx="8" cy="4" r="1.5"/>
+    </g>
+    <g transform="translate(694)">
+      <path d="M-14-5A15 15 0 1 1-14 5M-14-14V-5H-5M0-8V0L6 4"/>
+    </g>
+    <g transform="translate(888)">
+      <circle cx="-14" r="4"/><circle cx="14" cy="-10" r="4"/><circle cx="14" cy="10" r="4"/>
+      <path d="M-10 0H-3L4-10H10M-3 0L4 10H10"/>
+    </g>
+  </g>
+  <g transform="translate(0 78)">
+    <text x="112">Relational SQL</text>
+    <text x="306">Cypher graph</text>
+    <text x="500">Vector search</text>
+    <text x="694">Temporal</text>
+    <text x="888">Causal lineage</text>
+  </g>
+  <g class="code" transform="translate(0 105)">
+    <text x="112">SELECT · JOIN</text>
+    <text x="306">MATCH</text>
+    <text x="500">VECTOR_DISTANCE</text>
+    <text x="694">AS OF LSN</text>
+    <text x="888">CAUSAL_LINEAGE</text>
+  </g>
+  <g class="lines" stroke-width="2">
+    <path d="M112 124V134Q112 146 124 146H876Q888 146 888 134V124M306 124V146M694 124V146M500 124V167"/>
+    <path d="M494 161L500 167L506 161M500 226V249M494 243L500 249L506 243"/>
+  </g>
+  <rect x="294" y="174" width="412" height="52" rx="9" fill="url(#engine)"/>
+  <text x="500" y="208" style="fill:#201207;font-size:24px">LibraVDB SQL engine</text>
+  <rect x="294" y="256" width="412" height="50" rx="9" fill="#191814" stroke="#967853"/>
+  <g class="lines" transform="translate(323 281)">
+    <path d="M-9-12H3L10-5V12H-9ZM3-12V-5H10M-4 1H5M-4 6H3"/>
+  </g>
+  <text x="392" y="288">One file</text>
+  <path d="M453 269V293" stroke="#826849"/>
+  <text x="576" y="287" style="font:18px monospace;fill:#ffb065">app.libravdb</text>
+</svg>
