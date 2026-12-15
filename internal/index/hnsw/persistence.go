@@ -492,9 +492,8 @@ func (h *Index) readNodes(ctx context.Context, reader io.Reader) error {
 		return err
 	}
 
-	// Initialize nodes slice
-	// h.nodes = newSegmentedNodeArray() handled
-
+	// Reuse scratch space for the marker, ordinal, ID length and short IDs.
+	var scratch [64]byte
 	// Put copies each vector into the index-owned store before reuse.
 	vector := make([]float32, h.config.Dimension)
 	// Read nodes
@@ -507,31 +506,25 @@ func (h *Index) readNodes(ctx context.Context, reader io.Reader) error {
 			}
 		}
 
-		// Read node marker
-		var marker uint8
-		if err := binary.Read(reader, binary.LittleEndian, &marker); err != nil {
+		if _, err := io.ReadFull(reader, scratch[:1]); err != nil {
 			return err
 		}
-
-		if marker == 0 {
-			// Nil node
-			// nil removed
+		if scratch[0] == 0 {
 			continue
 		}
-
-		var ordinal uint32
-		if err := readUint32(&ordinal); err != nil {
+		if _, err := io.ReadFull(reader, scratch[:8]); err != nil {
 			return err
 		}
-
-		var idLen uint32
-		if err := readUint32(&idLen); err != nil {
-			return err
-		}
+		ordinal := binary.LittleEndian.Uint32(scratch[:4])
+		idLen := binary.LittleEndian.Uint32(scratch[4:8])
 		if idLen == 0 || uint64(idLen) > h.config.idMapKeyBytes() {
 			return fmt.Errorf("invalid ID length %d", idLen)
 		}
-		idBytes := make([]byte, idLen)
+		idBytes := scratch[:]
+		if idLen > uint32(len(idBytes)) {
+			idBytes = make([]byte, idLen)
+		}
+		idBytes = idBytes[:idLen]
 		if _, err := io.ReadFull(reader, idBytes); err != nil {
 			return err
 		}
