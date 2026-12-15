@@ -246,10 +246,7 @@ func (b *Binder) Bind(doc *parser.QueryDoc) error {
 			if !ok {
 				return fmt.Errorf("JOIN MATCH anchor vertex '%s' does not match any FROM alias", string(b.src[v.Alias:v.AliasEnd]))
 			}
-			// Graph vertex aliases name records in the graph relation. Registering
-			// them in the SQL scope lets projections such as doc.title and vector
-			// expressions such as doc.embedding bind to that relation. A future
-			// multi-relation graph catalog can replace this mapping per vertex.
+			// A single-hop endpoint may name a different SQL table.
 			for n := int32(0); n < mp.PathNodesCount; n++ {
 				ref := doc.Nodes[mp.PathNodesStart+n]
 				if ref.Kind == parser.NodeKindEdge {
@@ -267,7 +264,20 @@ func (b *Binder) Bind(doc *parser.QueryDoc) error {
 				}
 				vertex := &doc.Vertexes[ref.ID]
 				if vertex.AliasEnd > vertex.Alias {
-					aliasScope[hashIdentifier(b.src, vertex.Alias, vertex.AliasEnd)] = anchorDef
+					def := anchorDef
+					if n == 2 && mp.PathNodesCount == 3 && vertex.LabelsCount <= 1 {
+						start, end := vertex.LabelStart, vertex.LabelEnd
+						if vertex.LabelsCount == 1 {
+							label := doc.VertexLabels[vertex.LabelsStart]
+							start, end = label.Start, label.End
+						}
+						if end > start {
+							if table, err := b.catalog.GetTable(hashIdentifier(b.src, start, end)); err == nil {
+								def = table
+							}
+						}
+					}
+					aliasScope[hashIdentifier(b.src, vertex.Alias, vertex.AliasEnd)] = def
 				}
 				bindMatchVertexPredicate(doc, ref)
 			}

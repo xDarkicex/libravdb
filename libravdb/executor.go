@@ -6300,6 +6300,14 @@ func (e *Executor) executeGraphJoin(ctx context.Context, plan *optimizer.Physica
 			plan.GraphJoins[i].LeftCollection = col.name
 		}
 	}
+	var targetTable *Collection
+	if graphPlanSupportsSingleHopEdgeProjection(plan) {
+		join := plan.GraphJoins[0]
+		if !join.PredicateMatch && len(join.TerminalLabels) == 1 && !strings.EqualFold(join.TerminalLabel, plan.CollectionName) {
+			// A graph-only label retains the ordinary label filter.
+			targetTable, _ = e.db.GetCollection(join.TerminalLabel)
+		}
+	}
 	// Epoch guard: route JOIN MATCH through epoch-aware path when inside an epoch.
 	if epoch := epochFromContext(ctx); epoch != nil {
 		if graphPlanHasPathProjection(plan) {
@@ -6308,8 +6316,8 @@ func (e *Executor) executeGraphJoin(ctx context.Context, plan *optimizer.Physica
 		if graphPlanHasEdgeProjection(plan) && !graphPlanSupportsSingleHopEdgeProjection(plan) {
 			return nil, fmt.Errorf("edge projections require a single-hop JOIN MATCH")
 		}
-		if len(plan.GraphProjections) > 0 && graphPlanSupportsSingleHopEdgeProjection(plan) {
-			return e.executeProjectedGraphJoinEpoch(ctx, plan, epoch)
+		if targetTable != nil || (len(plan.GraphProjections) > 0 && graphPlanSupportsSingleHopEdgeProjection(plan)) {
+			return e.executeProjectedGraphJoinEpoch(ctx, plan, epoch, targetTable)
 		}
 		if graphJoinsFormCommonNeighbor(plan.GraphJoins) {
 			return e.executeCommonNeighborGraphJoinEpoch(ctx, plan, epoch)
@@ -6331,8 +6339,8 @@ func (e *Executor) executeGraphJoin(ctx context.Context, plan *optimizer.Physica
 	if graphPlanHasEdgeProjection(plan) && !graphPlanSupportsSingleHopEdgeProjection(plan) {
 		return nil, fmt.Errorf("edge projections require a single-hop JOIN MATCH")
 	}
-	if len(plan.GraphProjections) > 0 && graphPlanSupportsSingleHopEdgeProjection(plan) {
-		return e.executeProjectedGraphJoin(ctx, plan)
+	if targetTable != nil || (len(plan.GraphProjections) > 0 && graphPlanSupportsSingleHopEdgeProjection(plan)) {
+		return e.executeProjectedGraphJoin(ctx, plan, targetTable)
 	}
 	if graphJoinsFormCommonNeighbor(plan.GraphJoins) {
 		return e.executeCommonNeighborGraphJoin(ctx, plan)
@@ -8432,7 +8440,49 @@ func (e *Executor) executePathGraphJoinEpoch(ctx context.Context, plan *optimize
 	return out, nil
 }
 
-func (e *Executor) executeProjectedGraphJoin(ctx context.Context, plan *optimizer.PhysicalPlan) (*SearchResults, error) {
+type joinTargetRows struct {
+	name string
+	live *Collection
+	rows map[string]Record
+}
+
+// Use point reads for live cross-table edges. Overlay reads must include
+// staged inserts and hide deleted rows, just like the driving table.
+func projectedJoinTargets(ctx context.Context, left, target *Collection, records []Record, join *optimizer.GraphJoinPlan) (joinTargetRows, error) {
+	out := joinTargetRows{name: left.name}
+	if target != nil {
+		out.name = target.name
+		join.TerminalLabels, join.TerminalLabel = nil, ""
+		if epochFromContext(ctx) == nil && transactionFromContext(ctx) == nil {
+			out.live = target
+			return out, nil
+		}
+		var err error
+		records, err = recordsVisibleInContext(ctx, target)
+		if err != nil {
+			return out, err
+		}
+	}
+	out.rows = make(map[string]Record, len(records))
+	for _, record := range records {
+		out.rows[record.ID] = record
+	}
+	return out, nil
+}
+
+func (r joinTargetRows) lookup(ctx context.Context, id string) (Record, bool, error) {
+	if r.live == nil {
+		row, ok := r.rows[id]
+		return row, ok, nil
+	}
+	row, err := r.live.Get(ctx, id)
+	if errors.Is(err, ErrRecordNotFound) {
+		return Record{}, false, nil
+	}
+	return row, err == nil, err
+}
+
+func (e *Executor) executeProjectedGraphJoin(ctx context.Context, plan *optimizer.PhysicalPlan, targetTable *Collection) (*SearchResults, error) {
 	leftCol, err := e.db.GetCollection(plan.CollectionName)
 	if err != nil {
 		return nil, err
@@ -8448,11 +8498,11 @@ func (e *Executor) executeProjectedGraphJoin(ctx context.Context, plan *optimize
 	if err != nil {
 		return nil, err
 	}
-	recordsByID := make(map[string]Record, len(records))
-	for _, record := range records {
-		recordsByID[record.ID] = record
-	}
 	join := plan.GraphJoins[0]
+	targets, err := projectedJoinTargets(ctx, leftCol, targetTable, records, &join)
+	if err != nil {
+		return nil, err
+	}
 	edgePlan := graphEdgePlanForTraversal(join.GraphEdges[0])
 	sourcePredicates := graphJoinSourcePredicates(plan.Predicates, join, plan.CollectionName)
 	terminalPredicates := graphJoinTerminalPredicates(plan.Predicates, join)
@@ -8481,10 +8531,13 @@ func (e *Executor) executeProjectedGraphJoin(ctx context.Context, plan *optimize
 				continue
 			}
 			collection, targetID, resolveErr := e.db.ResolveNodeID(ctx, view.Edge.Target)
-			if resolveErr != nil || collection != plan.CollectionName {
+			if resolveErr != nil || collection != targets.name {
 				continue
 			}
-			target, ok := recordsByID[targetID]
+			target, ok, err := targets.lookup(ctx, targetID)
+			if err != nil {
+				return nil, err
+			}
 			if !ok || (len(allowedLabels) > 0 && !hasGraphLabel(allowedLabels, view.Edge.Target)) ||
 				(len(terminalPredicates) > 0 && !recordMatchesPredicatesTracked(ctx, target, terminalPredicates)) {
 				continue
@@ -8549,7 +8602,7 @@ func graphLabelsMatch(g Graph, nodeID uint64, labels []string) bool {
 	return true
 }
 
-func (e *Executor) executeProjectedGraphJoinEpoch(ctx context.Context, plan *optimizer.PhysicalPlan, epoch *EpochTx) (*SearchResults, error) {
+func (e *Executor) executeProjectedGraphJoinEpoch(ctx context.Context, plan *optimizer.PhysicalPlan, epoch *EpochTx, targetTable *Collection) (*SearchResults, error) {
 	leftCol, err := e.db.GetCollection(plan.CollectionName)
 	if err != nil {
 		return nil, err
@@ -8569,11 +8622,11 @@ func (e *Executor) executeProjectedGraphJoinEpoch(ctx context.Context, plan *opt
 	if err != nil {
 		return nil, err
 	}
-	recordsByID := make(map[string]Record, len(records))
-	for _, record := range records {
-		recordsByID[record.ID] = record
-	}
 	join := plan.GraphJoins[0]
+	targets, err := projectedJoinTargets(ctx, leftCol, targetTable, records, &join)
+	if err != nil {
+		return nil, err
+	}
 	edgePlan := graphEdgePlanForTraversal(join.GraphEdges[0])
 	sourcePredicates := graphJoinSourcePredicates(plan.Predicates, join, plan.CollectionName)
 	terminalPredicates := graphJoinTerminalPredicates(plan.Predicates, join)
@@ -8603,10 +8656,13 @@ func (e *Executor) executeProjectedGraphJoinEpoch(ctx context.Context, plan *opt
 				continue
 			}
 			collection, targetID, resolveErr := e.resolveNodeIDInContext(ctx, view.Edge.Target)
-			if resolveErr != nil || collection != plan.CollectionName {
+			if resolveErr != nil || collection != targets.name {
 				continue
 			}
-			target, ok := recordsByID[targetID]
+			target, ok, err := targets.lookup(ctx, targetID)
+			if err != nil {
+				return nil, err
+			}
 			if !ok || !hasGraphLabel(allowedLabels, view.Edge.Target) ||
 				(len(terminalPredicates) > 0 && !recordMatchesPredicatesTracked(ctx, target, terminalPredicates)) {
 				continue

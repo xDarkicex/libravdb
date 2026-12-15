@@ -2,6 +2,14 @@
 
 All releases follow [Go module versioning](https://go.dev/doc/modules/version-numbers). The Go module path is `github.com/xDarkicex/libravdb` (major version 1). Human release numbers are mapped to Go module versions below.
 
+## 1.6.41 - 2026-12-14
+
+### Cross-table SQL JOIN MATCH
+
+- Bind a single-hop JOIN MATCH terminal alias to its named graph table schema so projections and predicates can reference target table columns.
+- Resolve cross-table JOIN MATCH targets from the target collection, including epoch-visible rows, while validating graph endpoint ownership.
+- Keep live target lookups point-based instead of scanning the full target table.
+
 ## 1.6.40 - 2026-12-14
 
 ### Batched graph and vector ingestion
