@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/xDarkicex/lexer"
 	"github.com/xDarkicex/lexer/parser"
 	"github.com/xDarkicex/libravdb/internal/catalog"
 	"github.com/xDarkicex/libravdb/internal/optimizer"
@@ -27,9 +28,29 @@ func graphSubquery(doc *parser.QueryDoc, ref parser.NodeRef) (string, parser.Nod
 	return "", parser.NodeRef{}
 }
 
-// A scored JOIN ranks each binding independently. The
-// standalone vector and WHERE MATCH plans retain their indexed fast paths.
-func scoredJoin(doc *parser.QueryDoc, stmt *parser.SelectStmt) bool {
+// The physical graph aggregate pushes source predicates down before the
+// destination is bound. A qualified equality across bindings must instead
+// run on the expanded rows, before GROUP BY counts their multiplicities.
+func groupedGraphEquality(src []byte, doc *parser.QueryDoc, stmt *parser.SelectStmt) bool {
+	if len(stmt.GroupBy) == 0 || stmt.FromTable.Kind != parser.NodeKindTableExpr ||
+		len(stmt.Joins) != 1 || stmt.Joins[0].MatchPath.Kind != parser.NodeKindMatchPath ||
+		stmt.WhereExpr.Kind != parser.NodeKindBinaryExpr {
+		return false
+	}
+	expr := doc.BinaryExprs[stmt.WhereExpr.ID]
+	if lexer.Kind(expr.Operator) != lexer.KindEquals || expr.Left.Kind != parser.NodeKindIdentifier || expr.Right.Kind != parser.NodeKindIdentifier {
+		return false
+	}
+	left, right := doc.Identifiers[expr.Left.ID], doc.Identifiers[expr.Right.ID]
+	return left.QualEnd > left.QualStart && right.QualEnd > right.QualStart &&
+		!strings.EqualFold(sourceSpan(src, left.QualStart, left.QualEnd), sourceSpan(src, right.QualStart, right.QualEnd))
+}
+
+// Single-path joins can use the binding evaluator without enabling grouped Cypher.
+func bindingJoin(src []byte, doc *parser.QueryDoc, stmt *parser.SelectStmt) bool {
+	if groupedGraphEquality(src, doc, stmt) {
+		return true
+	}
 	if stmt.FromTable.Kind != parser.NodeKindTableExpr || len(stmt.Joins) == 0 {
 		return false
 	}
@@ -127,7 +148,7 @@ func (db *Database) executeMixedGraphRead(ctx context.Context, src []byte, doc *
 func (db *Database) executeMixedWithBudget(ctx context.Context, src []byte, doc *parser.QueryDoc, stmt *parser.SelectStmt, params *optimizer.ParameterSet, legacy QueryParams, config *SessionConfig, remaining *int) (*SearchResults, error) {
 	work := db.config.cypherMultiPathWork
 	if work <= 0 {
-		if isMixedGraphRead(doc, stmt) || !scoredJoin(doc, stmt) {
+		if isMixedGraphRead(doc, stmt) || !bindingJoin(src, doc, stmt) {
 			return nil, catalog.ErrMultiPathSourceUnsupported
 		}
 		// As with single-path table MATCH, grouped syntax remains opt-in.

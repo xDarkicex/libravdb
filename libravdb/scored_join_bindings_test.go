@@ -146,3 +146,32 @@ func TestScoredJoinDefault(t *testing.T) {
 		t.Fatal("accepted incompatible vector dimensions")
 	}
 }
+
+func TestGroupedGraphJoinBindings(t *testing.T) {
+	for _, work := range []int{0, 100000} {
+		t.Run(fmt.Sprint(work), func(t *testing.T) {
+			db, snap := seedGraphParityFixture(t, work)
+			mustExecSQL(t, db, "INSERT INTO GRAPH_EDGES VALUES ('a','STAGE5_LINK','d')")
+			const query = `SELECT n.id AS note, COUNT(*) AS links
+FROM docs s JOIN MATCH (s)-[:STAGE5_LINK]->(n)
+WHERE s.tenant = n.tenant GROUP BY n.id ORDER BY note`
+			check := func(rows *SearchResults, err error, want []string) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+				var got []string
+				for _, r := range rows.Results {
+					got = append(got, fmt.Sprintf("%v:%v", r.Metadata["note"], r.Metadata["links"]))
+				}
+				if !slices.Equal(got, want) {
+					t.Fatalf("got %v, want %v", got, want)
+				}
+			}
+			rows, err := db.Query(t.Context(), query)
+			check(rows, err, []string{"b:1", "d:2"})
+			rows, err = db.QueryAtLSN(t.Context(), snap.LSN, query, nil, nil)
+			check(rows, err, []string{"b:1", "d:1"})
+		})
+	}
+}
