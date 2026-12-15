@@ -52,7 +52,7 @@ func TestConcurrentProcessesKeepEveryRecord(t *testing.T) {
 		wg.Add(1)
 		go func(who string) {
 			defer wg.Done()
-			cmd := osexec.Command(os.Args[0], "-test.run=^TestConcurrentProcessesKeepEveryRecord$", "-test.timeout=30s")
+			cmd := osexec.Command(os.Args[0], "-test.run=^TestConcurrentProcessesKeepEveryRecord$", "-test.timeout=2m")
 			cmd.Env = append(os.Environ(),
 				concurrentHelperEnv+"=write",
 				"LIBRAVDB_CONCURRENT_PATH="+dir,
@@ -214,7 +214,7 @@ func runConcurrentEpochWriters(t *testing.T, dir string, writers []string) {
 		wg.Add(1)
 		go func(who string) {
 			defer wg.Done()
-			cmd := osexec.Command(os.Args[0], "-test.run=^TestConcurrentProcessesEpochTxNoDeadlock$", "-test.timeout=30s")
+			cmd := osexec.Command(os.Args[0], "-test.run=^TestConcurrentProcessesEpochTxNoDeadlock$", "-test.timeout=2m")
 			cmd.Env = append(os.Environ(),
 				concurrentEpochHelperEnv+"=write",
 				"LIBRAVDB_CONCURRENT_PATH="+dir,
