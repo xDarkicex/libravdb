@@ -110,6 +110,11 @@ func Migrate(ctx context.Context, path string) error {
 		return fmt.Errorf("failed to close v2 database: %w", err)
 	}
 
+	// Windows cannot rename the original while the v1 reader holds it open.
+	if err := v1Engine.Close(); err != nil {
+		return fmt.Errorf("close v1 database before backup: %w", err)
+	}
+
 	// Three-step atomic swap so an interrupted migration is resumable:
 	// 1. migrating → staged (mark ready)
 	// 2. path → backup (preserve original)

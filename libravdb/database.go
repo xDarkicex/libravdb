@@ -131,8 +131,11 @@ func Open(opts ...Option) (*Database, error) {
 			config.MaxWriteQueueDepth = config.AsyncIndexQueueDepth
 		}
 	}
-	if err := recoverMigrate(config.StoragePath); err != nil {
-		return nil, fmt.Errorf("recover interrupted migration: %w", err)
+	// Ephemeral databases get a fresh path inside singlefile.New.
+	if !strings.HasPrefix(config.StoragePath, ":memory:") {
+		if err := recoverMigrate(config.StoragePath); err != nil {
+			return nil, fmt.Errorf("recover interrupted migration: %w", err)
+		}
 	}
 
 	// Create the index persistence bridge so persisted indexes can be

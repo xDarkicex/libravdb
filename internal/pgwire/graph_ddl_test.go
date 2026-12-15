@@ -245,18 +245,19 @@ func TestPGWireSQLCommonNeighborJoinMatch(t *testing.T) {
 		t.Fatalf("EXPLAIN ANALYZE graph over pgwire: %v", err)
 	}
 	var explain struct {
-		Strategy            string `json:"strategy"`
-		ActualRows          int    `json:"actual_rows"`
-		GraphExpansions     int    `json:"graph_expansions"`
-		PredicateRejections int    `json:"predicate_rejections"`
-		IndexHits           int    `json:"index_hits"`
-		ExecutionTimeNS     int    `json:"execution_time_ns"`
-		PlanReused          bool   `json:"plan_reused"`
+		Strategy            string  `json:"strategy"`
+		ActualRows          int     `json:"actual_rows"`
+		GraphExpansions     int     `json:"graph_expansions"`
+		PredicateRejections int     `json:"predicate_rejections"`
+		IndexHits           int     `json:"index_hits"`
+		ExecutionTimeNS     *uint64 `json:"execution_time_ns"`
+		PlanReused          bool    `json:"plan_reused"`
 	}
 	if err := apexjson.Unmarshal(explainJSON, &explain); err != nil {
 		t.Fatalf("decode EXPLAIN ANALYZE JSON %q: %v", explainJSON, err)
 	}
-	if explain.Strategy != "graph_join_match" || explain.ActualRows != 2 || explain.GraphExpansions == 0 || explain.ExecutionTimeNS == 0 {
+	// Require the timing field even when execution took less than one clock tick.
+	if explain.Strategy != "graph_join_match" || explain.ActualRows != 2 || explain.GraphExpansions == 0 || explain.ExecutionTimeNS == nil {
 		t.Fatalf("EXPLAIN ANALYZE payload=%s", explainJSON)
 	}
 }

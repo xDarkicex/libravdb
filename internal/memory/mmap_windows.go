@@ -291,6 +291,9 @@ func NewMemoryMapManager(basePath string) *MemoryMapManager {
 
 // CreateMapping creates a new memory mapping
 func (m *MemoryMapManager) CreateMapping(name string, size int64, readOnly bool) (*MemoryMap, error) {
+	if err := validateMappingName(name); err != nil {
+		return nil, err
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
