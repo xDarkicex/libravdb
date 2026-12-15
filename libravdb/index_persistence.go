@@ -114,12 +114,23 @@ func (b *indexPersistenceBridge) DeserializeIndex(collectionName string, indexBy
 			WithRecoveryVectors(func(func(string) []float32) error) error
 		})
 		dest, canRestore := idx.(interface {
-			RestoreWithVectors(context.Context, []byte, func(string) []float32) error
+			RestoreWithVectors(context.Context, []byte, func(string, []float32) ([]float32, error)) error
 		})
 		if canShare && canRestore {
 			restore = func(ctx context.Context, data []byte) error {
 				return source.WithRecoveryVectors(func(lookup func(string) []float32) error {
-					return dest.RestoreWithVectors(ctx, data, lookup)
+					if lookup == nil {
+						return idx.DeserializeFromBytes(ctx, data)
+					}
+					// A checksum and node count do not prove the graph represents
+					// these records. Check the same normalization used for inserts.
+					return dest.RestoreWithVectors(ctx, data, func(id string, indexed []float32) ([]float32, error) {
+						raw := lookup(id)
+						if !matchesIndexVector(DistanceMetric(config.Metric), raw, indexed) {
+							return nil, fmt.Errorf("HNSW snapshot disagrees with record %q", id)
+						}
+						return raw, nil
+					})
 				})
 			}
 		}

@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"hash/crc32"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/xDarkicex/libravdb/internal/index"
@@ -15,8 +16,8 @@ import (
 
 type snapshotProbe struct {
 	*indexPersistenceBridge
-	corrupt, stale     bool
-	attempted, rebuilt int
+	corrupt, stale, wrongVector bool
+	attempted, rebuilt          int
 }
 
 func (p *snapshotProbe) DeserializeIndex(name string, data []byte, c *storage.CollectionConfig) error {
@@ -26,14 +27,19 @@ func (p *snapshotProbe) DeserializeIndex(name string, data []byte, c *storage.Co
 		data = bytes.Clone(data)
 		data[len(data)-1] ^= 1
 	}
-	if p.stale {
-		// Substitute a live ID without changing the graph size or invalidating its checksum.
+	if p.stale || p.wrongVector {
+		// Change an ID or a float without changing graph size or invalidating the checksum.
 		data = bytes.Clone(data)
 		i := bytes.Index(data, []byte("vec_0"))
 		if i < 0 {
 			panic("fixture missing vec_0")
 		}
-		data[i] = 'x'
+		if p.stale {
+			data[i] = 'x'
+		} else {
+			// The dimension follows the ID, then the first little-endian float.
+			data[i+len("vec_0")+4] ^= 1
+		}
 		binary.LittleEndian.PutUint32(data[20:], crc32.ChecksumIEEE(data[24:]))
 	}
 	return p.indexPersistenceBridge.DeserializeIndex(name, data, c)
@@ -48,11 +54,11 @@ func TestHNSWSnapshotFallback(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		rebuilds int
-	}{{"valid", 0}, {"corrupt", 1}, {"stale", 1}} {
+	}{{"valid", 0}, {"corrupt", 1}, {"stale", 1}, {"wrong-vector", 1}} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "test.db")
 			createAndCompact(t, context.Background(), path, restartBenchConfig{count: 100, dim: 16, indexType: HNSW})
-			p := &snapshotProbe{indexPersistenceBridge: &indexPersistenceBridge{cache: make(map[string]index.Index)}, corrupt: tc.name == "corrupt", stale: tc.name == "stale"}
+			p := &snapshotProbe{indexPersistenceBridge: &indexPersistenceBridge{cache: make(map[string]index.Index)}, corrupt: tc.name == "corrupt", stale: tc.name == "stale", wrongVector: tc.name == "wrong-vector"}
 			defer p.closeCachedIndexes()
 			engine, err := singlefile.New(path, singlefile.WithIndexSnapshotProvider(p))
 			if err != nil {
@@ -103,6 +109,14 @@ func TestHNSWSharedCheckpointVectors(t *testing.T) {
 		results, err := col.Search(ctx, rec.Vector, 1)
 		if err != nil || len(results.Results) != 1 || results.Results[0].ID != "vec_0" {
 			t.Fatalf("search %v %v", results, err)
+		}
+		if !slices.Equal(results.Results[0].Vector, rec.Vector) {
+			t.Fatal("search returned index-normalized data instead of the stored vector")
+		}
+		results.Results[0].Vector[0] += 1
+		again, err := col.Search(ctx, rec.Vector, 1)
+		if err != nil || len(again.Results) != 1 || !slices.Equal(again.Results[0].Vector, rec.Vector) || again.Results[0].Score != results.Results[0].Score {
+			t.Fatalf("mutating search result changed subsequent search: %v", err)
 		}
 		if err := col.Update(ctx, "vec_0", rec.Vector, nil); err != nil {
 			t.Fatal(err)

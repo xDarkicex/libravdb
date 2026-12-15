@@ -195,6 +195,10 @@ func (w *hnswWrapper) SearchWithEf(ctx context.Context, query []float32, k, ef i
 	return adaptHNSWSearchResults(hnswResults, err)
 }
 
+func (w *hnswWrapper) SearchIDsWithEf(ctx context.Context, query []float32, k, ef int, filter GraphFilter) ([]*SearchResult, error) {
+	return adaptHNSWSearchResults(w.index.SearchIDsWithEf(ctx, query, k, ef, filter))
+}
+
 func adaptHNSWSearchResults(hnswResults []*hnsw.SearchResult, err error) ([]*SearchResult, error) {
 	if err != nil {
 		return nil, err
@@ -259,7 +263,7 @@ func (w *hnswWrapper) SerializeToBytes() ([]byte, error) {
 	return w.index.SerializeToBytes()
 }
 
-func (w *hnswWrapper) RestoreWithVectors(ctx context.Context, data []byte, lookup func(string) []float32) error {
+func (w *hnswWrapper) RestoreWithVectors(ctx context.Context, data []byte, lookup func(string, []float32) ([]float32, error)) error {
 	return w.index.RestoreWithVectors(ctx, data, lookup)
 }
 

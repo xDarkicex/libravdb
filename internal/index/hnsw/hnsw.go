@@ -849,7 +849,7 @@ sendLoop:
 func (h *Index) Search(ctx context.Context, query []float32, k int, filter interface {
 	Test(idx uint64) bool
 }) ([]*SearchResult, error) {
-	return h.search(ctx, query, k, 0, filter)
+	return h.search(ctx, query, k, 0, filter, h.provider == nil)
 }
 
 // SearchWithEf performs a KNN search with a per-query lower bound for ef.
@@ -858,12 +858,18 @@ func (h *Index) Search(ctx context.Context, query []float32, k int, filter inter
 func (h *Index) SearchWithEf(ctx context.Context, query []float32, k, efOverride int, filter interface {
 	Test(idx uint64) bool
 }) ([]*SearchResult, error) {
-	return h.search(ctx, query, k, efOverride, filter)
+	return h.search(ctx, query, k, efOverride, filter, h.provider == nil)
+}
+
+// SearchIDsWithEf skips vector materialization when the collection will
+// hydrate hits from authoritative storage, including after snapshot restore.
+func (h *Index) SearchIDsWithEf(ctx context.Context, query []float32, k, ef int, filter interface{ Test(uint64) bool }) ([]*SearchResult, error) {
+	return h.search(ctx, query, k, ef, filter, false)
 }
 
 func (h *Index) search(ctx context.Context, query []float32, k, efOverride int, filter interface {
 	Test(idx uint64) bool
-}) ([]*SearchResult, error) {
+}, includeVectors bool) ([]*SearchResult, error) {
 
 	if k <= 0 {
 		return nil, fmt.Errorf("k must be positive, got %d: %w", k, util.ErrInvalidK)
@@ -897,7 +903,7 @@ func (h *Index) search(ctx context.Context, query []float32, k, efOverride int, 
 	size := int(h.size.Load())
 	exactCutoff := max(h.config.EfConstruction*2, h.config.EfSearch, k)
 	if size <= exactCutoff {
-		return h.searchExact(ctx, query, k, filter)
+		return h.searchExact(ctx, query, k, filter, includeVectors)
 	}
 
 	var queryState any
@@ -947,11 +953,10 @@ func (h *Index) search(ctx context.Context, query []float32, k, efOverride int, 
 		// Decompression is off the hot path — the collection layer hydrates
 		// vectors from storage. Standalone path reads from off-heap rawVectorStore.
 		var resultVector []float32
-		if h.provider == nil {
-			resultVector, _ = h.getNodeVector(node)
-			if node.Slot == SentinelNodeID {
-				resultVector = append([]float32(nil), resultVector...)
-			}
+		if includeVectors {
+			// Local slots, shared arrays and mapped views all belong to the index.
+			v, _ := h.getNodeVector(node)
+			resultVector = append([]float32(nil), v...)
 		}
 
 		results = append(results, &SearchResult{
@@ -967,7 +972,7 @@ func (h *Index) search(ctx context.Context, query []float32, k, efOverride int, 
 
 func (h *Index) searchExact(ctx context.Context, query []float32, k int, filter interface {
 	Test(idx uint64) bool
-}) ([]*SearchResult, error) {
+}, includeVectors bool) ([]*SearchResult, error) {
 	type exactCandidate struct {
 		id       uint32
 		distance float32
@@ -1038,11 +1043,10 @@ func (h *Index) searchExact(ctx context.Context, query []float32, k int, filter 
 			continue
 		}
 		var resultVector []float32
-		if h.provider == nil {
-			resultVector, _ = h.getNodeVector(node)
-			if node.Slot == SentinelNodeID {
-				resultVector = append([]float32(nil), resultVector...)
-			}
+		if includeVectors {
+			// Local slots, shared arrays and mapped views all belong to the index.
+			v, _ := h.getNodeVector(node)
+			resultVector = append([]float32(nil), v...)
 		}
 		results = append(results, &SearchResult{
 			Ordinal: node.Ordinal,
@@ -1811,7 +1815,7 @@ func (h *Index) DeserializeFromBytes(ctx context.Context, data []byte) error {
 
 // RestoreWithVectors may retain immutable Go-owned record vectors when their
 // bits match the validated graph. The lookup itself is used only during restore.
-func (h *Index) RestoreWithVectors(ctx context.Context, data []byte, lookup func(string) []float32) error {
+func (h *Index) RestoreWithVectors(ctx context.Context, data []byte, lookup func(string, []float32) ([]float32, error)) error {
 	if h.nodes == nil || h.nodes.Len() != 0 || h.size.Load() != 0 {
 		return fmt.Errorf("HNSW restore requires a fresh index")
 	}

@@ -126,14 +126,14 @@ func TestHNSWSharedVectorLifetime(t *testing.T) {
 		t.Fatal(err)
 	}
 	records := map[string][]float32{"same": {1, 2}, "different": {4, 4}}
-	if err := dst.RestoreWithVectors(ctx, data, func(id string) []float32 { return records[id] }); err != nil {
+	if err := dst.RestoreWithVectors(ctx, data, func(id string, _ []float32) ([]float32, error) { return records[id], nil }); err != nil {
 		t.Fatal(err)
 	}
 	if &dst.nodes.Get(0).Vector[0] != &records["same"][0] || dst.sharedCount != 1 || dst.rawVectorStore.Profile().VectorCount != 2 {
 		t.Fatal("unexpected shared or local vector ownership")
 	}
 	mapped := fresh()
-	if err := mapped.RestoreWithVectors(ctx, data, func(id string) []float32 { return records[id] }); err != nil {
+	if err := mapped.RestoreWithVectors(ctx, data, func(id string, _ []float32) ([]float32, error) { return records[id], nil }); err != nil {
 		t.Fatal(err)
 	}
 	if err := mapped.EnableMemoryMapping(dir); err != nil {

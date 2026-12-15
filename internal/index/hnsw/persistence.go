@@ -494,7 +494,7 @@ func (h *Index) readNodes(ctx context.Context, reader io.Reader) error {
 
 const sharedPageSize = 256
 
-func (h *Index) readNodesWithVectors(ctx context.Context, reader io.Reader, lookup func(string) []float32) error {
+func (h *Index) readNodesWithVectors(ctx context.Context, reader io.Reader, lookup func(string, []float32) ([]float32, error)) error {
 	readUint32 := snapshotUint32Reader(reader)
 	// Read total node count
 	var nodeCount uint32
@@ -575,7 +575,11 @@ func (h *Index) readNodesWithVectors(ctx context.Context, reader io.Reader, look
 		}
 		var shared []float32
 		if lookup != nil {
-			v := lookup(nodeID)
+			v, err := lookup(nodeID, vector)
+			if err != nil {
+				h.releaseUnpublishedNode(node)
+				return err
+			}
 			// Cosine indexes may contain normalized values while records retain
 			// the original vector. Never replace one representation with another.
 			if len(v) == len(vector) && bytes.Equal(raw, unsafe.Slice((*byte)(unsafe.Pointer(&v[0])), len(raw))) {

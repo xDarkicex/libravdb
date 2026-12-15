@@ -4206,8 +4206,8 @@ func (c *Collection) searchWithGraphFilterAndEf(ctx context.Context, vector []fl
 			return nil, err
 		}
 	} else {
-		// Each shard sends exactly once. Buffer all replies so a failed search
-		// cannot strand a sender after the caller returns.
+		// Each shard sends exactly once. Drain all replies before releasing
+		// the collection lock, even when an earlier shard failed.
 		resultsCh := make(chan shardResult, len(c.shards))
 		for i := range c.shards {
 			go func() {
@@ -4219,10 +4219,15 @@ func (c *Collection) searchWithGraphFilterAndEf(ctx context.Context, vector []fl
 				resultsCh <- shardResult{results: results, err: err, shardIdx: i}
 			}()
 		}
+		var firstErr error
 		for range c.shards {
-			if err := collect(<-resultsCh); err != nil {
-				return nil, err
+			reply := <-resultsCh
+			if firstErr == nil {
+				firstErr = collect(reply)
 			}
+		}
+		if firstErr != nil {
+			return nil, firstErr
 		}
 	}
 
@@ -4329,6 +4334,11 @@ func (c *Collection) searchWithGraphFilterAndEf(ctx context.Context, vector []fl
 }
 
 func searchIndexWithEf(idx index.Index, ctx context.Context, query []float32, k, ef int, filter index.GraphFilter) ([]*index.SearchResult, error) {
+	if searchable, ok := idx.(interface {
+		SearchIDsWithEf(context.Context, []float32, int, int, index.GraphFilter) ([]*index.SearchResult, error)
+	}); ok {
+		return searchable.SearchIDsWithEf(ctx, query, k, ef, filter)
+	}
 	if ef > 0 {
 		if searchable, ok := idx.(interface {
 			SearchWithEf(context.Context, []float32, int, int, index.GraphFilter) ([]*index.SearchResult, error)

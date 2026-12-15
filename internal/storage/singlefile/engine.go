@@ -6903,20 +6903,13 @@ func (c *Collection) WithRecoveryVectors(restore func(func(string) []float32) er
 	if c.engine.status.Load() != int32(storage.StatusRecoveringIndexes) || col == nil || col.Deleted || len(col.vectorSlots) != 0 {
 		return restore(nil)
 	}
-	// Equal record and node counts alone cannot detect a stale ID substitution.
-	var missing bool
-	err := restore(func(id string) []float32 {
+	return restore(func(id string) []float32 {
 		r := col.Records[id]
 		if r == nil || r.Deleted {
-			missing = true
 			return nil
 		}
 		return r.Vector
 	})
-	if err == nil && missing {
-		return fmt.Errorf("index references missing records in %q", c.name)
-	}
-	return err
 }
 
 func (c *Collection) GetByOrdinal(ordinal uint32) ([]float32, error) {
