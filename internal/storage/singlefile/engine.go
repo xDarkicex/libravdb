@@ -163,8 +163,8 @@ var (
 )
 
 func init() {
-	groupCommitWindow.Store(int64(1 * time.Millisecond))
-	groupCommitMaxWindow.Store(int64(5 * time.Millisecond))
+	groupCommitWindow.Store(int64(defaultCommitWindow))
+	groupCommitMaxWindow.Store(int64(defaultMaxCommitWindow))
 	groupCommitStepWindow.Store(int64(500 * time.Microsecond))
 }
 
@@ -2003,30 +2003,7 @@ func (e *Engine) replayWALFrom(lastApplied uint64, startOffset int64) error {
 	touchedCollections := make(map[string]struct{})
 	deltaProvider, _ := e.indexProvider.(IncrementalIndexRecoveryProvider)
 
-	// Read sequential WAL frames together while keeping the scan bounded by
-	// the initial file size. Seek past gaps and snapshots without copying them.
-	var reader *bufio.Reader
-	next := startOffset
-	read := func(dst []byte, pos int64) error {
-		if reader == nil {
-			if fileSize-pos < 4096 {
-				_, err := e.file.ReadAt(dst, pos)
-				return err
-			}
-			reader = bufio.NewReaderSize(io.NewSectionReader(e.file, pos, fileSize-pos), 16<<10)
-		} else if pos != next {
-			if gap := pos - next; gap > 0 && gap <= int64(reader.Buffered()) {
-				if _, err := reader.Discard(int(gap)); err != nil {
-					return err
-				}
-			} else {
-				reader.Reset(io.NewSectionReader(e.file, pos, fileSize-pos))
-			}
-		}
-		next = pos + int64(len(dst))
-		_, err := io.ReadFull(reader, dst)
-		return err
-	}
+	read := walScanReader(e.file, startOffset, fileSize)
 	var headerBuf [16]byte
 	for fileSize >= 16 && offset >= 0 && offset <= fileSize-16 {
 		if err := read(headerBuf[:], offset); err != nil {
@@ -4305,19 +4282,45 @@ func (e *Engine) compactFile() error {
 	return err
 }
 
-// collectCommittedGraphWALLocked extracts committed WAL chunks containing
-// graph operations. Record frames are covered by the snapshot and are omitted;
-// transaction begin/commit frames are retained with graph frames so replay
-// preserves transaction atomicity. Caller must hold e.mu.
+// walScanReader reads consecutive chunks together within the initial file size.
+func walScanReader(file *os.File, startOffset, fileSize int64) func([]byte, int64) error {
+	var reader *bufio.Reader
+	next := startOffset
+	return func(dst []byte, pos int64) error {
+		if reader == nil {
+			if fileSize-pos < 4096 {
+				_, err := file.ReadAt(dst, pos)
+				return err
+			}
+			reader = bufio.NewReaderSize(io.NewSectionReader(file, pos, fileSize-pos), 16<<10)
+		} else if pos != next {
+			if gap := pos - next; gap > 0 && gap <= int64(reader.Buffered()) {
+				if _, err := reader.Discard(int(gap)); err != nil {
+					return err
+				}
+			} else {
+				reader.Reset(io.NewSectionReader(file, pos, fileSize-pos))
+			}
+		}
+		next = pos + int64(len(dst))
+		_, err := io.ReadFull(reader, dst)
+		return err
+	}
+}
+
+// collectCommittedGraphWALLocked preserves committed graph frames and their
+// transaction boundaries in WAL order. Caller must hold e.mu.
 func (e *Engine) collectCommittedGraphWALLocked() ([]byte, error) {
 	stat, err := e.file.Stat()
 	if err != nil {
 		return nil, err
 	}
 	type graphWALChunk struct {
-		raw []byte
-		rec walRecord
+		raw  []byte
+		txID uint64
 	}
+	var scratch []byte
+	var headerBuf [16]byte
 	var chunks []graphWALChunk
 	graphTx := make(map[uint64]bool)
 	committedTx := make(map[uint64]bool)
@@ -4325,10 +4328,10 @@ func (e *Engine) collectCommittedGraphWALLocked() ([]byte, error) {
 	if offset < int64(3*pageSize) {
 		offset = int64(3 * pageSize)
 	}
+	read := walScanReader(e.file, offset, stat.Size())
 	started := false
 	for offset <= stat.Size()-16 {
-		var headerBuf [16]byte
-		if _, err := e.file.ReadAt(headerBuf[:], offset); err != nil {
+		if err := read(headerBuf[:], offset); err != nil {
 			return nil, err
 		}
 		header := decodeChunkHeader(headerBuf[:])
@@ -4348,35 +4351,40 @@ func (e *Engine) collectCommittedGraphWALLocked() ([]byte, error) {
 		if chunkEnd < offset || chunkEnd > stat.Size() {
 			break
 		}
-		raw := make([]byte, 16+header.PayloadLen)
-		if _, err := e.file.ReadAt(raw, offset); err != nil {
-			return nil, err
-		}
 		if header.Kind == chunkTypeWAL {
-			record, err := decodeWALRecord(raw[16:])
+			if int64(cap(scratch)) < int64(header.PayloadLen) {
+				scratch = make([]byte, header.PayloadLen)
+			}
+			payload := scratch[:header.PayloadLen]
+			if err := read(payload, offset+16); err != nil {
+				return nil, err
+			}
+			record, err := decodeWALRecord(payload)
 			if err != nil {
 				return nil, err
 			}
-			chunks = append(chunks, graphWALChunk{raw: raw, rec: record})
 			switch record.Header.RecordType {
 			case recordTypeGraphEdgeAdd, recordTypeGraphEdgeRemove,
 				recordTypeGraphNodeDrop, recordTypeGraphVertexLabel:
 				graphTx[record.Header.TxID] = true
 			case recordTypeTxCommit:
 				committedTx[record.Header.TxID] = true
+			case recordTypeTxBegin:
+				// A later frame determines whether this transaction contains graph data.
+			default:
+				offset = chunkEnd
+				continue
 			}
+			raw := make([]byte, 16+len(payload))
+			copy(raw, headerBuf[:])
+			copy(raw[16:], payload)
+			chunks = append(chunks, graphWALChunk{raw: raw, txID: record.Header.TxID})
 		}
 		offset = chunkEnd
 	}
 	var preserved []byte
 	for _, chunk := range chunks {
-		if !graphTx[chunk.rec.Header.TxID] || !committedTx[chunk.rec.Header.TxID] {
-			continue
-		}
-		switch chunk.rec.Header.RecordType {
-		case recordTypeTxBegin, recordTypeTxCommit,
-			recordTypeGraphEdgeAdd, recordTypeGraphEdgeRemove,
-			recordTypeGraphNodeDrop, recordTypeGraphVertexLabel:
+		if graphTx[chunk.txID] && committedTx[chunk.txID] {
 			preserved = append(preserved, chunk.raw...)
 		}
 	}
