@@ -2322,6 +2322,11 @@ func (db *Database) projectVirtualGroupedAggregateRows(ctx context.Context, src 
 		if havingRow.Values == nil {
 			havingRow.Values = make(map[string]interface{})
 		}
+		// Keep projection aliases first for unqualified lookups while
+		// retaining the original bindings for qualified group expressions.
+		if len(representative.Scopes) > 0 {
+			havingRow.Scopes = overlayVirtualRow(representative, havingRow).Scopes
+		}
 		if err := db.materializeVirtualAggregates(ctx, src, doc, stmt, group.rows, &havingRow, params, legacy); err != nil {
 			return nil, nil, err
 		}

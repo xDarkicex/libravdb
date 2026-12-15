@@ -1,9 +1,12 @@
 package libravdb
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"testing"
+
+	"github.com/xDarkicex/libravdb/internal/storage/singlefile"
 )
 
 func TestScoredJoinBindings(t *testing.T) {
@@ -183,5 +186,31 @@ HAVING COUNT(DISTINCT s.id) > 1 ORDER BY note`
 			rows, err = db.QueryAtLSN(t.Context(), snap.LSN, distinct, nil, nil)
 			check(rows, err, nil)
 		})
+	}
+}
+
+func TestGroupedGraphQualifiedHaving(t *testing.T) {
+	db, _ := seedGraphParityFixture(t, 0)
+	mustExecSQL(t, db, "INSERT INTO GRAPH_EDGES VALUES ('a','STAGE5_LINK','d')")
+	for _, predicate := range []string{"s.tenant='local'", "n.tenant='local'", "tenant>0"} {
+		rows, err := db.Query(t.Context(), `SELECT n.id AS note, COUNT(DISTINCT s.id) AS tenant
+ FROM docs s JOIN MATCH (s)-[:STAGE5_LINK]->(n)
+ WHERE s.tenant=n.tenant GROUP BY n.id,s.tenant,n.tenant HAVING `+predicate+" ORDER BY note")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rows.Total != 2 || rows.Results[0].Metadata["tenant"] != int64(1) || rows.Results[1].Metadata["tenant"] != int64(2) {
+			t.Errorf("%s returned %v", predicate, rows.Results)
+		}
+	}
+}
+
+func TestGroupedGraphMissingLSN(t *testing.T) {
+	db, _ := seedGraphParityFixture(t, 0)
+	_, err := db.Query(t.Context(), `SELECT n.id AS note, COUNT(DISTINCT s.id) AS tenant
+ FROM docs s AS OF LSN 9223372036854775807 JOIN MATCH (s)-[:STAGE5_LINK]->(n)
+ WHERE s.tenant=n.tenant GROUP BY n.id`)
+	if !errors.Is(err, singlefile.ErrUnknownLSN) {
+		t.Fatalf("expected unknown LSN, got %v", err)
 	}
 }

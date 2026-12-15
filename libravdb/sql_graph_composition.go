@@ -414,11 +414,13 @@ func (db *Database) mixedReadEpoch(ctx context.Context, src []byte, doc *parser.
 		epoch, err = db.BeginEpochTx(ctx)
 	} else {
 		if pins[lsn] == nil && !pinned {
-			pins[lsn], err = db.SnapshotAtLSN(ctx, lsn)
+			pin, pinErr := db.SnapshotAtLSN(ctx, lsn)
+			if pinErr != nil {
+				return nil, nil, pinErr
+			}
+			pins[lsn] = pin
 		}
-		if err == nil {
-			epoch, err = db.beginPinnedReadEpoch(ctx, lsn)
-		}
+		epoch, err = db.beginPinnedReadEpoch(ctx, lsn)
 	}
 	if err != nil {
 		return nil, nil, err
