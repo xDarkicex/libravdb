@@ -21,6 +21,9 @@ func BenchmarkCausalRead(b *testing.B) {
 	}{
 		{"target", "SELECT target,path_ids,path_provenance FROM causal_lineage('events','e0') l WHERE target='e256'", 1},
 		{"compact", "SELECT origin,node_index,parent_index,target,hops,provenance FROM causal_compact('events','e0') l", 256},
+		{"count", "SELECT COUNT(*) AS n FROM causal_lineage('events','e0') l", 1},
+		{"group", "SELECT hops,COUNT(*) AS n FROM causal_lineage('events','e0') l GROUP BY hops", 256},
+		{"distinct", "SELECT DISTINCT target FROM causal_lineage('events','e0') l", 256},
 		{"expanded", "SELECT target,path_ids,path_provenance FROM causal_lineage('events','e0') l", 256},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
@@ -54,6 +57,9 @@ func BenchmarkWalkRead(b *testing.B) {
 		name, sql string
 		n         int
 	}{
+		{"count", "SELECT COUNT(*) AS total FROM temporal_paths('events','v0') p", 1},
+		{"fallback_count", "SELECT COUNT(*) AS total FROM temporal_paths('events','v0') p WHERE hops>0", 1},
+		{"column_count", "SELECT COUNT(target) AS total FROM temporal_paths('events','v0') p", 1},
 		{"counts", "SELECT target,walk_count FROM temporal_counts('events','v0') p", 22},
 		{"distinct", "SELECT DISTINCT target FROM temporal_paths('events','v0') p", 22},
 		{"group_hops", "SELECT target,hops,COUNT(*) AS total FROM temporal_paths('events','v0',11) p GROUP BY target,hops", 22},

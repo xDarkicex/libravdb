@@ -212,6 +212,7 @@ func (db *Database) temporalRangeRows(ctx context.Context, src []byte, doc *pars
 }
 
 type temporalReadProjection struct {
+	reduction    walkReduction
 	compact      bool
 	preserveCase bool
 	target       *string

@@ -176,6 +176,12 @@ func walkTemporalEvents(ctx context.Context, rows []virtualSQLRow, origin string
 
 func walkProjectedEvents(ctx context.Context, rows []virtualSQLRow, origin string, depth int64, lineage bool, budget *mixedGraphRead, projection temporalReadProjection) ([]virtualSQLRow, error) {
 	fields := projection.fields
+	// Unique event IDs give each reachable child a single incoming path.
+	// Keep one row per child for grouping and DISTINCT, without expanding
+	// its history. COUNT can omit even those rows after cycle validation.
+	if lineage && projection.reduction != enumerateWalks {
+		fields = map[string]bool{"target": true, "hops": true}
+	}
 	needIDs := fields == nil || fields["path_ids"]
 	needTrace := fields == nil || fields["path_provenance"] || fields["path_times"]
 	// Only clone terminal metadata if the projection can observe it.
@@ -235,6 +241,8 @@ func walkProjectedEvents(ctx context.Context, rows []virtualSQLRow, origin strin
 			e.tick = tick
 			e.trace = instant
 			if v, exists := r.lookup("", "embedding"); exists && v != nil {
+				// A dimension error can depend on an individual path.
+				projection.reduction = enumerateWalks
 				e.embedding = vectorOperand(v)
 				if !finiteVector(e.embedding) {
 					return nil, fmt.Errorf("invalid event embedding")
@@ -271,6 +279,9 @@ func walkProjectedEvents(ctx context.Context, rows []virtualSQLRow, origin strin
 		if projection.compact || projection.target != nil {
 			return indexedLineage(ctx, adjacency, origin, depth, budget, projection)
 		}
+	}
+	if projection.reduction != enumerateWalks && (!lineage || projection.reduction == countWalks) {
+		return reduceWalks(ctx, adjacency, unordered, origin, depth, budget, projection.reduction, lineage)
 	}
 	type path struct {
 		target   string

@@ -1055,6 +1055,9 @@ func (db *Database) virtualSourceRowsForSelect(ctx context.Context, src []byte, 
 				rows, err = db.virtualGraphSemijoinRelationRows(ctx, args)
 			} else {
 				projection := temporalProjection(src, doc, stmt, params)
+				if name == "TEMPORAL_PATHS" || name == "CAUSAL_LINEAGE" {
+					projection.reduction = planWalkReduction(src, doc, stmt, t)
+				}
 				if name == "CAUSAL_LINEAGE" {
 					projection.target = temporalLiteralFilter(ctx, src, doc, stmt, "target")
 				}
@@ -2530,6 +2533,17 @@ func (db *Database) evaluateVirtualAggregate(ctx context.Context, src []byte, do
 	}
 	if ae.OrderedSet {
 		return db.evaluateOrderedSetAggregate(ctx, src, doc, ae, rows, params, legacy)
+	}
+	// Reduction produces a complete weighted input, never a mixture.
+	// Its COUNT arguments are guaranteed non-null by planWalkReduction.
+	if ae.Func == parser.AggCount && !ae.Distinct && len(rows) > 0 {
+		if first, ok := rows[0].Values[walkWeightKey].(walkWeight); ok {
+			total := first
+			for _, row := range rows[1:] {
+				total += row.Values[walkWeightKey].(walkWeight)
+			}
+			return int64(total), nil
+		}
 	}
 	count := int64(0)
 	var sum float64

@@ -542,3 +542,39 @@ They do not evaluate embeddings, vector drift or per-path payloads.
 Use `temporal_paths` for those semantics. Work charges cover input rows,
 events processed, and, for bounded counts, each active hop coefficient
 extended. An outer LIMIT does not truncate validation or counting.
+
+### Automatic reductions for temporal SQL
+
+The virtual SELECT planner can evaluate the following queries without
+materializing a separate history for every walk. Use any one of these
+SELECT statements with the events CTE.
+
+```sql
+WITH events AS (SELECT src, dst, event_time FROM signals)
+SELECT COUNT(*) AS total FROM temporal_paths('events', 'a') p
+```
+
+```sql
+SELECT DISTINCT target FROM temporal_paths('events', 'a') p
+
+SELECT target, COUNT(*) AS total
+FROM temporal_paths('events', 'a') p GROUP BY target
+
+SELECT target, hops, COUNT(target) AS total
+FROM temporal_paths('events', 'a', 4) p GROUP BY target, hops
+```
+
+Eligible projections use the generated columns `target` and `hops` or
+`COUNT(*)`, `COUNT(target)` and `COUNT(hops)`. The planner accepts
+direct grouping keys and top-level DISTINCT. Filters, joins, HAVING,
+window aggregates, path payloads and embedded vectors use ordinary
+evaluation. Simple counts and groups over `causal_lineage` can also
+avoid constructing provenance arrays. A single-parent lineage already
+has a unique row per descendant.
+
+At each hop the executor can combine walks ending at the same vertex
+and exact tick. They have identical possible continuations. It adds
+their multiplicities and retains their first traversal position.
+The original work budget still applies to every represented walk.
+For endpoint-only analytics where the budget should instead measure
+aggregate operations, use the explicit temporal aggregate sources above.
