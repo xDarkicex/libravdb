@@ -860,9 +860,9 @@ general SQL join costs. Use explicit bounds and predicates on each input.
 - Chronological walks and lineage can branch rapidly. Restrict the
   input CTE, supply a hop limit when appropriate, and set a work budget.
   Budget exhaustion returns SQLSTATE `54000`.
-- For grammar and limits see [Supported SQL](sql-supported.md),
-  [Cypher support](cypher-supported.md), and the
-  [SQL and Cypher parity guide](sql-cypher-parity.md).
+- For grammar and limits see [Supported SQL](queries/sql.md),
+  [Cypher support](queries/graph.md), and the
+  [SQL and Cypher parity guide](queries/mixed.md).
 
 For executable test cases, see [scored joins](../libravdb/scored_join_bindings_test.go),
 [graph pipelines](../libravdb/graph_pipeline_test.go),

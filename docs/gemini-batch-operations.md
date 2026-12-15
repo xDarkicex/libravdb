@@ -1,6 +1,6 @@
 # Gemini batch operations
 
-Use this guide when loading many LibraVDB records or graph relationships. The current Python package version is **1.6.40**. The C shared library bundled in the package must come from the same release.
+Use this guide when loading many LibraVDB records or graph relationships. Use the [Python client](../sdk/python/libravdb/client.py) and C shared library from the same release.
 
 ## Choose the operation
 
@@ -14,7 +14,7 @@ Use this guide when loading many LibraVDB records or graph relationships. The cu
 | Vector upserts in SQL | Multi-row `INSERT ... ON CONFLICT ... DO UPDATE` | Use when SQL conflict semantics match the application. |
 
 `insert_batch()` is insert-only and expects fresh IDs. There is no Python
-`upsert_batch()` in version 1.6.40. `add_graph_edges()` and
+`upsert_batch()` in this client. `add_graph_edges()` and
 `add_outgoing_edges()` require an active epoch, so graph changes can commit or
 roll back together with related SQL statements.
 
