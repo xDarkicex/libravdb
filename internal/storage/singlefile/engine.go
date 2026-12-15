@@ -848,26 +848,19 @@ func New(path string, opts ...Option) (storage.Engine, error) {
 	engine.batchBuffer.flushNow = make([]walRequestHandle, 0, batchSize)
 	engine.batchBuffer.spareFlushNow = make([]walRequestHandle, 0, batchSize)
 
-	stat, err = file.Stat()
-	if err != nil {
-		file.Close()
-		return nil, fmt.Errorf("stat database file: %w", err)
-	}
 	engine.walRequests, err = newWALRequestPool()
 	if err != nil {
 		file.Close()
 		return nil, fmt.Errorf("initialize WAL request pool: %w", err)
 	}
 
-	// Initialize reverse directory for both new and existing databases.
-	engine.reverseDir, err = newReverseDirectory(engine.reverseDirectoryLimit)
-	if err != nil {
-		_ = engine.walRequests.close()
-		file.Close()
-		return nil, fmt.Errorf("initialize reverse directory: %w", err)
-	}
-
 	if stat.Size() == 0 {
+		// Existing stores allocate this once during snapshot recovery.
+		engine.reverseDir, err = newReverseDirectory(engine.reverseDirectoryLimit)
+		if err != nil {
+			_ = engine.walRequests.close()
+			return nil, fmt.Errorf("initialize reverse directory: %w", err)
+		}
 		if err := engine.initializeEmpty(); err != nil {
 			_ = engine.walRequests.close()
 			file.Close()
@@ -1033,7 +1026,7 @@ func (e *Engine) openExistingWithHeader(header *fileHeader) error {
 		e.collectionsByID[col.ID] = name
 	}
 	e.nextGraphNodeID.Store(e.state.NextGraphNodeID)
-	// Reset reverse directory for this open (close the pre-allocated one, create fresh).
+	// A live engine following a replacement may already own a directory.
 	if e.reverseDir != nil {
 		if err := e.reverseDir.close(); err != nil {
 			e.fail(fmt.Errorf("close prior reverse directory: %w", err))
@@ -1249,6 +1242,9 @@ func (e *Engine) loadIndexes(chosen *metaPage) error {
 		}
 
 		if err := e.indexProvider.DeserializeIndex(entry.name, entry.payload, &collection.Config); err != nil {
+			if traceEnabled() {
+				log.Printf("singlefile: rebuilding index %q after restore failure: %v", entry.name, err)
+			}
 			if err := e.rebuildCollectionIndexFromRecords(entry.name, collection); err != nil {
 				return err
 			}
@@ -3185,8 +3181,9 @@ func decodeIndexBlock(data []byte) ([]indexBlockEntry, error) {
 		if payloadLen > maxIndexEntrySize {
 			return nil, fmt.Errorf("index entry size %d exceeds limit %d", payloadLen, maxIndexEntrySize)
 		}
-		payload := make([]byte, payloadLen)
-		copy(payload, data[pos:pos+payloadLen])
+		// The verified block stays live through recovery. Limit capacity
+		// so appending to one payload cannot overwrite the next entry.
+		payload := data[pos : pos+payloadLen : pos+payloadLen]
 		pos += payloadLen
 		payloadChecksum := binary.LittleEndian.Uint32(data[pos:])
 		pos += 4
@@ -6866,6 +6863,26 @@ func (c *Collection) Exists(ctx context.Context, id string) (bool, error) {
 	}
 	record := persisted.Records[id]
 	return record != nil && !record.Deleted, nil
+}
+
+// WithRecoveryVectors lends a lookup only during checkpoint recovery.
+// Records decoded by the storage codec own immutable Go arrays. Live
+// writes and WAL replay can replace them with recyclable off-heap slots.
+// The callback must not reenter storage or retain the lookup itself.
+func (c *Collection) WithRecoveryVectors(restore func(func(string) []float32) error) error {
+	c.engine.mu.RLock()
+	defer c.engine.mu.RUnlock()
+	col := c.engine.state.Collections[c.name]
+	if c.engine.status.Load() != int32(storage.StatusRecoveringIndexes) || col == nil || col.Deleted || len(col.vectorSlots) != 0 {
+		return restore(nil)
+	}
+	return restore(func(id string) []float32 {
+		r := col.Records[id]
+		if r == nil || r.Deleted {
+			return nil
+		}
+		return r.Vector
+	})
 }
 
 func (c *Collection) GetByOrdinal(ordinal uint32) ([]float32, error) {

@@ -12,9 +12,10 @@ import (
 
 // restartBenchConfig holds the dataset parameters for restart benchmarks.
 type restartBenchConfig struct {
-	dim       int
-	count     int
-	indexType IndexType
+	dim         int
+	count       int
+	indexType   IndexType
+	unitVectors bool
 	// IVF-PQ specific
 	nClusters  int
 	nProbes    int
@@ -212,6 +213,9 @@ func createAndCompact(tb testing.TB, ctx context.Context, path string, cfg resta
 		vec := make([]float32, cfg.dim)
 		for j := range vec {
 			vec[j] = rng.Float32()
+		}
+		if cfg.unitVectors {
+			vec = cosineVectorInto(vec, vec)
 		}
 		batch = append(batch, VectorEntry{
 			ID:     fmt.Sprintf("vec_%d", i),

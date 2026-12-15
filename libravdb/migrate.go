@@ -161,10 +161,10 @@ func recoverMigrate(path string) error {
 	backupPath := path + ".v1.bak"
 	migratingPath := path + ".migrating"
 
-	stagedExists := fileExists(stagedPath)
-	backupExists := fileExists(backupPath)
-
-	if stagedExists && backupExists {
+	// A backup is relevant only when a staged migration exists. Lstat
+	// distinguishes a missing entry from a dangling link that needs cleanup.
+	_, stagedErr := os.Lstat(stagedPath)
+	if stagedErr == nil && fileExists(stagedPath) && fileExists(backupPath) {
 		// Interrupted after backup was created but before staged→path
 		// activation completed. Finish the migration.
 		if _, err := replaceFileDurably(stagedPath, path); err != nil {
@@ -175,8 +175,10 @@ func recoverMigrate(path string) error {
 		}
 		return nil
 	}
-	if err := os.Remove(stagedPath); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("remove stale staged file: %w", err)
+	if !os.IsNotExist(stagedErr) {
+		if err := os.Remove(stagedPath); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("remove stale staged file: %w", err)
+		}
 	}
 	if err := os.Remove(migratingPath); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("remove stale migration file: %w", err)

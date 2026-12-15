@@ -241,7 +241,7 @@ func (h *Index) reclaimAllocation(record retiredAllocation) {
 	ptr := unsafe.Pointer(record.ptr)
 	switch record.kind {
 	case retiredNode:
-		h.releaseCompressedVector((*Node)(unsafe.Add(ptr, SFLMetadataOverhead)).Ordinal)
+		h.releaseNodeRoots((*Node)(unsafe.Add(ptr, SFLMetadataOverhead)))
 		if h.nodeSFL != nil {
 			_ = h.nodeSFL.Deallocate(h.nodeSlotFromBase(ptr))
 		}

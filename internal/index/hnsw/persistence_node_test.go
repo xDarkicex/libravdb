@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/xDarkicex/libravdb/internal/util"
@@ -22,15 +23,32 @@ func TestReadNodesOwnsOffHeapMemory(t *testing.T) {
 		}
 	})
 	var data bytes.Buffer
-	for _, value := range []any{uint32(1), uint8(1), uint32(0), uint32(1), uint8('a'), uint32(2), float32(1), float32(2), uint32(0)} {
+	ids := []string{"a", strings.Repeat("x", 64), strings.Repeat("y", 65), "last"}
+	write := func(value any) {
 		if err := binary.Write(&data, binary.LittleEndian, value); err != nil {
 			t.Fatal(err)
 		}
+	}
+	write(uint32(len(ids)))
+	for i, id := range ids {
+		write(uint8(1))
+		write(uint32(i))
+		write(uint32(len(id)))
+		data.WriteString(id)
+		write(uint32(2))
+		write(float32(1))
+		write(float32(2))
+		write(uint32(0))
 	}
 	if err := idx.readNodes(context.Background(), &data); err != nil {
 		t.Fatal(err)
 	}
 	runtime.GC()
+	for i, id := range ids {
+		if got := idx.ordinalToID.Get(uint32(i)); got != id {
+			t.Fatalf("node %d ID = %q, want %q", i, got, id)
+		}
+	}
 	if node := idx.nodes.Get(0); node == nil || node.Ordinal != 0 || node.Level != 0 {
 		t.Fatalf("invalid restored node: %+v", node)
 	}

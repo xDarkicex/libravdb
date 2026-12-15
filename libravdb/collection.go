@@ -645,18 +645,26 @@ func vectorForIndex(metric DistanceMetric, vector []float32) []float32 {
 	if metric != CosineDistance || len(vector) == 0 {
 		return vector
 	}
+	return cosineVectorInto(nil, vector)
+}
+
+// cosineVectorInto allows recovery to reuse an owned vector as its destination.
+func cosineVectorInto(dst, vector []float32) []float32 {
 	var normSq float64
 	for _, v := range vector {
 		normSq += float64(v) * float64(v)
 	}
 	if normSq == 0 {
-		return append([]float32(nil), vector...)
+		return append(dst[:0], vector...)
 	}
 	norm := math.Sqrt(normSq)
 	if math.Abs(norm-1) <= 1e-5 {
 		return vector
 	}
-	normalized := make([]float32, len(vector))
+	normalized := dst
+	if normalized == nil {
+		normalized = make([]float32, len(vector))
+	}
 	invNorm := float32(1 / norm)
 	for i, v := range vector {
 		normalized[i] = v * invNorm
