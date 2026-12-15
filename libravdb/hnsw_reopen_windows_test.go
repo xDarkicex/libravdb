@@ -11,16 +11,23 @@ import (
 
 // Run with -benchtime=1x. Fresh unbuffered copies leave the first read
 // uncached. The second open uses the same file immediately after close.
-func BenchmarkHNSWReopenCaches(b *testing.B) {
+func BenchmarkHNSWReopenCaches(b *testing.B)     { benchmarkHNSWReopenCaches(b, false) }
+func BenchmarkHNSWReopenUnitCaches(b *testing.B) { benchmarkHNSWReopenCaches(b, true) }
+
+func benchmarkHNSWReopenCaches(b *testing.B, unit bool) {
+	prefix := "hnsw"
+	if unit {
+		prefix = "hnsw-unit"
+	}
 	for _, count := range []int{1000, 10000} {
 		b.Run(fmt.Sprint(count), func(b *testing.B) {
 			dir := b.TempDir()
 			path := filepath.Join(dir, "source.db")
 			if root := os.Getenv("LIBRAVDB_BENCH_FIXTURES"); root != "" {
-				path = filepath.Join(root, fmt.Sprintf("hnsw-%d.db", count))
+				path = filepath.Join(root, fmt.Sprintf("%s-%d.db", prefix, count))
 			}
 			if _, err := os.Stat(path); os.IsNotExist(err) {
-				createAndCompact(b, b.Context(), path, restartBenchConfig{dim: 128, count: count, indexType: HNSW})
+				createAndCompact(b, b.Context(), path, restartBenchConfig{dim: 128, count: count, indexType: HNSW, unitVectors: unit})
 			}
 			data, err := os.ReadFile(path)
 			if err != nil {
