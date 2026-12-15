@@ -592,8 +592,14 @@ func (q *cypherMultiPathQuery) annotateMixedGraphRow(row *virtualSQLRow) {
 			continue
 		}
 		scope.Collection = owner
-		vector := q.db.vectorColumnName(scope.Collection)
-		if vector != "" && len(scope.Vector) > 0 {
+		if len(scope.Vector) == 0 {
+			continue
+		}
+		vector := q.vectorName
+		if owner != q.collectionName {
+			vector = q.db.vectorColumnName(owner)
+		}
+		if vector != "" {
 			scope.Values[vector] = scope.Vector
 		}
 	}

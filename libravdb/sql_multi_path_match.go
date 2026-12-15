@@ -118,6 +118,7 @@ type cypherMultiPathQuery struct {
 	wideVertices            map[uint64]int
 	binding                 cypherMatchBinding
 	rows                    []virtualSQLRow
+	returnIDs               map[string]map[string]any
 	vectorName              string
 	collectionName          string
 	work                    int
@@ -216,6 +217,7 @@ func (db *Database) executeCypherMultiPath(ctx context.Context, src []byte, doc 
 		return result, nil
 	}
 
+	q.prepareIDReturn()
 	if err := q.runPipeline(); err != nil {
 		return nil, err
 	}
@@ -1109,6 +1111,47 @@ func (q *cypherMultiPathQuery) finishStage(i int) error {
 	return q.advanceStage(i)
 }
 
+// Only terminal, qualified .id projections can use these immutable scopes.
+// Predicates, WITH, writes and whole-vertex returns still get full bindings.
+func (q *cypherMultiPathQuery) prepareIDReturn() {
+	if q.stmt.ProjectionsCount == 0 || q.vectorName == "id" || len(q.graphOwners) > 0 {
+		return
+	}
+	for _, p := range q.doc.Projections[q.stmt.ProjectionsStart : q.stmt.ProjectionsStart+q.stmt.ProjectionsCount] {
+		if p.Star || p.Expr.Kind != parser.NodeKindIdentifier || p.Expr.ID < 0 || int(p.Expr.ID) >= len(q.doc.Identifiers) {
+			return
+		}
+		id := q.doc.Identifiers[p.Expr.ID]
+		if id.QualEnd <= id.QualStart || sourceSpan(q.src, id.Start, id.End) != "id" {
+			return
+		}
+	}
+	q.returnIDs = make(map[string]map[string]any)
+}
+
+func (q *cypherMultiPathQuery) terminalRow() virtualSQLRow {
+	b := q.binding
+	if q.returnIDs == nil || len(b.edges) != 0 || len(b.base.Scopes) > 0 {
+		return q.bindingRow(b)
+	}
+	// A WITH or UNWIND may carry a large list. Drop it only when each
+	// requested property resolves to a vertex, without a shadowing value.
+	if b.base.Values != nil {
+		for _, p := range q.doc.Projections[q.stmt.ProjectionsStart : q.stmt.ProjectionsStart+q.stmt.ProjectionsCount] {
+			id := q.doc.Identifiers[p.Expr.ID]
+			alias := sourceSpan(q.src, id.QualStart, id.QualEnd)
+			if _, ok := b.vertices[alias]; !ok {
+				return q.bindingRow(b)
+			}
+			if _, ok := lookupVirtualMapValue(b.base.Values, alias); ok {
+				return q.bindingRow(b)
+			}
+		}
+		b.base.Values = nil
+	}
+	return q.db.cypherBindingRowWithKinds(b, q.vectorName, q.kindNames, q.returnIDs)
+}
+
 func (q *cypherMultiPathQuery) advanceStage(i int) error {
 	if q.explain != nil {
 		q.explain[i].OutputRows++
@@ -1120,7 +1163,7 @@ func (q *cypherMultiPathQuery) advanceStage(i int) error {
 		if q.onBinding != nil {
 			return q.onBinding(q.binding)
 		}
-		q.rows = append(q.rows, q.bindingRow(q.binding))
+		q.rows = append(q.rows, q.terminalRow())
 		return nil
 	}
 	if err := q.charge(); err != nil {

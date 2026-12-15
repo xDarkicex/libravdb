@@ -425,17 +425,38 @@ type ColumnView struct {
 	Flags    uint16
 }
 
+// VectorColumnName resolves only the first vector column in catalog order.
+func (c *Catalog) VectorColumnName(table *TableDef) string {
+	for i := uint32(0); i < table.ColumnsCount; i++ {
+		col := c.columnAt(table, i)
+		if col == nil {
+			break
+		}
+		if col.Type == TypeVector {
+			return c.ColumnName(table, col)
+		}
+	}
+	return ""
+}
+
+func (c *Catalog) columnAt(table *TableDef, i uint32) *ColumnDef {
+	size := uint64(unsafe.Sizeof(ColumnDef{}))
+	offset := uint64(table.ColumnsOffset) + uint64(i)*size
+	if offset+size > uint64(len(c.data)) {
+		return nil
+	}
+	return (*ColumnDef)(unsafe.Pointer(&c.data[offset]))
+}
+
 // AllColumns returns all column definitions for a table with names resolved
 // from the trailing data section. The returned slice is freshly allocated.
 func (c *Catalog) AllColumns(table *TableDef) []ColumnView {
-	colSize := uint32(unsafe.Sizeof(ColumnDef{}))
 	result := make([]ColumnView, 0, table.ColumnsCount)
 	for i := uint32(0); i < table.ColumnsCount; i++ {
-		offset := table.ColumnsOffset + i*colSize
-		if int(offset+colSize) > len(c.data) {
+		col := c.columnAt(table, i)
+		if col == nil {
 			break
 		}
-		col := (*ColumnDef)(unsafe.Pointer(&c.data[offset]))
 		result = append(result, ColumnView{
 			OID:      col.OID,
 			NameHash: col.NameHash,
