@@ -2,6 +2,36 @@
 
 All releases follow [Go module versioning](https://go.dev/doc/modules/version-numbers). The Go module path is `github.com/xDarkicex/libravdb` (major version 1). Human release numbers are mapped to Go module versions below.
 
+## 1.6.44 - 2026-12-15
+
+### Storage, recovery and platform performance
+
+- Integrate native Windows and Linux storage improvements, including buffered ordinal writes, WAL replay and graph compaction reads, Windows file locking and I/O hints, and Linux mapped growth with a portable fallback.
+- Restore validated HNSW checkpoints directly and replay subsequent WAL changes. Rebuild on invalid checkpoints, mismatched IDs or vectors, and checksum failures. Share checkpoint vector storage only when vector bits match.
+- Return original stored vectors in search results and wait for shard workers before releasing collection locks.
+- Reduce allocations and repeated work in HNSW recovery, vector search, graph traversal, SQL aggregate scans and joins. Add platform benchmarks and recovery, concurrency and durability regression tests.
+
+### Unified SQL, Cypher and vector ranking
+
+- Rank individual graph bindings after applying qualified predicates, preserving multiple paths to the same target. Support vector scores and reciprocal rank fusion in mixed SQL/Cypher queries and CTEs.
+- Correct multi-key ordering, null distance placement, projected DISTINCT values and derived-table pagination. Preserve JSON values and distinct path boundaries during deduplication.
+- Stream qualified Cypher ID projections and scored joins, use bounded top-K selection where ordering permits, and reuse prepared lexical signals and sort storage. Index eligible mixed equality joins and skip RRF work for LIMIT 0.
+- Evaluate cross-alias equality before grouping JOIN MATCH results. Preserve qualified fields in HAVING and return snapshot errors safely when an AS OF LSN is unavailable.
+- Preserve UNION branches and evaluate HAVING for ungrouped aggregates, including empty inputs.
+
+### Graph history and temporal analytics
+
+- Add MATCH VERSIONS, CHANGES and INTERVALS queries over retained commits, with timestamp or LSN bounds. Add the WatchGraph polling API for resumable result changes.
+- Add temporal paths, causal lineage, compact parent-linked histories and causal DAG summaries. Provide exact temporal reachability, walk counts and hop counts with equal-time batching and overflow checks.
+- Support COUNT(DISTINCT column) and reduce eligible temporal counts and groups while preserving path multiplicity and work budgets.
+- Add temporal state statistics, impact calculations and immutable temporal vector indexes for nearest neighbors, neighborhoods and clusters.
+- Improve historical reads with indexed commit and record lookups, projection-aware payload loading, reusable graph plans and conservative vector pruning. Fix timestamp bounds, null vector signals, integer delta precision and overflow handling.
+
+### Documentation and validation
+
+- Reorganize query, API, configuration and architecture guides. Add cross-model examples and historical causal ranking to the unified query cookbook.
+- Expand SQL/Cypher parity, pgwire, snapshot, temporal algebra, ranking and platform regression coverage.
+
 ## 1.6.43 - 2026-12-14
 
 ### One-way database upgrade
