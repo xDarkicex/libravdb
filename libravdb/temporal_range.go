@@ -212,8 +212,11 @@ func (db *Database) temporalRangeRows(ctx context.Context, src []byte, doc *pars
 }
 
 type temporalReadProjection struct {
-	fields map[string]bool
-	prefix int // zero means unlimited
+	compact      bool
+	preserveCase bool
+	target       *string
+	fields       map[string]bool
+	prefix       int // zero means unlimited
 }
 
 // Restrict pruning to direct reads. Joins, expressions and predicates can
@@ -223,14 +226,18 @@ func temporalProjection(src []byte, doc *parser.QueryDoc, stmt *parser.SelectStm
 		return temporalReadProjection{}
 	}
 	fields := make(map[string]bool)
+	var preserveCase bool
 	for _, p := range doc.Projections[stmt.ProjectionsStart : stmt.ProjectionsStart+stmt.ProjectionsCount] {
 		if p.Star || p.Expr.Kind != parser.NodeKindIdentifier || p.Expr.ID < 0 || int(p.Expr.ID) >= len(doc.Identifiers) {
 			return temporalReadProjection{}
 		}
 		id := doc.Identifiers[p.Expr.ID]
-		fields[strings.ToLower(sourceSpan(src, id.Start, id.End))] = true
+		name := sourceSpan(src, id.Start, id.End)
+		lower := strings.ToLower(name)
+		preserveCase = preserveCase || name != lower
+		fields[lower] = true
 	}
-	out := temporalReadProjection{fields: fields}
+	out := temporalReadProjection{fields: fields, preserveCase: preserveCase}
 	// Keep the offset in the prefix. The ordinary result boundary applies it.
 	if i := rootSelectIndex(doc); !stmt.Distinct && i >= 0 && i < len(doc.SelectStmts) && stmt == &doc.SelectStmts[i] {
 		limit := virtualClauseInt(doc, src, stmt.Limit, stmt.LimitExpr, params)
@@ -244,7 +251,7 @@ func temporalProjection(src []byte, doc *parser.QueryDoc, stmt *parser.SelectStm
 
 // Only a single-source literal equality can be checked before loading
 // payloads. Keep the ordinary WHERE evaluation for retained versions.
-func temporalIDFilter(ctx context.Context, src []byte, doc *parser.QueryDoc, stmt *parser.SelectStmt) *string {
+func temporalLiteralFilter(ctx context.Context, src []byte, doc *parser.QueryDoc, stmt *parser.SelectStmt, column string) *string {
 	if stmt == nil || len(stmt.Joins) != 0 || mixedGraphReadFrom(ctx) != nil || stmt.WhereExpr.Kind != parser.NodeKindBinaryExpr {
 		return nil
 	}
@@ -253,7 +260,7 @@ func temporalIDFilter(ctx context.Context, src []byte, doc *parser.QueryDoc, stm
 		return nil
 	}
 	id := doc.Identifiers[be.Left.ID]
-	if id.QualEnd > id.QualStart || sourceSpan(src, id.Start, id.End) != "id" {
+	if id.QualEnd > id.QualStart || sourceSpan(src, id.Start, id.End) != column {
 		return nil
 	}
 	literal := doc.Strings[be.Right.ID]

@@ -28,7 +28,7 @@ type versionPoint struct {
 type versionTree struct {
 	minStart, maxEnd uint64
 	axis             int
-	split            float32
+	split, leftMax   float32
 	left, right      *versionTree
 	points           []versionPoint
 }
@@ -130,6 +130,19 @@ func buildVersionTree(ctx context.Context, points []versionPoint, depth int) *ve
 		}
 	}
 	n.axis = planVectorPartition(points, depth)
+	// Identical lifetimes cannot be separated by time. Use a balanced
+	// spatial partition without sorting wide records at every level.
+	if n.axis == timePartition && len(points[0].vector) > 32 {
+		if mid, same := n.splitUniformVersions(points, depth); same {
+			if mid == 0 {
+				n.points = points
+				return n
+			}
+			n.left = buildVersionTree(ctx, points[:mid], depth+1)
+			n.right = buildVersionTree(ctx, points[mid:], depth+1)
+			return n
+		}
+	}
 	if n.axis == flatPartition {
 		n.points = points
 		return n
@@ -138,12 +151,57 @@ func buildVersionTree(ctx context.Context, points []versionPoint, depth int) *ve
 	if n.axis >= 0 {
 		sort.Slice(points, func(i, j int) bool { return points[i].vector[n.axis] < points[j].vector[n.axis] })
 		n.split = points[mid].vector[n.axis]
+		n.leftMax = points[mid-1].vector[n.axis]
 	} else {
 		sort.Slice(points, func(i, j int) bool { return points[i].from < points[j].from })
 	}
 	n.left = buildVersionTree(ctx, points[:mid], depth+1)
 	n.right = buildVersionTree(ctx, points[mid:], depth+1)
 	return n
+}
+
+// Return a flat leaf for an uninformative or very skewed split.
+func (n *versionTree) splitUniformVersions(points []versionPoint, depth int) (int, bool) {
+	first := points[0]
+	axis := depth % len(first.vector)
+	lo, hi := first.vector[axis], first.vector[axis]
+	for _, p := range points[1:] {
+		if p.from != first.from || p.until != first.until {
+			return 0, false
+		}
+		x := p.vector[axis]
+		if x < lo {
+			lo = x
+		} else if x > hi {
+			hi = x
+		}
+	}
+	// Below 256 wide vectors the extra spatial partition costs more to
+	// build than it saves on clustered scans.
+	if len(points) <= 256 || lo == hi {
+		return 0, true
+	}
+	pivot := (float64(lo) + float64(hi)) / 2
+	mid := 0
+	for i, p := range points {
+		x := p.vector[axis]
+		if float64(x) <= pivot {
+			if x > lo {
+				lo = x
+			}
+			points[mid], points[i] = points[i], points[mid]
+			mid++
+		} else {
+			if x < hi {
+				hi = x
+			}
+		}
+	}
+	if min(mid, len(points)-mid) < len(points)/8 {
+		return 0, true
+	}
+	n.axis, n.leftMax, n.split = axis, lo, hi
+	return mid, true
 }
 
 type neighborHeap []TemporalNeighbor
@@ -211,9 +269,14 @@ func (idx *TemporalVectorIndex) collectNeighbors(ctx context.Context, at uint64,
 			a, b := n.left, n.right
 			var delta float64
 			if n.axis >= 0 {
-				delta = float64(q[n.axis]) - float64(n.split)
-				if delta > 0 {
+				// The far subtree is separated from q by at least one
+				// coordinate gap. Its square is a lower bound on squared L2.
+				x := q[n.axis]
+				if x > n.leftMax {
 					a, b = b, a
+					delta = float64(x) - float64(n.leftMax)
+				} else {
+					delta = float64(n.split) - float64(x)
 				}
 			}
 			visit(a)
@@ -222,7 +285,10 @@ func (idx *TemporalVectorIndex) collectNeighbors(ctx context.Context, at uint64,
 			}
 			return
 		}
-		for _, p := range n.points {
+		for i, p := range n.points {
+			if i&255 == 0 && i != 0 && ctx.Err() != nil {
+				return
+			}
 			if at != 0 && (p.from > at || p.until != 0 && p.until <= at) {
 				continue
 			}
@@ -282,7 +348,10 @@ func (idx *TemporalVectorIndex) ClustersAt(ctx context.Context, at uint64, maxSq
 		if n == nil || ctx.Err() != nil || at < n.minStart || at >= n.maxEnd {
 			return
 		}
-		for _, p := range n.points {
+		for i, p := range n.points {
+			if i&255 == 0 && i != 0 && ctx.Err() != nil {
+				return
+			}
 			if at >= p.from && (p.until == 0 || at < p.until) {
 				records[p.id] = p.vector
 			}

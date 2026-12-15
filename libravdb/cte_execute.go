@@ -1021,7 +1021,7 @@ func (db *Database) virtualSourceRowsForSelect(ctx context.Context, src []byte, 
 	}
 	t := &doc.TableExprs[ref.ID]
 	if t.TemporalRange {
-		return db.temporalRangeRows(ctx, src, doc, t, params, temporalProjection(src, doc, stmt, params), temporalIDFilter(ctx, src, doc, stmt))
+		return db.temporalRangeRows(ctx, src, doc, t, params, temporalProjection(src, doc, stmt, params), temporalLiteralFilter(ctx, src, doc, stmt, "id"))
 	}
 	if t.IsFunction {
 		if t.Function.Kind != parser.NodeKindFunctionExpr || t.Function.ID < 0 || int(t.Function.ID) >= len(doc.FunctionExprs) {
@@ -1048,13 +1048,17 @@ func (db *Database) virtualSourceRowsForSelect(ctx context.Context, src []byte, 
 		}
 		name := strings.ToUpper(sourceSpan(src, fn.NameStart, fn.NameEnd))
 		switch name {
-		case "GRAPH_SEMIJOIN", "TEMPORAL_PATHS", "CAUSAL_LINEAGE", "VALID_AT", "TEMPORAL_STATS", "IMPACT_AT", "EVENT_PATTERN", "TEMPORAL_ROUTES", "GRAPH_REACH", "GRAPH_METRICS":
+		case "GRAPH_SEMIJOIN", "CAUSAL_DAG", "TEMPORAL_REACH", "TEMPORAL_HOP_COUNTS", "TEMPORAL_COUNTS", "CAUSAL_COMPACT", "TEMPORAL_PATHS", "CAUSAL_LINEAGE", "VALID_AT", "TEMPORAL_STATS", "IMPACT_AT", "EVENT_PATTERN", "TEMPORAL_ROUTES", "GRAPH_REACH", "GRAPH_METRICS":
 			var rows []virtualSQLRow
 			var err error
 			if name == "GRAPH_SEMIJOIN" {
 				rows, err = db.virtualGraphSemijoinRelationRows(ctx, args)
 			} else {
-				rows, err = db.temporalRelation(ctx, name, args, temporalProjection(src, doc, stmt, params))
+				projection := temporalProjection(src, doc, stmt, params)
+				if name == "CAUSAL_LINEAGE" {
+					projection.target = temporalLiteralFilter(ctx, src, doc, stmt, "target")
+				}
+				rows, err = db.temporalRelation(ctx, name, args, projection)
 			}
 			if err != nil {
 				return nil, err

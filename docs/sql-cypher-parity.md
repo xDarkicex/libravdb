@@ -457,3 +457,88 @@ and [history index comparison](../libravdb/graph_history_index_test.go).
 The latter compares the indexed and feed paths on the same database with
 32 unrelated edge commits and two relevant commits. Run it with
 `go test ./libravdb -run '^TestGraphHistoryIndexParity$' -bench '^BenchmarkGraphHistoryIndex$' -benchmem`.
+
+## Compact histories, multiple causes and temporal aggregates
+
+Enable `WithCypherMultiPathMatch(maxWork)` for these query-local relations.
+Their first argument names a CTE. Removed rows with `change_kind = 'removed'`
+do not participate. Use an explicit ORDER BY when order matters.
+
+### Return one history or a compact tree
+
+```sql
+WITH events AS (SELECT event_id, cause_id, provenance FROM signals)
+SELECT target, path_ids, path_provenance
+FROM causal_lineage('events', 'e0') l WHERE target = 'e42'
+```
+
+A simple unqualified target equality with a string literal can reconstruct
+only that target's path. Validation, depth limits and work charges are the
+same as for expanded lineage. Asking for every expanded path in a chain
+still produces quadratic output.
+
+```sql
+WITH events AS (SELECT event_id, cause_id, provenance FROM signals)
+SELECT origin, node_index, parent_index, target, hops, provenance
+FROM causal_compact('events', 'e0') c ORDER BY node_index
+```
+
+`causal_compact` accepts the same optional positive hop cap and unique
+event IDs as `causal_lineage`. Index zero denotes the implicit origin.
+Each child has a positive index greater than its parent's. To rebuild a
+path, follow parent indices to zero, reverse the child IDs and prepend the
+origin. Reverse the child provenance values without adding an origin value.
+Indices belong to one execution. Retain the complete compact result if
+later reconstruction is needed. A WHERE or LIMIT on the compact rows can
+omit a referenced parent. Compact traversal charges one unit per emitted
+node in addition to input validation and upstream cycle checks.
+
+### Count declared dependencies with multiple parents
+
+```sql
+WITH links AS (SELECT cause_id, event_id FROM dependencies)
+SELECT target, min_hops, max_hops, path_count
+FROM causal_dag('links', 'e0') d ORDER BY target
+```
+
+Each distinct text pair declares a directed dependency. Null or empty cause
+IDs declare roots and contribute no edge. Repeated nonempty pairs are an
+error. A child may have several different parents. The result includes
+`origin` and one row per reachable descendant. A diamond produces two
+paths to its shared descendant. Any cycle reachable from the origin is an
+error, even if the cycle excludes the origin. Incoming edges from outside
+the reachable subgraph contribute nothing. The work budget charges input
+rows and both discovery and topological processing of reachable edges.
+These are declared dependencies. They cannot establish intervention effects.
+
+### Count strictly increasing temporal walks
+
+```sql
+WITH events AS (SELECT src, dst, event_time FROM signals)
+SELECT target, walk_count FROM temporal_counts('events', 'a') t
+ORDER BY target
+```
+
+Use any one of the following sources with the same events CTE.
+
+| Source | Result |
+|---|---|
+| `temporal_counts('events','a')` | One row per target with the number of nonempty walks |
+| `temporal_reach('events','a')` | One target per reachable vertex, including a return to the origin |
+| `temporal_hop_counts('events','a',4)` | One row per nonzero target and hops combination, with walk_count for that exact length up to four |
+
+The event columns are nonempty text `src` and `dst`, plus `event_time`
+or, if absent, `snapshot_lsn`. The time axis follows `temporal_paths`.
+Each row represents an event, so parallel events contribute separately.
+A vertex can recur later. Equal timestamps form one batch. Each edge
+extends earlier walks and an edge from the origin starts a new walk.
+Only after the batch ends do these increments become available.
+Consequently an A to B event and a B to C event at the same time cannot
+form a two-hop walk. Reachability uses Boolean presence and cannot overflow.
+Counts and DAG path counts report an error on signed BIGINT overflow.
+
+These explicit aggregates read only endpoints, times and removal markers.
+They do not evaluate embeddings, vector drift or per-path payloads.
+Use `temporal_paths` for those semantics. Work charges cover input rows,
+events processed, and, for bounded counts, each active hop coefficient
+extended. An outer LIMIT does not truncate validation or counting.
