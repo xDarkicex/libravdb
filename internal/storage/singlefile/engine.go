@@ -1998,13 +1998,14 @@ func (e *Engine) replayWALFrom(lastApplied uint64, startOffset int64) error {
 	offset := startOffset
 	started := false
 	fileSize := stat.Size()
+	reader := replayReader{file: e.file, end: fileSize}
 	pending := make(map[uint64][]walRecord)
 	touchedCollections := make(map[string]struct{})
 	deltaProvider, _ := e.indexProvider.(IncrementalIndexRecoveryProvider)
 
 	for fileSize >= 16 && offset >= 0 && offset <= fileSize-16 {
 		headerBuf := make([]byte, 16)
-		if _, err := e.file.ReadAt(headerBuf, offset); err != nil {
+		if err := reader.read(headerBuf, offset, false); err != nil {
 			if errors.Is(err, io.EOF) {
 				break
 			}
@@ -2055,7 +2056,7 @@ func (e *Engine) replayWALFrom(lastApplied uint64, startOffset int64) error {
 		}
 
 		payload := make([]byte, chunk.PayloadLen)
-		if _, err := e.file.ReadAt(payload, offset+16); err != nil {
+		if err := reader.read(payload, offset+16, true); err != nil {
 			return err
 		}
 		calculated := crc32.Checksum(payload, castagnoli)
