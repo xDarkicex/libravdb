@@ -1159,22 +1159,6 @@ func (e *Engine) loadIndexes(chosen *metaPage) error {
 		return e.rebuildIndexesFromRecords()
 	}
 
-	// Skip the entire derived block only if the provider rejects every live
-	// collection regardless of the serialized format version. Mixed stores
-	// still need the normal checksum, frontier and version checks below.
-	if policy, ok := e.indexProvider.(interface{ MayRestoreIndexType(uint8) bool }); ok {
-		needed := false
-		for _, col := range e.state.Collections {
-			if !col.Deleted && policy.MayRestoreIndexType(uint8(col.Config.IndexType)) {
-				needed = true
-				break
-			}
-		}
-		if !needed {
-			return e.rebuildIndexesFromRecords()
-		}
-	}
-
 	// Read and validate the index chunk.
 	indexBlock, err := e.readChunkAt(chosen.IndexOffset)
 	if err != nil {
@@ -1258,6 +1242,9 @@ func (e *Engine) loadIndexes(chosen *metaPage) error {
 		}
 
 		if err := e.indexProvider.DeserializeIndex(entry.name, entry.payload, &collection.Config); err != nil {
+			if traceEnabled() {
+				log.Printf("singlefile: rebuilding index %q after restore failure: %v", entry.name, err)
+			}
 			if err := e.rebuildCollectionIndexFromRecords(entry.name, collection); err != nil {
 				return err
 			}

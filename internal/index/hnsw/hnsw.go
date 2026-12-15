@@ -4,8 +4,10 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"math"
 	"os"
 	"runtime"
@@ -1744,7 +1746,7 @@ func (h *Index) LoadFromDisk(ctx context.Context, path string) error {
 }
 
 // SerializeToBytes serializes the index to an in-memory byte slice using the
-// same binary format as SaveToDisk.
+// disk layout with a versioned checksum over the complete body.
 func (h *Index) SerializeToBytes() ([]byte, error) {
 	scratch := h.acquireSearchScratch()
 	defer h.releaseSearchScratch(scratch)
@@ -1768,12 +1770,24 @@ func (h *Index) SerializeToBytes() ([]byte, error) {
 		return nil, fmt.Errorf("failed to write metadata: %w", err)
 	}
 
-	writer.Flush()
-	return buf.Bytes(), nil
+	if err := writer.Flush(); err != nil {
+		return nil, err
+	}
+	data := buf.Bytes()
+	binary.LittleEndian.PutUint32(data[8:], snapshotVersion)
+	binary.LittleEndian.PutUint32(data[20:], crc32.ChecksumIEEE(data[24:]))
+	return data, nil
 }
 
-// DeserializeFromBytes restores the index from an in-memory byte slice.
+// DeserializeFromBytes populates a fresh, unpublished index. On failure
+// the caller must close it, releasing all partially allocated stores.
 func (h *Index) DeserializeFromBytes(ctx context.Context, data []byte) error {
+	if h.nodes == nil || h.nodes.Len() != 0 || h.size.Load() != 0 {
+		return fmt.Errorf("HNSW restore requires a fresh index")
+	}
+	if err := h.validateSnapshot(ctx, data); err != nil {
+		return err
+	}
 	reader := bufio.NewReader(bytes.NewReader(data))
 
 	if err := h.readHeader(reader); err != nil {

@@ -9,13 +9,12 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
+	"slices"
 	"sync/atomic"
 	"time"
 	"unsafe"
 
 	"github.com/xDarkicex/libravdb/internal/util"
-	"github.com/xDarkicex/memory"
 )
 
 const (
@@ -482,14 +481,8 @@ func (h *Index) readNodes(ctx context.Context, reader io.Reader) error {
 	// Initialize nodes slice
 	// h.nodes = newSegmentedNodeArray() handled
 
-	// Use the scratch arena for temporary per-node buffers (id bytes, vector
-	// data) so deserialization doesn't allocate on the Go heap.
-	arena := h.scratchPool.Get().(*memory.Arena)
-	defer func() {
-		arena.Reset()
-		h.scratchPool.Put(arena)
-	}()
-
+	// Put copies each vector into the index-owned store before reuse.
+	vector := make([]float32, h.config.Dimension)
 	// Read nodes
 	for i := uint32(0); i < nodeCount; i++ {
 		if i%1024 == 0 {
@@ -521,31 +514,23 @@ func (h *Index) readNodes(ctx context.Context, reader io.Reader) error {
 		if err := binary.Read(reader, binary.LittleEndian, &idLen); err != nil {
 			return err
 		}
-		idBytes, err := memory.ArenaSlice[byte](arena, int(idLen))
-		if err != nil {
-			return fmt.Errorf("arena allocate id bytes: %w", err)
+		if idLen == 0 || uint64(idLen) > h.config.idMapKeyBytes() {
+			return fmt.Errorf("invalid ID length %d", idLen)
 		}
-		idBytes = idBytes[:idLen]
+		idBytes := make([]byte, idLen)
 		if _, err := io.ReadFull(reader, idBytes); err != nil {
 			return err
 		}
-		// Clone to heap: idBytes is arena-backed and will be invalidated
-		// when the arena is Reset+returned to scratchPool below.
-		nodeID := strings.Clone(string(idBytes))
-
+		nodeID := string(idBytes)
 		// Read vector dimension
 		var vectorLen uint32
 		if err := binary.Read(reader, binary.LittleEndian, &vectorLen); err != nil {
 			return err
 		}
 
-		// Read vector data — arena-backed bulk read instead of
-		// binary.Read per element (reflection overhead × dim).
-		vector, err := memory.ArenaSlice[float32](arena, int(vectorLen))
-		if err != nil {
-			return fmt.Errorf("arena allocate vector: %w", err)
+		if vectorLen == 0 || int(vectorLen) != len(vector) {
+			return fmt.Errorf("invalid vector dimension %d", vectorLen)
 		}
-		vector = vector[:vectorLen]
 		raw := unsafe.Slice((*byte)(unsafe.Pointer(&vector[0])), int(vectorLen)*4)
 		if _, err := io.ReadFull(reader, raw); err != nil {
 			return err
@@ -578,9 +563,12 @@ func (h *Index) readNodes(ctx context.Context, reader io.Reader) error {
 				return fmt.Errorf("failed to restore raw vector into store: %w", err)
 			}
 			node.Slot = ref.Slot
-			if vec, err := h.rawVectorStore.Get(ref); err == nil {
-				node.setVector(vec)
+			vec, err := h.rawVectorStore.Get(ref)
+			if err != nil || len(vec) != h.config.Dimension {
+				h.releaseUnpublishedNode(node)
+				return fmt.Errorf("invalid restored vector for ordinal %d: %v", ordinal, err)
 			}
+			node.setVector(vec)
 		}
 
 		h.nodes.Set(ordinal, node)
@@ -592,8 +580,6 @@ func (h *Index) readNodes(ctx context.Context, reader io.Reader) error {
 			h.ordinalToID.Set(ordinal, nodeID)
 		}
 
-		// Reset the arena after each node to prevent exhaustion on large files
-		arena.Reset()
 	}
 
 	return nil
@@ -660,7 +646,14 @@ func (h *Index) readLinks(ctx context.Context, reader io.Reader) error {
 						return err
 					}
 				}
-				atomic.StoreUint32(&node.LinkCounts[level], connectionCount)
+				// Older graphs may contain redundant self edges and repeated neighbors.
+				valid := destSlice[:0]
+				for _, target := range destSlice[:connectionCount] {
+					if target != nodeIndex && !slices.Contains(valid, target) {
+						valid = append(valid, target)
+					}
+				}
+				atomic.StoreUint32(&node.LinkCounts[level], uint32(len(valid)))
 			} else {
 				// Skip the bytes if the level is invalid, to keep reader in sync
 				for k := uint32(0); k < connectionCount; k++ {
@@ -701,8 +694,7 @@ func (h *Index) rebuildIndexState() error {
 	// Reset state
 	h.size.Store(0)
 	h.nextOrdinal.Store(0)
-	/* maxLevel handled by globalState */
-	h.setEntryPoint(nil)
+	// Keep the serialized entry point when several nodes share the top level.
 
 	// Rebuild state from loaded nodes
 	for i := 0; i < h.nodes.Len(); i++ {

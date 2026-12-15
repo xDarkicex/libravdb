@@ -101,6 +101,22 @@ func (b *indexPersistenceBridge) DeserializeIndex(collectionName string, indexBy
 		idx.Close()
 		return fmt.Errorf("deserialize: load index for %s: %w", collectionName, err)
 	}
+	if IndexType(config.IndexType) == HNSW && b.engine != nil {
+		col, err := b.engine.GetCollection(collectionName)
+		if err != nil {
+			idx.Close()
+			return err
+		}
+		count, err := col.Count(context.Background())
+		if err != nil {
+			idx.Close()
+			return err
+		}
+		if size := idx.Size(); count != size {
+			idx.Close()
+			return fmt.Errorf("HNSW snapshot has %d nodes for %d records", size, count)
+		}
+	}
 	b.mu.Lock()
 	b.cache[collectionName] = idx
 	b.mu.Unlock()
@@ -273,16 +289,6 @@ func (b *indexPersistenceBridge) IndexTypeVersion(collectionName string) (indexT
 		return 0, 1
 	}
 	return uint8(col.config.IndexType), 1
-}
-
-// CanRestoreIndex keeps HNSW recovery on the record-rebuild path until its
-// off-heap deserializer has independent lifetime and corruption validation.
-func (b *indexPersistenceBridge) CanRestoreIndex(_ string, indexType uint8, _ uint16) bool {
-	return b.MayRestoreIndexType(indexType)
-}
-
-func (b *indexPersistenceBridge) MayRestoreIndexType(indexType uint8) bool {
-	return IndexType(indexType) != HNSW
 }
 
 // SnapshotVectors copies node vectors from provider-backed indexes into local

@@ -1,0 +1,89 @@
+package hnsw
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"hash/crc32"
+	"runtime"
+	"testing"
+
+	"github.com/xDarkicex/libravdb/internal/util"
+)
+
+func TestHNSWSnapshotRecovery(t *testing.T) {
+	ctx := context.Background()
+	fresh := func() *Index {
+		h, err := NewHNSW(&Config{Dimension: 2, M: 8, EfConstruction: 32, EfSearch: 16, ML: 1, Metric: util.L2Distance})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { h.Close() })
+		return h
+	}
+	source := fresh()
+	for i, id := range []string{"a", "b", "c"} {
+		if err := source.Insert(ctx, &VectorEntry{ID: id, Vector: []float32{float32(i), 1}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	data, err := source.SerializeToBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := fresh()
+	le := binary.LittleEndian
+	legacy := bytes.Clone(data)
+	le.PutUint32(legacy[8:], FormatVersion)
+	le.PutUint32(legacy[20:], source.calculateCRC32())
+	if err := fresh().DeserializeFromBytes(ctx, legacy); err != nil {
+		t.Fatalf("legacy checkpoint: %v", err)
+	}
+	flipped := bytes.Clone(data)
+	flipped[66] ^= 1 // A finite vector change detectable only by the full checksum.
+	if err := target.DeserializeFromBytes(ctx, flipped); err == nil {
+		t.Fatal("accepted damaged vector")
+	}
+
+	// Each fixture node has a one-byte ID, two floats and 17 bytes of framing.
+	const links = 52 + 3*26
+	for name, offset := range map[string]int{
+		"magic": 0, "version": 8, "checksum": 20, "slots": 48, "marker": 52,
+		"ordinal": 53, "ID length": 57, "dimension": 62, "level": 74,
+		"link tables": links, "degree": links + 16, "target": links + 20,
+		"entry": len(data) - 4,
+	} {
+		t.Run(name, func(t *testing.T) {
+			bad := bytes.Clone(data)
+			bad[offset] ^= 255
+			if offset >= 24 {
+				le.PutUint32(bad[20:], crc32.ChecksumIEEE(bad[24:]))
+			}
+			if err := target.DeserializeFromBytes(ctx, bad); err == nil || target.nodes.Len() != 0 {
+				t.Fatal("accepted or published malformed snapshot")
+			}
+		})
+	}
+	for i := 24; i < len(data); i++ {
+		bad := bytes.Clone(data[:i])
+		le.PutUint32(bad[20:], crc32.ChecksumIEEE(bad[24:]))
+		if err := target.DeserializeFromBytes(ctx, bad); err == nil {
+			t.Fatalf("accepted truncation at %d", i)
+		}
+	}
+	if err := target.DeserializeFromBytes(ctx, data); err != nil {
+		t.Fatal(err)
+	}
+	clear(data)
+	runtime.GC()
+	results, err := target.Search(ctx, []float32{1, 1}, 3, nil)
+	if err != nil || len(results) != 3 || results[0].ID != "b" {
+		t.Fatalf("search after GC: %v %v", results, err)
+	}
+	if err := target.Delete(ctx, "b"); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.Insert(ctx, &VectorEntry{ID: "d", Vector: []float32{4, 1}}); err != nil {
+		t.Fatal(err)
+	}
+}
