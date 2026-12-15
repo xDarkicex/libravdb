@@ -118,6 +118,7 @@ type cypherMultiPathQuery struct {
 	wideVertices            map[uint64]int
 	binding                 cypherMatchBinding
 	rows                    []virtualSQLRow
+	idStream                *cypherIDStream
 	vectorName              string
 	collectionName          string
 	work                    int
@@ -216,6 +217,7 @@ func (db *Database) executeCypherMultiPath(ctx context.Context, src []byte, doc 
 		return result, nil
 	}
 
+	q.prepareIDReturn()
 	if err := q.runPipeline(); err != nil {
 		return nil, err
 	}
@@ -224,7 +226,19 @@ func (db *Database) executeCypherMultiPath(ctx context.Context, src []byte, doc 
 
 func (q *cypherMultiPathQuery) finishReturn() (*SearchResults, error) {
 	db, src, doc, stmt, params, legacy := q.db, q.src, q.doc, q.stmt, q.params, q.legacy
-	rows, columns, err := db.projectCypherReturn(q.ctx, src, doc, stmt, q.rows, params, legacy)
+	var rows []virtualSQLRow
+	var columns []string
+	var err error
+	if s := q.idStream; s != nil {
+		rows, columns = s.rows, s.columns
+		if s.top != nil {
+			rows, err = s.finishTop(q.ctx)
+		} else if !s.windowed {
+			rows, columns, err = db.finishCypherProjection(q.ctx, src, doc, stmt, s.projections, columns, rows, params, legacy)
+		}
+	} else {
+		rows, columns, err = db.projectCypherReturn(q.ctx, src, doc, stmt, q.rows, params, legacy)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -361,6 +375,15 @@ func (q *cypherMultiPathQuery) planBuilder() cypherMatchPlanBuilder {
 func (q *cypherMultiPathQuery) plan() (*Collection, error) {
 	cacheKey, cacheable := q.cypherPlanCacheKey()
 	generation := q.db.catalogGeneration.Load()
+	var history graphHistoryPlans
+	if q.mixedRead != nil && len(q.outerScope) == 0 && !q.optionalSQLMatch && q.graphCollectionOverride == "" {
+		history = q.mixedRead.historyPlans
+		if plan, ok := history[q.stmt]; ok && plan.generation == generation {
+			q.stages = cloneCypherStages(plan.stages)
+			q.pathColumns = plan.pathColumns
+			return q.matchCollection(plan.vertices, plan.edges, plan.keys)
+		}
+	}
 	if cacheable {
 		if plan, ok := q.db.sqlPlanCache.findCypher(cacheKey, generation); ok {
 			q.stages = cloneCypherStages(plan.stages)
@@ -444,11 +467,16 @@ func (q *cypherMultiPathQuery) plan() (*Collection, error) {
 	}
 	q.stages = b.stages
 	q.pathColumns = b.pathColumns
-	if cacheable && q.write == nil {
-		q.db.sqlPlanCache.storeCypher(cacheKey, cypherCachedPlan{
+	if (cacheable || history != nil) && q.write == nil {
+		plan := cypherCachedPlan{
 			generation: generation, stages: cloneCypherStages(b.stages), pathColumns: b.pathColumns,
 			vertices: b.vertices, edges: b.edges, keys: b.keys,
-		})
+		}
+		if history != nil {
+			history[q.stmt] = plan
+		} else {
+			q.db.sqlPlanCache.storeCypher(cacheKey, plan)
+		}
 	}
 	return q.matchCollection(b.vertices, b.edges, b.keys)
 }
@@ -1096,7 +1124,13 @@ func (q *cypherMultiPathQuery) finishStage(i int) error {
 			if match := q.stages[i].match; match != nil {
 				match.matched = true
 			}
-			q.rows = append(q.rows, row)
+			if q.idStream != nil {
+				if err := q.streamIDRow(&row); err != nil {
+					return err
+				}
+			} else {
+				q.rows = append(q.rows, row)
+			}
 			if q.explain != nil {
 				q.explain[i].OutputRows++
 			}
@@ -1119,6 +1153,9 @@ func (q *cypherMultiPathQuery) advanceStage(i int) error {
 		}
 		if q.onBinding != nil {
 			return q.onBinding(q.binding)
+		}
+		if q.idStream != nil {
+			return q.streamIDRow(nil)
 		}
 		q.rows = append(q.rows, q.bindingRow(q.binding))
 		return nil

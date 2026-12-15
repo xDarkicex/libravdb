@@ -358,3 +358,15 @@ type TemporalReader interface {
 type TemporalRangeReader interface {
 	ListVersionsBetween(collectionName string, startLSN, endLSN uint64, fn func(*TemporalVersion) bool) error
 }
+
+// TemporalRangeOptions selects payloads and, optionally, one exact record ID.
+type TemporalRangeOptions struct {
+	ID               *string
+	Metadata, Vector bool
+}
+
+// OwnedTemporalRangeReader transfers each returned metadata map and vector
+// to the callback. Callers may omit either payload when only headers are needed.
+type OwnedTemporalRangeReader interface {
+	ListOwnedVersionsBetween(collectionName string, startLSN, endLSN uint64, opts TemporalRangeOptions, fn func(*TemporalVersion) bool) error
+}

@@ -112,6 +112,20 @@ func equalSimpleFTSLexeme(word, term string) bool {
 	return len(word) == 0 && len(term) == 0
 }
 
+// rankConjunction scores positive simple-dictionary terms in query order.
+// Repeated terms contribute repeatedly, and any missing term rejects the row.
+func (predicate *preparedFTSPredicate) rankConjunction(text string) float64 {
+	total := 0
+	for _, term := range predicate.terms {
+		count := countSimpleFTSTerm(text, term)
+		if count == 0 {
+			return 0
+		}
+		total += count
+	}
+	return float64(total) / float64(len(predicate.terms))
+}
+
 func countSimpleFTSTerm(text, term string) int {
 	count, start := 0, -1
 	for i, r := range text {

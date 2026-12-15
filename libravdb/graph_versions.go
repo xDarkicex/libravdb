@@ -57,13 +57,16 @@ func (db *Database) readGraphHistory(ctx context.Context, h sqlparse.GraphHistor
 	if h.Intervals {
 		open = make(map[string][]*SearchResult)
 	}
+	// Share only the compiled clauses within this range. Every visit still
+	// binds a fresh epoch, graph, vertices, and mutable match state.
+	plans := make(graphHistoryPlans)
 	visit := func(lsn uint64) error {
 		(*work)--
 		if *work <= 0 {
 			return ErrCypherMultiPathWorkBudget
 		}
 		point := context.WithValue(ctx, querySnapshotLSNKey{}, lsn)
-		rows, err := db.executeMixedWithBudget(point, src, doc, &doc.SelectStmts[root], params, legacy, config, work)
+		rows, err := db.executeMixedWithBudget(point, src, doc, &doc.SelectStmts[root], params, legacy, config, work, plans)
 		if err != nil {
 			return err
 		}
@@ -95,11 +98,11 @@ func (db *Database) readGraphHistory(ctx context.Context, h sqlparse.GraphHistor
 		if h.Changes || h.Intervals {
 			current := make([]historyRow, len(rows.Results))
 			for i, row := range rows.Results {
-				key, err := json.Marshal(row.Metadata)
+				key, err := historyRowKey(row.Metadata)
 				if err != nil {
 					return err
 				}
-				current[i] = historyRow{row, string(key)}
+				current[i] = historyRow{row, key}
 			}
 			if lsn != first || h.Intervals {
 				out.Results = appendHistoryChanges(out.Results, previous, current, lsn, open)
@@ -174,6 +177,7 @@ func (db *Database) readGraphHistory(ctx context.Context, h sqlparse.GraphHistor
 	return out, nil
 }
 
+type graphHistoryPlans map[*parser.SelectStmt]cypherCachedPlan
 type graphHistoryKey struct{}
 type graphHistoryRows map[*parser.SelectStmt][]virtualSQLRow
 type historyColumnsKey struct{}
@@ -223,7 +227,7 @@ func (db *Database) executeGraphHistory(ctx context.Context, src []byte, histori
 	}
 	ctx = context.WithValue(ctx, graphHistoryKey{}, materialized)
 	ctx = context.WithValue(ctx, historyColumnsKey{}, schemas)
-	return db.executeMixedWithBudget(ctx, src, doc, stmt, params, legacy, config, &work)
+	return db.executeMixedWithBudget(ctx, src, doc, stmt, params, legacy, config, &work, nil)
 }
 
 func (db *Database) graphHistoryBounds(ctx context.Context, h sqlparse.GraphHistory, params *optimizer.ParameterSet) (uint64, uint64, error) {
@@ -257,6 +261,47 @@ func (db *Database) graphHistoryBounds(ctx context.Context, h sqlparse.GraphHist
 	}
 	defer b.Close()
 	return a.LSN, b.LSN, nil
+}
+
+// The common graph projections are one ID or a pair of IDs. Build the
+// same canonical JSON as encoding/json for plain strings, so mixed rows
+// and values requiring escaping still compare by the original rules.
+func historyRowKey(values map[string]any) (string, error) {
+	if len(values) == 1 || len(values) == 2 {
+		var k, v string
+		first := true
+		for key, value := range values {
+			s, ok := value.(string)
+			if !ok || !plainHistoryString(key) || !plainHistoryString(s) {
+				break
+			}
+			if len(values) == 1 {
+				return `{"` + key + `":"` + s + `"}`, nil
+			}
+			if first {
+				k, v = key, s
+				first = false
+				continue
+			}
+			if key < k {
+				k, key = key, k
+				v, s = s, v
+			}
+			return `{"` + k + `":"` + v + `","` + key + `":"` + s + `"}`, nil
+		}
+	}
+	encoded, err := json.Marshal(values)
+	return string(encoded), err
+}
+
+func plainHistoryString(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < 0x20 || c >= 0x7f || c == '"' || c == '\\' || c == '<' || c == '>' || c == '&' {
+			return false
+		}
+	}
+	return true
 }
 
 type historyRow struct {

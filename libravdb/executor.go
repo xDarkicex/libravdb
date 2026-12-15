@@ -1348,6 +1348,10 @@ func (e *Executor) multiModalAnchors(ctx context.Context, left *Collection, join
 	if err != nil {
 		return nil, err
 	}
+	return e.multiModalAnchorsFromRecords(ctx, leftRecords, joins)
+}
+
+func (e *Executor) multiModalAnchorsFromRecords(ctx context.Context, leftRecords []Record, joins []optimizer.JoinPlan) ([]string, error) {
 	allowed := make(map[string]struct{}, len(leftRecords))
 	for _, record := range leftRecords {
 		allowed[record.ID] = struct{}{}
