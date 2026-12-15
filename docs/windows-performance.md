@@ -66,3 +66,37 @@ then to 116 KB with scratch reuse. This excludes file rewriting and
 does not measure graph-heavy compaction. Control medians varied from
 249 to 262 µs for replay and 43.4 to 44.6 µs for refresh. Compare within
 each pass because host load and filesystem timing varied between runs.
+
+## Third pass
+
+Baseline `c74086f` adds the graph scan, positional read and first-touch
+benchmarks. Median times below use five 500 ms samples with eight Go CPUs.
+
+| Operation | Baseline | Experiment |
+| --- | ---: | ---: |
+| Graph WAL selection and copying, 256 transactions of 128 edges | 666.052 µs | 388.208 µs |
+| Map, touch each page and unmap 32 MiB | 11.246 ms | 12.886 ms with PrefetchVirtualMemory |
+| One 4 KiB ReadAt | 2.792 µs | 3.290 µs with an overlapped handle |
+| One 16 KiB ReadAt | 4.274 µs | 4.814 µs with an overlapped handle |
+| Eight contiguous 16 KiB reads | 32.555 µs | 35.568 µs with native overlapped requests |
+
+Only the graph change shipped on this branch. Sizing the result before
+copying reduced allocation from 1,993,291 to 781,347 bytes per scan.
+The benchmark checks the retained edge and commit counts outside the
+timed loop. It excludes the remaining database rewrite and disk sync.
+
+The Windows prototypes were removed after measurement. The prefetch
+experiment requested the entire 32 MiB view before touching it. The
+single-read experiment wrapped a FILE_FLAG_OVERLAPPED handle in os.NewFile.
+The batch experiment used eight reusable event-backed OVERLAPPED structures
+and submitted reads before waiting for pending completions. Cache hits can
+complete immediately. A single ordinary 128 KiB read took 29.525 µs for the
+same batch. These warm-cache measurements do not predict cold storage behavior.
+
+Run the retained benchmarks separately to avoid competing for disk access.
+
+```powershell
+go test -run '^$' -bench BenchmarkGraphCompactScan -benchmem -benchtime=500ms -count=5 -cpu=8 ./internal/storage/singlefile
+go test -run '^$' -bench BenchmarkMappedFirstTouch -benchmem -benchtime=500ms -count=5 -cpu=8 ./internal/memory
+go test -run '^$' -bench 'BenchmarkPositionalRead|BenchmarkReadBatch' -benchmem -benchtime=500ms -count=5 -cpu=8 ./internal/storage/singlefile
+```

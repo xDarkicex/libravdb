@@ -77,6 +77,33 @@ func BenchmarkGraphCompactScan(b *testing.B) {
 	if !bytes.Equal(got, want) {
 		b.Fatal("graph WAL changed")
 	}
+	edges, commits := 0, 0
+	for len(got) > 0 {
+		if len(got) < 16 {
+			b.Fatal("short graph chunk")
+		}
+		end := 16 + int(decodeChunkHeader(got[:16]).PayloadLen)
+		if end < 16 || end > len(got) {
+			b.Fatal("invalid graph chunk length")
+		}
+		record, err := decodeWALRecord(got[16:end])
+		if err != nil {
+			b.Fatal(err)
+		}
+		if isEdgeBlock(record) {
+			block, err := decodeEdgeBlock(record.Payload)
+			if err != nil {
+				b.Fatal(err)
+			}
+			edges += block.n
+		} else if record.Header.RecordType == recordTypeTxCommit {
+			commits++
+		}
+		got = got[end:]
+	}
+	if edges != 256*len(rows) || commits != 256 {
+		b.Fatalf("preserved %d edges and %d commits", edges, commits)
+	}
 }
 
 func BenchmarkStoreIO(b *testing.B) {

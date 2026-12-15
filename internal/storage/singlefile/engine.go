@@ -4382,7 +4382,16 @@ func (e *Engine) collectCommittedGraphWALLocked() ([]byte, error) {
 		}
 		offset = chunkEnd
 	}
-	var preserved []byte
+	total := 0
+	for _, chunk := range chunks {
+		if graphTx[chunk.txID] && committedTx[chunk.txID] {
+			total += len(chunk.raw)
+		}
+	}
+	if total == 0 {
+		return nil, nil
+	}
+	preserved := make([]byte, 0, total)
 	for _, chunk := range chunks {
 		if graphTx[chunk.txID] && committedTx[chunk.txID] {
 			preserved = append(preserved, chunk.raw...)
