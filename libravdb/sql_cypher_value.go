@@ -512,7 +512,7 @@ func (q *cypherMultiPathQuery) testPredicate(ref parser.NodeRef, row virtualSQLR
 	if b, ok := value.(bool); ok {
 		return b, nil
 	}
-	return false, fmt.Errorf("Cypher WHERE expects a boolean")
+	return false, fmt.Errorf("predicate in Cypher WHERE expects a boolean")
 }
 
 func (b *cypherMatchPlanBuilder) addUnwind(expr, alias parser.NodeRef) error {

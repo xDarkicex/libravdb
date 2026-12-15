@@ -75,10 +75,10 @@ func WithGraphConfig(cfg GraphConfig) Option {
 func WithCypherMultiPathMatch(maxWork int) Option {
 	return func(c *Config) error {
 		if maxWork < 0 {
-			return fmt.Errorf("Cypher multi-path work budget must be non-negative")
+			return fmt.Errorf("multi-path work budget must be non-negative")
 		}
 		if maxWork > 0 && !lexerSupportsCypherMultiPath() {
-			return fmt.Errorf("Cypher multi-path MATCH requires a lexer with grouped MATCH support")
+			return fmt.Errorf("multi-path MATCH requires a lexer with grouped MATCH support")
 		}
 		c.cypherMultiPathWork = maxWork
 		return nil
