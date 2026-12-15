@@ -1323,6 +1323,9 @@ func (h *Index) searchLevelScratchValues(ctx context.Context, query []float32, e
 					enqueueNeighbor(neighborID, true)
 				}
 			}
+			if isQuery && h.pqMmap != nil && h.config.Quantization != nil {
+				h.pqMmap.PrepareScatter(scratch.prefetchedIDs, h.config.Quantization.Codebooks)
+			}
 			if useRawSIMDPtrL2 {
 				for i := len(scratch.prefetchPtrs) &^ 7; i < len(scratch.prefetchPtrs); i++ {
 					simd.PrefetchL1(scratch.prefetchPtrs[i])

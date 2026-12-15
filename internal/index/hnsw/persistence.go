@@ -180,6 +180,9 @@ func (h *Index) writeConfig(writer io.Writer) error {
 }
 
 func (h *Index) writeNodes(writer io.Writer) error {
+	if h.pqMmap != nil {
+		h.pqMmap.PrepareScan()
+	}
 	// Write total node count
 	nodeCount := uint32(h.nodes.Len())
 	if err := binary.Write(writer, binary.LittleEndian, nodeCount); err != nil {

@@ -13,7 +13,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"time"
 	"unsafe"
 
 	"github.com/xDarkicex/libravdb/internal/memory"
@@ -60,18 +59,53 @@ func fixture(path string, data []byte) {
 	check(windows.FlushFileBuffers(h))
 }
 
-func touch(path string, hint bool) uint64 {
+func touch(path string, mode string) uint64 {
 	m, err := memory.NewMemoryMap(path, 0, true)
 	check(err)
 	data := m.Data()
-	if hint {
+	if mode == "adaptiveDense" {
+		m.PrepareScan()
+	}
+	if mode == "prefetch" {
 		r := struct{ addr, length uintptr }{uintptr(unsafe.Pointer(&data[0])), uintptr(len(data))}
 		ok, _, err := prefetch.Call(uintptr(windows.CurrentProcess()), 1, uintptr(unsafe.Pointer(&r)), 0)
 		if ok == 0 {
 			panic(err)
 		}
 	}
-	sum := checksum(data)
+	var sum uint64
+	if mode == "sparse" || mode == "adaptiveSparse" || mode == "neighbors" || mode == "adaptiveNeighbors" {
+		var offsets [256]uint32
+		for i := range offsets {
+			offsets[i] = uint32(i*101%256) * (128 << 10) / 16
+		}
+		if mode == "adaptiveSparse" {
+			m.PrepareScatter(offsets[:], 16)
+		}
+		for i, off := range offsets {
+			if mode == "adaptiveNeighbors" && i%32 == 0 {
+				m.PrepareScatter(offsets[i:i+32], 16)
+			}
+			sum += uint64(data[off*16])
+		}
+	} else if mode == "mappedScatter" || mode == "adaptiveScatter" {
+		offsets := make([]uint32, size/(16<<10))
+		for i := range offsets {
+			offsets[i] = uint32(i * 613 % len(offsets))
+		}
+		for pos := 0; pos < len(offsets); pos += 256 {
+			batch := offsets[pos : pos+256]
+			if mode == "adaptiveScatter" {
+				m.PrepareScatter(batch, 16<<10)
+			}
+			for _, slot := range batch {
+				off := slot * (16 << 10)
+				sum += checksum(data[off : off+(16<<10)])
+			}
+		}
+	} else {
+		sum = checksum(data)
+	}
 	check(m.Close())
 	return sum
 }
@@ -155,15 +189,21 @@ func sample(dir string, volume windows.Handle, src, dst []byte, v variant, round
 	_, err := rand.Read(src)
 	check(err)
 	want := checksum(src)
+	if v.name == "sparse" || v.name == "adaptiveSparse" || v.name == "neighbors" || v.name == "adaptiveNeighbors" {
+		want = 0
+		for i := 0; i < size; i += 128 << 10 {
+			want += uint64(src[i])
+		}
+	}
 	fixture(path, src)
 	for _, state := range []string{"first", "repeat"} {
 		clear(dst)
 		before := diskRead(volume)
-		start := time.Now()
+		start := memory.PerformanceTick()
 		var got uint64
 		switch {
 		case v.width == 0:
-			got = touch(path, v.name == "prefetch")
+			got = touch(path, v.name)
 		case v.depth == 0:
 			syncRead(path, dst, v.width, v.stride)
 			got = checksum(dst)
@@ -171,7 +211,7 @@ func sample(dir string, volume windows.Handle, src, dst []byte, v variant, round
 			queuedRead(path, dst, v.width, v.depth, v.stride)
 			got = checksum(dst)
 		}
-		elapsed := time.Since(start)
+		elapsed := memory.PerformanceElapsed(start)
 		count := diskRead(volume) - before
 		if got != want || (v.width != 0 && !bytes.Equal(src, dst)) {
 			panic("page checksum mismatch")
@@ -182,6 +222,7 @@ func sample(dir string, volume windows.Handle, src, dst []byte, v variant, round
 
 func main() {
 	rounds := flag.Int("rounds", 7, "paired rounds")
+	workload := flag.String("workload", "all", "all, dense, scatter, neighbors or sparse")
 	flag.Parse()
 	check(prefetch.Find())
 	dir, err := os.MkdirTemp("", "libra-cold-")
@@ -204,13 +245,23 @@ func main() {
 		{"sync128", 131072, 0, 1},
 		{"scatter16", 16384, 0, 613}, {"scatter16x1", 16384, 1, 613}, {"scatter16x8", 16384, 8, 613},
 	}
+	switch *workload {
+	case "neighbors":
+		modes = []variant{{name: "neighbors"}, {name: "adaptiveNeighbors"}}
+	case "sparse":
+		modes = []variant{{name: "sparse"}, {name: "adaptiveSparse"}}
+	case "dense":
+		modes = []variant{{name: "map"}, {name: "adaptiveDense"}}
+	case "scatter":
+		modes = []variant{{name: "mappedScatter"}, {name: "adaptiveScatter"}}
+	case "all":
+	default:
+		panic("unknown workload")
+	}
 	fmt.Println("round,mode,pass,ns,volume_read_bytes")
 	for r := 0; r < *rounds; r++ {
 		for j := range modes {
 			i := (r + j) % len(modes)
-			if r%2 != 0 {
-				i = len(modes) - 1 - i
-			}
 			sample(dir, volume, src, dst, modes[i], r)
 		}
 	}

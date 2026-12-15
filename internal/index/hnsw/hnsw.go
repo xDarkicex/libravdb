@@ -1439,6 +1439,9 @@ func (h *Index) refreshNodeVectorViewsFromRawStore(slotByOrdinal bool) {
 	if h.rawVectorStore == nil {
 		return
 	}
+	if store, ok := h.rawVectorStore.(*MmapRawVectorStore); ok && store.mmap != nil {
+		store.mmap.PrepareScan()
+	}
 	for i := 0; i < h.nodes.Len(); i++ {
 		node := h.nodes.Get(uint32(i))
 		if node == nil {

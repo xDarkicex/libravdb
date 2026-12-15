@@ -140,3 +140,50 @@ pending completions. Compare within each access pattern. Prefetching is
 a candidate for cold, dense mapping scans. Queuing is a candidate for
 independent scattered reads. Neither result establishes an end-to-end
 speedup for database queries or startup.
+
+## Adaptive mapped reads
+
+The HNSW raw vector refresh and compressed node serialization paths signal
+dense scans. HNSW search supplies compressed neighbor slots before scoring.
+Windows samples three mapped pages on read-only mappings of at least 8 MiB.
+Two touches taking at least 40 µs each trigger a hint. This threshold was
+chosen on the test machine and can misclassify busy or faster systems.
+Dense scans hint the first 32 MiB at most. Sparse reads queue up to eight
+4 KiB reads on a separate handle to the same file, draining each group
+before continuing. All results still come from the original mapping.
+
+Sparse selection requires at least 32 slots, codes up to 256 bytes, and
+at least 24 distinct 128 KiB regions covering half or more of the sampled
+slots. At most 256 slots are inspected per call. The region filter can
+conservatively skip hints on large files. Queuing wide 16 KiB blocks
+increased the cold median from 100.71 to 107.86 ms during development,
+so wide records bypass the queue.
+
+Run these commands individually on Windows. The harness alternates the
+unhinted and adaptive modes between rounds and uses QueryPerformanceCounter
+for elapsed times. Each mode uses its own fresh 32 MiB file followed by
+an immediate reread. See [raw measurements](windows-adaptive-io.csv).
+
+```powershell
+go run ./scripts/coldio -workload dense -rounds 9
+go run ./scripts/coldio -workload neighbors -rounds 9
+go run ./scripts/coldio -workload sparse -rounds 9
+go run ./scripts/coldio -workload scatter -rounds 9
+```
+
+Nine-run medians in milliseconds. The sparse fixtures touch one byte of
+a 16-byte code in each of 256 scattered 128 KiB regions. The two batch
+sizes cover the same total number of slots.
+
+| Mapped access | Cold baseline | Cold adaptive | Warm baseline | Warm adaptive |
+| --- | ---: | ---: | ---: | ---: |
+| Dense page scan | 35.959 | 28.190 | 11.405 | 11.205 |
+| Eight groups of 32 neighbors | 56.120 | 26.335 | 0.731 | 0.668 |
+| One group of 256 neighbors | 52.901 | 17.427 | 0.626 | 0.596 |
+| Wide scattered blocks, bypassed | 96.082 | 96.988 | 10.676 | 10.594 |
+
+These benchmarks call the same mapping helpers as HNSW and include the
+hint cost. They exclude graph traversal, scoring and serialization.
+The cold sparse runs read fewer bytes because they avoid broad read-ahead.
+All immediate repeats reported zero volume read bytes. Small warm timing
+differences may be noise. The thresholds need validation on other hardware.
