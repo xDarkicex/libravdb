@@ -887,7 +887,11 @@ func (h *Index) greedySearchLevelValue(ctx context.Context, query []float32, ent
 		return util.Candidate{}, false, nil
 	}
 
-	currentDistance, err := h.computeDistanceOptimized(query, current, queryState)
+	// Publish one counter update per greedy descent, including early exits.
+	var evaluations int64
+	defer func() { h.distanceToQuery.Add(evaluations) }()
+	evaluations++
+	currentDistance, err := h.distanceToNode(query, current, queryState)
 	if err != nil {
 		return util.Candidate{}, false, err
 	}
@@ -916,7 +920,8 @@ func (h *Index) greedySearchLevelValue(ctx context.Context, query []float32, ent
 				continue
 			}
 
-			neighborDistance, err := h.computeDistanceOptimized(query, neighborNode, queryState)
+			evaluations++
+			neighborDistance, err := h.distanceToNode(query, neighborNode, queryState)
 			if err != nil {
 				return util.Candidate{}, false, err
 			}
@@ -939,7 +944,8 @@ func (h *Index) greedySearchLevelValue(ctx context.Context, query []float32, ent
 				continue
 			}
 
-			neighborDistance, err := h.computeDistanceOptimized(query, neighborNode, queryState)
+			evaluations++
+			neighborDistance, err := h.distanceToNode(query, neighborNode, queryState)
 			if err != nil {
 				return util.Candidate{}, false, err
 			}
@@ -1497,7 +1503,10 @@ func (h *Index) normalizeQuantizedDistance(distance float32) float32 {
 // computeDistanceOptimized provides optimized distance computation with error handling
 func (h *Index) computeDistanceOptimized(query []float32, node *Node, queryState any) (float32, error) {
 	h.distanceToQuery.Add(1)
+	return h.distanceToNode(query, node, queryState)
+}
 
+func (h *Index) distanceToNode(query []float32, node *Node, queryState any) (float32, error) {
 	if node == nil {
 		return -1, fmt.Errorf("node is nil")
 	}

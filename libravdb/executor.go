@@ -46,7 +46,7 @@ func recordsVisibleInContext(ctx context.Context, col *Collection) ([]Record, er
 // forEachVisibleRecord keeps the ordinary live aggregate path streaming. The
 // epoch and transaction paths still use their merged record snapshots because
 // those overlays are not represented by the collection's committed iterator.
-func forEachVisibleRecord(ctx context.Context, col *Collection, fn func(Record) error) error {
+func forEachVisibleRecord(ctx context.Context, col *Collection, columns []string, fn func(Record) error) error {
 	if epochFromContext(ctx) != nil || transactionFromContext(ctx) != nil {
 		records, err := recordsVisibleInContext(ctx, col)
 		if err != nil {
@@ -61,7 +61,7 @@ func forEachVisibleRecord(ctx context.Context, col *Collection, fn func(Record) 
 	}
 
 	var examined int
-	err := col.Iterate(ctx, func(record Record) error {
+	err := col.iterateProjected(ctx, columns, func(record Record) error {
 		examined++
 		if err := ctx.Err(); err != nil {
 			return err
@@ -96,7 +96,16 @@ func forEachAggregateRecord(ctx context.Context, col *Collection, plan *optimize
 		}
 		return callbackErr
 	}
-	return forEachVisibleRecord(ctx, col, fn)
+	// Only unfiltered live aggregates have a known, complete set of inputs.
+	var columns []string
+	if plan != nil && len(plan.Predicates) == 0 && len(plan.PredicateAlternatives) == 0 && len(plan.FTSPredicates) == 0 {
+		columns = make([]string, 0, len(plan.GroupByColumns)+1)
+		columns = append(columns, plan.GroupByColumns...)
+		if plan.AggregateColumn != "" {
+			columns = append(columns, plan.AggregateColumn)
+		}
+	}
+	return forEachVisibleRecord(ctx, col, columns, fn)
 }
 
 func newExecutor(db *Database) *Executor {
@@ -5777,10 +5786,15 @@ func (e *Executor) executeJoin(ctx context.Context, plan *optimizer.PhysicalPlan
 	if len(plan.Joins) > 0 && plan.Joins[0].LeftAlias != "" {
 		leftAlias = plan.Joins[0].LeftAlias
 	}
+	leftColumns := collectionColumns(leftCol)
+	early := leftJoinFilters(plan, leftAlias)
 	rows := make([]sqlJoinRow, 0, len(leftRecords))
 	for i := range leftRecords {
 		record := &leftRecords[i]
-		rows = append(rows, sqlJoinRow{Sources: map[string]*Record{leftAlias: record}, Schemas: map[string][]string{leftAlias: collectionColumns(leftCol)}, BaseAlias: leftAlias})
+		if len(early) > 0 && !matchesLeftFilters(record, early) {
+			continue
+		}
+		rows = append(rows, sqlJoinRow{Sources: map[string]*Record{leftAlias: record}, Schemas: map[string][]string{leftAlias: leftColumns}, BaseAlias: leftAlias})
 	}
 
 	for _, join := range plan.Joins {
@@ -5978,26 +5992,97 @@ func metadataFieldTypeToCatalogType(fieldType FieldType) uint16 {
 	}
 }
 
+// Only push qualified conjuncts through joins that preserve the original
+// left binding. Keep the final WHERE check authoritative.
+func leftJoinFilters(plan *optimizer.PhysicalPlan, alias string) []optimizer.RelationalPredicate {
+	if alias == "" || len(plan.PredicateAlternatives) != 0 {
+		return nil
+	}
+	for _, join := range plan.Joins {
+		if join.JoinType != uint8(parser.JoinInner) && join.JoinType != uint8(parser.JoinLeft) {
+			return nil
+		}
+		rightAlias := join.RightAlias
+		if rightAlias == "" {
+			rightAlias = join.CollectionName
+		}
+		if rightAlias == alias {
+			return nil
+		}
+	}
+	var early []optimizer.RelationalPredicate
+	for _, p := range plan.Predicates {
+		if p.Alias == alias {
+			early = append(early, p)
+		}
+	}
+	return early
+}
+
+func matchesLeftFilters(record *Record, filters []optimizer.RelationalPredicate) bool {
+	r := SearchResult{ID: record.ID, Metadata: record.Metadata}
+	for _, p := range filters {
+		if !predicateMatches(&r, p) {
+			return false
+		}
+	}
+	return true
+}
+
 func applyRelationalJoin(left []sqlJoinRow, right []Record, rightColumns []string, join optimizer.JoinPlan) []sqlJoinRow {
 	rightAlias := join.RightAlias
 	if rightAlias == "" {
 		rightAlias = join.CollectionName
 	}
 	next := make([]sqlJoinRow, 0)
-	rightMatched := make([]bool, len(right))
-	for _, leftRow := range left {
-		matched := false
-		for j := range right {
-			rightRow := right[j]
-			if !joinRowsMatch(leftRow, rightRow, join) {
+	outerRight := join.JoinType == uint8(parser.JoinRight) || join.JoinType == uint8(parser.JoinFull)
+	var rightMatched []bool
+	if outerRight {
+		rightMatched = make([]bool, len(right))
+	}
+	// One-based chains keep zero as the missing key. Build backwards so
+	// duplicate matches retain the nested loop's right-side order.
+	var heads map[string]int
+	var links []int
+	if len(left) > 1 && len(right) > 1 && join.JoinType != uint8(parser.JoinCross) && join.LeftColumn != "" && join.RightColumn != "" {
+		heads = make(map[string]int, len(right))
+		links = make([]int, len(right))
+		for j := len(right) - 1; j >= 0; j-- {
+			if len(join.RightPredicates) > 0 && !recordMatchesPredicates(right[j], join.RightPredicates) {
 				continue
 			}
+			if key, ok := joinRecordValue(right[j], join.RightColumn); ok {
+				links[j] = heads[key]
+				heads[key] = j + 1
+			}
+		}
+	}
+	for _, leftRow := range left {
+		matched := false
+		emit := func(j int) {
 			matched = true
-			rightMatched[j] = true
+			if outerRight {
+				rightMatched[j] = true
+			}
 			joined := leftRow.clone()
-			joined.Sources[rightAlias] = &rightRow
+			joined.Sources[rightAlias] = &right[j]
 			joined.Schemas[rightAlias] = rightColumns
 			next = append(next, joined)
+		}
+		if heads != nil {
+			if record := leftRow.Sources[join.LeftAlias]; record != nil {
+				if key, ok := joinRecordValue(*record, join.LeftColumn); ok {
+					for pos := heads[key]; pos != 0; pos = links[pos-1] {
+						emit(pos - 1)
+					}
+				}
+			}
+		} else {
+			for j := range right {
+				if joinRowsMatch(leftRow, right[j], join) {
+					emit(j)
+				}
+			}
 		}
 		if !matched && (join.JoinType == uint8(parser.JoinLeft) || join.JoinType == uint8(parser.JoinFull)) {
 			joined := leftRow.clone()
@@ -6006,7 +6091,7 @@ func applyRelationalJoin(left []sqlJoinRow, right []Record, rightColumns []strin
 			next = append(next, joined)
 		}
 	}
-	if join.JoinType == uint8(parser.JoinRight) || join.JoinType == uint8(parser.JoinFull) {
+	if outerRight {
 		for j := range right {
 			if rightMatched[j] {
 				continue
@@ -6071,6 +6156,12 @@ func joinedRowMatchesPredicates(row sqlJoinRow, predicates []optimizer.Relationa
 func joinRecordValue(record Record, column string) (string, bool) {
 	if strings.EqualFold(column, "id") {
 		return record.ID, record.ID != ""
+	}
+	if value, ok := record.Metadata[column]; ok {
+		if value == nil {
+			return "", false
+		}
+		return recordMetaToString(value), true
 	}
 	for name, value := range record.Metadata {
 		if strings.EqualFold(name, column) {
@@ -8113,7 +8204,9 @@ func collectGraphJoinPaths(start uint64, edges []EdgePlan, maxHops int, neighbor
 		maxHops = 1 << 20
 	}
 	queue := []graphPathTraversalState{{node: start, nodes: []uint64{start}}}
-	visited := make(map[[3]uint64]struct{})
+	// BFS keeps the first path per (node, band, step). Mark it when
+	// queued so converging paths never allocate duplicate histories.
+	visited := map[[3]uint64]struct{}{{start, 0, 0}: {}}
 	lastBand := len(edges) - 1
 	for len(queue) > 0 {
 		current := queue[0]
@@ -8121,11 +8214,6 @@ func collectGraphJoinPaths(start uint64, edges []EdgePlan, maxHops int, neighbor
 		if current.band < 0 || current.band >= len(edges) {
 			continue
 		}
-		key := [3]uint64{current.node, uint64(current.band), uint64(current.step)}
-		if _, seen := visited[key]; seen {
-			continue
-		}
-		visited[key] = struct{}{}
 		band := edges[current.band]
 
 		if current.band == lastBand && current.step >= band.Min &&
@@ -8144,6 +8232,11 @@ func collectGraphJoinPaths(start uint64, edges []EdgePlan, maxHops int, neighbor
 				if !band.MatchesWithProperties(view.Edge, view.Properties) {
 					continue
 				}
+				key := [3]uint64{view.Edge.Target, uint64(current.band), uint64(current.step + 1)}
+				if _, seen := visited[key]; seen {
+					continue
+				}
+				visited[key] = struct{}{}
 				nodes := make([]uint64, len(current.nodes)+1)
 				copy(nodes, current.nodes)
 				nodes[len(current.nodes)] = view.Edge.Target
@@ -8167,6 +8260,7 @@ func collectGraphJoinPaths(start uint64, edges []EdgePlan, maxHops int, neighbor
 		if current.band < lastBand && current.step >= band.Min {
 			nextKey := [3]uint64{current.node, uint64(current.band + 1), 0}
 			if _, seen := visited[nextKey]; !seen {
+				visited[nextKey] = struct{}{}
 				next := current
 				next.band++
 				next.step = 0
