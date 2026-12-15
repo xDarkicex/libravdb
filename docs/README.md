@@ -7,6 +7,18 @@ Its recipes share a fixture and build on earlier commits.
 
 ## Supported queries
 
+### Combining query models
+
+[Run the incident investigation](queries/combinations.md) to see which
+evidence qualified at each commit and why the winner changed.
+
+[Vector + graph](queries/combinations.md#vector-and-graph) · [Vector + SQL](queries/combinations.md#vector-and-sql) ·
+[Graph + SQL](queries/combinations.md#graph-and-sql) · [Graph + causality](queries/combinations.md#graph-and-causality) ·
+[Graph + temporal](queries/combinations.md#graph-and-temporal) ·
+[All five in one statement](unified-query-cookbook.md#rank-historical-evidence-by-causal-lineage)
+
+### Language references
+
 | Reference | Use it to check |
 | --- | --- |
 | [SQL](queries/sql.md) | DDL, writes, joins, CTEs, windows, full text, JSON, transactions and PostgreSQL compatibility |

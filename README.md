@@ -128,6 +128,18 @@ and run the schema and seed statements only once.
 
 ## Query guide
 
+### Combining query models
+
+[Run the incident investigation](docs/queries/combinations.md) to see which
+evidence qualified at each commit and why the winner changed.
+
+[Vector + graph](docs/queries/combinations.md#vector-and-graph) · [Vector + SQL](docs/queries/combinations.md#vector-and-sql) ·
+[Graph + SQL](docs/queries/combinations.md#graph-and-sql) · [Graph + causality](docs/queries/combinations.md#graph-and-causality) ·
+[Graph + temporal](docs/queries/combinations.md#graph-and-temporal) ·
+[All five in one statement](docs/unified-query-cookbook.md#rank-historical-evidence-by-causal-lineage)
+
+### Language references
+
 | I want to… | Start here |
 | --- | --- |
 | Define tables, join rows, aggregate or use window functions | [Supported SQL](docs/queries/sql.md) |

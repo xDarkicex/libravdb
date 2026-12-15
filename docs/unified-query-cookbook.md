@@ -5,12 +5,14 @@ document? Which route carried information even though its links never
 existed together? Would a policy correction have changed the evidence
 retrieved for a past decision?
 
-These recipes use one small database. Each section builds on the previous
+The [incident investigation](#rank-historical-evidence-by-causal-lineage) uses a separate fixture.
+The remaining recipes use one small database. Each section builds on the previous
 one. Run the statements in order, or use the checkpoints to revisit
 earlier states.
 
 | Question | Combine |
 | --- | --- |
+| [Which evidence qualified at a past commit?](#rank-historical-evidence-by-causal-lineage) | SQL, vector ranking, graph traversal, causal lineage and snapshots, with a separate fixture |
 | [Which neighbors are eligible?](#rank-eligible-neighbors) | SQL filters, graph bindings, vector distance, optional matches |
 | [How do I get the best result for each seed?](#rank-per-seed) | Correlated CALL, native MATCH in a CTE, window functions |
 | [Which results have several kinds of support?](#combine-ranking-signals) | Graph counts, lexical relevance, vector distance, reciprocal rank fusion |
@@ -840,6 +842,53 @@ The Go examples use `context`, `errors`, `fmt`, `time`, and
 `github.com/xDarkicex/libravdb/libravdb`. See the
 [analytics and watcher tests](../libravdb/temporal_analytics_test.go)
 and [index tests](../libravdb/temporal_vector_index_test.go).
+
+## Rank historical evidence by causal lineage
+
+**Which operations note was closest to the query vector, reachable from
+the incident log and associated with a descendant of alert `a` at the
+selected commit?**
+
+Use the separate [incident fixture](queries/combinations.md#incident-fixture)
+in a fresh database. You can skip the earlier recipes. Bind `$q` to
+`[]float32{0, 1}`. Run this single statement twice, binding `$known` first
+to `before` and then to `after`.
+
+```sql
+WITH events AS (
+  SELECT event_id, cause_id, provenance, note_id FROM alerts AS OF LSN $known
+), effects AS (
+  SELECT target, note_id, hops, path_provenance FROM causal_lineage('events','a') l
+), links AS (
+  MATCH (s {id:'log'})-[:SUPPORTS]->(n)
+  RETURN n.id AS note, n.team AS team, n.vec AS embedding
+)
+SELECT e.target AS event, g.note AS note, e.hops AS depth,
+       e.path_provenance AS evidence, g.embedding <-> $q AS dist
+FROM effects e JOIN links g ON e.note_id = g.note
+WHERE g.team = 'ops'
+ORDER BY dist, note LIMIT 1
+```
+
+| Snapshot | Event | Note | Depth | Evidence | Squared L2 |
+| --- | --- | --- | ---: | --- | ---: |
+| before | b | trace | 1 | sensor | 1 |
+| after | c | fix | 2 | sensor → review | 0 |
+
+1. **Temporal** — `AS OF LSN` pins this mixed point read. The alerts,
+   graph edges, team properties and embeddings share one committed view.
+2. **Causal** — `causal_lineage` follows parent IDs from `a`. It excludes
+   `aside` even though that note has an exact vector match.
+3. **Graph** — MATCH requires a direct `SUPPORTS` edge. The fix is already
+   a descendant’s note at the first checkpoint, but its edge is missing.
+4. **SQL** — the join matches note IDs and the team predicate removes
+   the sales memo. The result contains one candidate per matching pair.
+5. **Vector** — squared L2 ranks the surviving embeddings. Once the new
+   edge is visible, `fix` wins without any change to its vector.
+
+The [pairwise queries](queries/combinations.md) show the intermediate
+candidates. For application validity as a second clock, see
+[the bitemporal recipe](#audit-a-bitemporal-decision).
 
 ## Execution notes
 
