@@ -51,13 +51,13 @@ func (a *temporalAxis) tick(v any) (int64, error) {
 	return tick, nil
 }
 
-func (db *Database) temporalRelation(ctx context.Context, name string, args []any) ([]virtualSQLRow, error) {
+func (db *Database) temporalRelation(ctx context.Context, name string, args []any, projection temporalReadProjection) ([]virtualSQLRow, error) {
 	arity := len(args)
 	valid := arity == 2
 	switch name {
-	case "TEMPORAL_PATHS", "CAUSAL_LINEAGE":
+	case "TEMPORAL_PATHS", "CAUSAL_LINEAGE", "CAUSAL_COMPACT":
 		valid = valid || arity == 3
-	case "TEMPORAL_ROUTES", "EVENT_PATTERN":
+	case "TEMPORAL_ROUTES", "EVENT_PATTERN", "TEMPORAL_HOP_COUNTS":
 		valid = arity == 3
 	case "GRAPH_REACH":
 		valid = valid || arity == 4
@@ -98,6 +98,12 @@ func (db *Database) temporalRelation(ctx context.Context, name string, args []an
 	if !ok || origin == "" {
 		return nil, fmt.Errorf("%s requires a nonempty origin ID", name)
 	}
+	if name == "CAUSAL_DAG" {
+		return causalDAG(ctx, rows, origin, budget)
+	}
+	if name == "TEMPORAL_COUNTS" || name == "TEMPORAL_REACH" {
+		return aggregateWalks(ctx, rows, origin, budget, name == "TEMPORAL_REACH")
+	}
 	depth := int64(len(rows))
 	if name == "TEMPORAL_ROUTES" {
 		return temporalRoutes(ctx, rows, origin, args[2], budget)
@@ -108,7 +114,11 @@ func (db *Database) temporalRelation(ctx context.Context, name string, args []an
 			return nil, fmt.Errorf("expected positive maximum depth")
 		}
 	}
-	return walkTemporalEvents(ctx, rows, origin, depth, name == "CAUSAL_LINEAGE", budget)
+	if name == "TEMPORAL_HOP_COUNTS" {
+		return hopCounts(ctx, rows, origin, depth, budget)
+	}
+	projection.compact = name == "CAUSAL_COMPACT"
+	return walkProjectedEvents(ctx, rows, origin, depth, projection.compact || name == "CAUSAL_LINEAGE", budget, projection)
 }
 
 func validAtRows(ctx context.Context, rows []virtualSQLRow, at any) ([]virtualSQLRow, error) {
@@ -161,7 +171,34 @@ type temporalEvent struct {
 // Temporal walks follow strictly increasing event time. Explicit lineage
 // follows cause IDs independently of arrival order (including late data).
 func walkTemporalEvents(ctx context.Context, rows []virtualSQLRow, origin string, depth int64, lineage bool, budget *mixedGraphRead) ([]virtualSQLRow, error) {
-	adjacency := make(map[string][]temporalEvent)
+	return walkProjectedEvents(ctx, rows, origin, depth, lineage, budget, temporalReadProjection{})
+}
+
+func walkProjectedEvents(ctx context.Context, rows []virtualSQLRow, origin string, depth int64, lineage bool, budget *mixedGraphRead, projection temporalReadProjection) ([]virtualSQLRow, error) {
+	fields := projection.fields
+	// Unique event IDs give each reachable child a single incoming path.
+	// Keep one row per child for grouping and DISTINCT, without expanding
+	// its history. COUNT can omit even those rows after cycle validation.
+	if lineage && projection.reduction != enumerateWalks {
+		fields = map[string]bool{"target": true, "hops": true}
+	}
+	needIDs := fields == nil || fields["path_ids"]
+	needTrace := fields == nil || fields["path_provenance"] || fields["path_times"]
+	// Only clone terminal metadata if the projection can observe it.
+	terminal := fields == nil || projection.preserveCase
+	for name := range fields {
+		switch name {
+		case "target", "origin", "hops", "path_ids":
+		case "path_provenance":
+			terminal = terminal || !lineage
+		case "path_times", "vector_drift":
+			terminal = terminal || lineage
+		default:
+			terminal = true
+		}
+	}
+	adjacency := make(map[string][]temporalEvent, min(len(rows), 256))
+	var unordered map[string]bool
 	var axis temporalAxis
 	from, to := "src", "dst"
 	if lineage {
@@ -204,6 +241,8 @@ func walkTemporalEvents(ctx context.Context, rows []virtualSQLRow, origin string
 			e.tick = tick
 			e.trace = instant
 			if v, exists := r.lookup("", "embedding"); exists && v != nil {
+				// A dimension error can depend on an individual path.
+				projection.reduction = enumerateWalks
 				e.embedding = vectorOperand(v)
 				if !finiteVector(e.embedding) {
 					return nil, fmt.Errorf("invalid event embedding")
@@ -213,7 +252,14 @@ func walkTemporalEvents(ctx context.Context, rows []virtualSQLRow, origin string
 		if src == "" {
 			return nil, fmt.Errorf("expected nonempty %s", from)
 		}
-		adjacency[src] = append(adjacency[src], e)
+		edges := adjacency[src]
+		if !lineage && len(edges) > 0 && edges[len(edges)-1].tick > e.tick {
+			if unordered == nil {
+				unordered = make(map[string]bool)
+			}
+			unordered[src] = true
+		}
+		adjacency[src] = append(edges, e)
 	}
 	if lineage {
 		// Each event has one parent. A reachable cycle must include the
@@ -230,12 +276,16 @@ func walkTemporalEvents(ctx context.Context, rows []virtualSQLRow, origin string
 			delete(parents, id)
 			id = parent
 		}
-	} else {
-		for _, edges := range adjacency {
-			sort.SliceStable(edges, func(i, j int) bool { return edges[i].tick < edges[j].tick })
+		if projection.compact || projection.target != nil {
+			return indexedLineage(ctx, adjacency, origin, depth, budget, projection)
 		}
 	}
+	if projection.reduction != enumerateWalks && (!lineage || projection.reduction == countWalks) {
+		return reduceWalks(ctx, adjacency, unordered, origin, depth, budget, projection.reduction, lineage)
+	}
 	type path struct {
+		target   string
+		hops     int
 		ids      []string
 		last     int64
 		trace    []any
@@ -243,35 +293,37 @@ func walkTemporalEvents(ctx context.Context, rows []virtualSQLRow, origin string
 		drift    float64
 		missing  bool
 	}
-	queue := []path{{ids: []string{origin}}}
+	root := path{target: origin}
+	if needIDs {
+		root.ids = []string{origin}
+	}
+	queue := []path{root}
 	var out []virtualSQLRow
 	for len(queue) > 0 {
 		p := queue[0]
-		queue = queue[1:]
-		edges := adjacency[p.ids[len(p.ids)-1]]
-		if !lineage && len(p.ids) > 1 {
+		// Reuse the queue on single-child chains.
+		if len(queue) == 1 {
+			queue = queue[:0]
+		} else {
+			queue[0] = path{}
+			queue = queue[1:]
+		}
+		edges := adjacency[p.target]
+		if unordered[p.target] {
+			sort.SliceStable(edges, func(i, j int) bool { return edges[i].tick < edges[j].tick })
+			delete(unordered, p.target)
+		}
+		if !lineage && p.hops > 0 {
 			edges = edges[sort.Search(len(edges), func(i int) bool { return edges[i].tick > p.last }):]
 		}
 		for _, e := range edges {
-			if err := budget.charge(ctx, len(p.ids)+1); err != nil {
+			if err := budget.charge(ctx, p.hops+2); err != nil {
 				return nil, err
 			}
 
-			ids := make([]string, len(p.ids)+1)
-			copy(ids, p.ids)
-			ids[len(p.ids)] = e.dst
-			values := maps.Clone(e.row.Values)
-			values["origin"] = origin
-			values["target"] = e.dst
-			values["hops"] = int64(len(p.ids))
-			values["path_ids"] = ids
-			trace := make([]any, len(p.trace)+1)
-			copy(trace, p.trace)
-			trace[len(p.trace)] = e.trace
-			next := path{ids: ids, last: e.tick, trace: trace, previous: e.embedding, drift: p.drift, missing: p.missing || e.embedding == nil}
-			if !lineage {
-				values["vector_drift"] = nil
-			}
+			next := path{target: e.dst, hops: p.hops + 1, last: e.tick, previous: e.embedding, drift: p.drift, missing: p.missing || e.embedding == nil}
+			// Still validate every edge and charge the full traversal even when
+			// an unordered page has already been filled.
 			if !lineage && !next.missing {
 				if p.previous != nil {
 					if len(p.previous) != len(e.embedding) {
@@ -282,15 +334,43 @@ func walkTemporalEvents(ctx context.Context, rows []virtualSQLRow, origin string
 						next.drift += d * d
 					}
 				}
-				values["vector_drift"] = next.drift
 			}
-			if lineage {
-				values["path_provenance"] = trace
-			} else {
-				values["path_times"] = trace
+			if projection.prefix == 0 || len(out) < projection.prefix {
+				var values map[string]any
+				if terminal {
+					values = maps.Clone(e.row.Values)
+				}
+				if values == nil {
+					values = make(map[string]any)
+				}
+				values["origin"] = origin
+				values["target"] = e.dst
+				values["hops"] = int64(next.hops)
+				if needIDs {
+					next.ids = make([]string, next.hops+1)
+					copy(next.ids, p.ids)
+					next.ids[next.hops] = e.dst
+					values["path_ids"] = next.ids
+				}
+				if needTrace {
+					next.trace = make([]any, next.hops)
+					copy(next.trace, p.trace)
+					next.trace[p.hops] = e.trace
+					if lineage {
+						values["path_provenance"] = next.trace
+					} else {
+						values["path_times"] = next.trace
+					}
+				}
+				if !lineage {
+					values["vector_drift"] = nil
+					if !next.missing {
+						values["vector_drift"] = next.drift
+					}
+				}
+				out = append(out, virtualSQLRow{ID: e.dst, Values: values})
 			}
-			out = append(out, virtualSQLRow{ID: e.dst, Values: values})
-			if int64(len(p.ids)) < depth {
+			if int64(next.hops) < depth {
 				queue = append(queue, next)
 			}
 		}

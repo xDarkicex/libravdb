@@ -3,10 +3,12 @@ package libravdb
 import (
 	"context"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/xDarkicex/lexer"
 	"github.com/xDarkicex/lexer/parser"
 	"github.com/xDarkicex/libravdb/internal/optimizer"
 	"github.com/xDarkicex/libravdb/internal/storage"
@@ -103,7 +105,7 @@ func parseTemporalRangeTime(src []byte, start, end uint32, params *optimizer.Par
 	return time.Time{}, fmt.Errorf("invalid temporal range timestamp %q", text)
 }
 
-func (db *Database) temporalRangeRows(ctx context.Context, src []byte, doc *parser.QueryDoc, table *parser.TableExpr, params *optimizer.ParameterSet) ([]virtualSQLRow, error) {
+func (db *Database) temporalRangeRows(ctx context.Context, src []byte, doc *parser.QueryDoc, table *parser.TableExpr, params *optimizer.ParameterSet, projection temporalReadProjection, exactID *string) ([]virtualSQLRow, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -146,17 +148,39 @@ func (db *Database) temporalRangeRows(ctx context.Context, src []byte, doc *pars
 	case "id", "version", "ordinal", "begin_lsn", "end_lsn", "version_start", "version_end":
 		return nil, fmt.Errorf("vector column %q conflicts with a reserved VERSIONS field", vectorColumn)
 	}
-	err = reader.ListVersionsBetween(collection, startSnap.LSN, endSnap.LSN, func(version *storage.TemporalVersion) bool {
+	metadata, vector := projection.fields == nil, vectorColumn != ""
+	if projection.fields != nil {
+		vector = false
+		for name := range projection.fields {
+			switch name {
+			case "id", "version", "ordinal", "begin_lsn", "end_lsn", "version_start", "version_end":
+			default:
+				metadata = true
+			}
+			if strings.EqualFold(name, vectorColumn) {
+				vector = true
+			}
+		}
+	}
+	owned, transfers := reader.(storage.OwnedTemporalRangeReader)
+	visit := func(version *storage.TemporalVersion) bool {
 		if err := ctx.Err(); err != nil {
 			return false
 		}
-		values := cloneMetadata(version.Metadata)
+		values := version.Metadata
+		vector := version.Vector
+		if !transfers {
+			values = cloneMetadata(values)
+			if vectorColumn != "" {
+				vector = cloneVector(vector)
+			}
+		}
 		if values == nil {
 			values = make(map[string]interface{})
 		}
 		values["id"] = version.ID
 		if vectorColumn != "" && len(version.Vector) > 0 {
-			values[vectorColumn] = cloneVector(version.Vector)
+			values[vectorColumn] = vector
 		}
 		values["version"] = version.Version
 		values["ordinal"] = version.Ordinal
@@ -171,8 +195,13 @@ func (db *Database) temporalRangeRows(ctx context.Context, src []byte, doc *pars
 		row := virtualSQLRow{ID: version.ID, Values: values}
 		qualifyVirtualRow(&row, alias)
 		rows = append(rows, row)
-		return true
-	})
+		return projection.prefix == 0 || len(rows) < projection.prefix
+	}
+	if transfers {
+		err = owned.ListOwnedVersionsBetween(collection, startSnap.LSN, endSnap.LSN, storage.TemporalRangeOptions{ID: exactID, Metadata: metadata, Vector: vector}, visit)
+	} else {
+		err = reader.ListVersionsBetween(collection, startSnap.LSN, endSnap.LSN, visit)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -180,4 +209,66 @@ func (db *Database) temporalRangeRows(ctx context.Context, src []byte, doc *pars
 		return nil, err
 	}
 	return rows, nil
+}
+
+type temporalReadProjection struct {
+	reduction    walkReduction
+	compact      bool
+	preserveCase bool
+	target       *string
+	fields       map[string]bool
+	prefix       int // zero means unlimited
+}
+
+// Restrict pruning to direct reads. Joins, expressions and predicates can
+// consume columns outside the projection, so leave those rows intact.
+func temporalProjection(src []byte, doc *parser.QueryDoc, stmt *parser.SelectStmt, params *optimizer.ParameterSet) temporalReadProjection {
+	if stmt == nil || stmt.ProjectionsCount == 0 || len(stmt.Joins) > 0 || len(stmt.GroupBy) > 0 || stmt.WhereExpr.Kind != parser.NodeKindUnknown || stmt.HavingExpr.Kind != parser.NodeKindUnknown || stmt.SetOp != parser.SetOpNone || stmt.OrderBy.Kind != parser.NodeKindUnknown || len(stmt.OrderTerms) > 0 {
+		return temporalReadProjection{}
+	}
+	fields := make(map[string]bool)
+	var preserveCase bool
+	for _, p := range doc.Projections[stmt.ProjectionsStart : stmt.ProjectionsStart+stmt.ProjectionsCount] {
+		if p.Star || p.Expr.Kind != parser.NodeKindIdentifier || p.Expr.ID < 0 || int(p.Expr.ID) >= len(doc.Identifiers) {
+			return temporalReadProjection{}
+		}
+		id := doc.Identifiers[p.Expr.ID]
+		name := sourceSpan(src, id.Start, id.End)
+		lower := strings.ToLower(name)
+		preserveCase = preserveCase || name != lower
+		fields[lower] = true
+	}
+	out := temporalReadProjection{fields: fields, preserveCase: preserveCase}
+	// Keep the offset in the prefix. The ordinary result boundary applies it.
+	if i := rootSelectIndex(doc); !stmt.Distinct && i >= 0 && i < len(doc.SelectStmts) && stmt == &doc.SelectStmts[i] {
+		limit := virtualClauseInt(doc, src, stmt.Limit, stmt.LimitExpr, params)
+		offset := max(0, virtualClauseInt(doc, src, stmt.Offset, stmt.OffsetExpr, params))
+		if limit > 0 && limit <= math.MaxInt-offset {
+			out.prefix = limit + offset
+		}
+	}
+	return out
+}
+
+// Only a single-source literal equality can be checked before loading
+// payloads. Keep the ordinary WHERE evaluation for retained versions.
+func temporalLiteralFilter(ctx context.Context, src []byte, doc *parser.QueryDoc, stmt *parser.SelectStmt, column string) *string {
+	if stmt == nil || len(stmt.Joins) != 0 || mixedGraphReadFrom(ctx) != nil || stmt.WhereExpr.Kind != parser.NodeKindBinaryExpr {
+		return nil
+	}
+	be := doc.BinaryExprs[stmt.WhereExpr.ID]
+	if lexer.Kind(be.Operator) != lexer.KindEquals || be.NullTest != parser.NullTestNone || be.Left.Kind != parser.NodeKindIdentifier || be.Right.Kind != parser.NodeKindString {
+		return nil
+	}
+	id := doc.Identifiers[be.Left.ID]
+	if id.QualEnd > id.QualStart || sourceSpan(src, id.Start, id.End) != column {
+		return nil
+	}
+	literal := doc.Strings[be.Right.ID]
+	if literal.End <= literal.Start+1 {
+		return nil
+	}
+	want := sourceSpan(src, literal.Start+1, literal.End-1)
+	// Both operands are strings, so sqlValueEqual uses exact string equality.
+	return &want
 }

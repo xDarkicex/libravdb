@@ -112,14 +112,15 @@ type mixedExplainSnapshotKey struct{}
 // A mixed read has one epoch and one work counter. Graph blocks borrow that
 // epoch's graph view and can reuse their lowered traversal for every input row.
 type mixedGraphRead struct {
-	epoch       *EpochTx
-	work        int
-	plans       map[int32]*cypherMultiPathQuery
-	explain     *[]SQLExplainStage
-	stageTotals map[int32][]SQLExplainStage
-	stageOrder  []int32
-	sourceRows  uint64
-	blockDepth  int
+	historyPlans graphHistoryPlans
+	epoch        *EpochTx
+	work         int
+	plans        map[int32]*cypherMultiPathQuery
+	explain      *[]SQLExplainStage
+	stageTotals  map[int32][]SQLExplainStage
+	stageOrder   []int32
+	sourceRows   uint64
+	blockDepth   int
 }
 
 func mixedGraphReadFrom(ctx context.Context) *mixedGraphRead {
@@ -142,10 +143,10 @@ func (r *mixedGraphRead) charge(ctx context.Context, work int) error {
 }
 
 func (db *Database) executeMixedGraphRead(ctx context.Context, src []byte, doc *parser.QueryDoc, stmt *parser.SelectStmt, params *optimizer.ParameterSet, legacy QueryParams, config *SessionConfig) (*SearchResults, error) {
-	return db.executeMixedWithBudget(ctx, src, doc, stmt, params, legacy, config, nil)
+	return db.executeMixedWithBudget(ctx, src, doc, stmt, params, legacy, config, nil, nil)
 }
 
-func (db *Database) executeMixedWithBudget(ctx context.Context, src []byte, doc *parser.QueryDoc, stmt *parser.SelectStmt, params *optimizer.ParameterSet, legacy QueryParams, config *SessionConfig, remaining *int) (*SearchResults, error) {
+func (db *Database) executeMixedWithBudget(ctx context.Context, src []byte, doc *parser.QueryDoc, stmt *parser.SelectStmt, params *optimizer.ParameterSet, legacy QueryParams, config *SessionConfig, remaining *int, historyPlans graphHistoryPlans) (*SearchResults, error) {
 	work := db.config.cypherMultiPathWork
 	if work <= 0 {
 		if isMixedGraphRead(doc, stmt) || !bindingJoin(src, doc, stmt) {
@@ -168,7 +169,7 @@ func (db *Database) executeMixedWithBudget(ctx context.Context, src []byte, doc 
 	}
 	ctx, jsonRuntime := withSQLJSONRuntime(epoch.Context(ctx))
 	defer jsonRuntime.Free()
-	runtime := &mixedGraphRead{epoch: epoch, work: work, plans: make(map[int32]*cypherMultiPathQuery)}
+	runtime := &mixedGraphRead{historyPlans: historyPlans, epoch: epoch, work: work, plans: make(map[int32]*cypherMultiPathQuery)}
 	if remaining != nil {
 		runtime.work = *remaining
 		defer func() { *remaining = runtime.work }()
@@ -251,34 +252,48 @@ func (db *Database) executeMixedWithBudget(ctx context.Context, src []byte, doc 
 	return finishVirtualRows(db, doc, src, stmt, rows, columns, params), nil
 }
 
-// mixedUnion keeps every arm on the same epoch and work budget. Map by
-// ordinal before deduplicating, since each SELECT can name its own outputs.
 func (db *Database) mixedUnion(ctx context.Context, src []byte, doc *parser.QueryDoc, root *parser.SelectStmt, params *optimizer.ParameterSet, legacy QueryParams) (*SearchResults, error) {
+	rows, columns, err := db.virtualUnionRows(ctx, src, doc, root, nil, params, legacy)
+	if err != nil {
+		return nil, err
+	}
+	// Branch projection, ordering and paging have already run.
+	result := *root
+	result.Distinct = false
+	result.OrderBy = parser.NodeRef{}
+	result.Limit, result.Offset = -1, -1
+	result.LimitExpr, result.OffsetExpr = parser.NodeRef{}, parser.NodeRef{}
+	return finishVirtualRows(db, doc, src, &result, rows, columns, params), nil
+}
+
+// Keep UNION arms in the same scope and map columns by ordinal. Nested
+// relations consume these rows directly without materializing public results.
+func (db *Database) virtualUnionRows(ctx context.Context, src []byte, doc *parser.QueryDoc, root *parser.SelectStmt, outer *virtualSQLRow, params *optimizer.ParameterSet, legacy QueryParams) ([]virtualSQLRow, []string, error) {
 	var rows []virtualSQLRow
 	var columns []string
 	stmt := root
 	all := true
 	for {
 		if stmt.FromTable.Kind == parser.NodeKindMatchPattern || stmt.SetOp != parser.SetOpNone && stmt.SetOp != parser.SetOpUnion {
-			return nil, fmt.Errorf("mixed set operations require SQL SELECT branches connected by UNION or UNION ALL")
+			return nil, nil, fmt.Errorf("mixed set operations require SQL SELECT branches connected by UNION or UNION ALL")
 		}
 		if stmt.SetOp != parser.SetOpNone && (len(stmt.OrderTerms) > 0 || stmt.Limit >= 0 || stmt.Offset >= 0 || stmt.LimitExpr.Kind != parser.NodeKindUnknown || stmt.OffsetExpr.Kind != parser.NodeKindUnknown) {
-			return nil, fmt.Errorf("mixed UNION requires ordering and pagination after the final branch")
+			return nil, nil, fmt.Errorf("mixed UNION requires ordering and pagination after the final branch")
 		}
-		part, names, err := db.evaluateVirtualSelectRows(ctx, src, doc, stmt, nil, params, legacy)
+		part, names, err := db.evaluateVirtualSelectRows(ctx, src, doc, stmt, outer, params, legacy)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if stmt == root {
 			columns = names
 		}
 		if len(columns) != len(names) {
-			return nil, fmt.Errorf("mixed UNION column count mismatch")
+			return nil, nil, fmt.Errorf("mixed UNION column count mismatch")
 		}
 		if stmt.Distinct {
 			part, err = distinctGraphBlockRows(part, names)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 		if !slices.Equal(columns, names) {
@@ -294,14 +309,14 @@ func (db *Database) mixedUnion(ctx context.Context, src []byte, doc *parser.Quer
 		if !all {
 			rows, err = distinctGraphBlockRows(rows, columns)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 		if stmt.SetOp == parser.SetOpNone {
 			break
 		}
 		if stmt.UnionNext.Kind != parser.NodeKindSelectStmt {
-			return nil, fmt.Errorf("missing mixed UNION branch")
+			return nil, nil, fmt.Errorf("missing mixed UNION branch")
 		}
 		all = stmt.SetOpAll
 		stmt = &doc.SelectStmts[stmt.UnionNext.ID]
@@ -315,14 +330,14 @@ func (db *Database) mixedUnion(ctx context.Context, src []byte, doc *parser.Quer
 		out.OrderTerms = stmt.OrderTerms
 		names, err := cypherReturnOrderNames(src, doc, &out)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		rows, err = applyGroupedCypherOrderTerms(ctx, src, doc, stmt.OrderTerms, rows, params, legacy, db, names...)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
-	return finishVirtualRows(db, doc, src, &out, rows, columns, params), nil
+	return pageVirtualRows(doc, src, &out, rows, params), columns, nil
 }
 
 func (db *Database) mixedReadEpoch(ctx context.Context, src []byte, doc *parser.QueryDoc, params *optimizer.ParameterSet) (*EpochTx, func(), error) {
@@ -613,8 +628,14 @@ func (q *cypherMultiPathQuery) annotateMixedGraphRow(row *virtualSQLRow) {
 			continue
 		}
 		scope.Collection = owner
-		vector := q.db.vectorColumnName(scope.Collection)
-		if vector != "" && len(scope.Vector) > 0 {
+		if len(scope.Vector) == 0 {
+			continue
+		}
+		vector := q.vectorName
+		if owner != q.collectionName {
+			vector = q.db.vectorColumnName(owner)
+		}
+		if vector != "" {
 			scope.Values[vector] = scope.Vector
 		}
 	}
@@ -791,31 +812,34 @@ func (db *Database) mixedGraphJoinRows(ctx context.Context, src []byte, doc *par
 	if err != nil {
 		return nil, err
 	}
-	if err := q.runMixedGraph([]virtualSQLRow{*outer}, nil); err != nil {
-		return nil, err
-	}
-	// The left row is already present at the SQL join boundary.
-	baseScopes := len(virtualRowScopes(*outer))
-	rows := make([]virtualSQLRow, 0, len(q.rows))
-	for _, row := range q.rows {
-		scopes := slices.Clone(row.Scopes[baseScopes:])
-		var values map[string]interface{}
-		for name, value := range row.Values {
+	// Build only the right side as each binding arrives. The SQL caller
+	// already owns the outer scopes. Never retain the traversal's mutable maps.
+	var rows []virtualSQLRow
+	err = q.runMixedGraph([]virtualSQLRow{*outer}, func(binding cypherMatchBinding) error {
+		base := binding.base
+		binding.base = virtualSQLRow{ID: base.ID}
+		row := q.bindingRow(binding)
+		var values map[string]any
+		for name, value := range base.Values {
 			if _, fromOuter := lookupVirtualMapValue(outer.Values, name); fromOuter {
 				continue
 			}
 			if value == nil && q.hasVertexAlias(name) {
-				scopes = append(scopes, virtualSQLScope{Alias: name, NullGraphVertex: true})
+				row.Scopes = append(row.Scopes, virtualSQLScope{Alias: name, NullGraphVertex: true})
 			}
 			if values == nil {
-				values = make(map[string]interface{})
+				values = make(map[string]any)
 			}
-			values[name] = value
+			values[name] = cloneMetadataValue(value)
 		}
 		if len(values) != 0 {
-			scopes = append(scopes, virtualSQLScope{Values: values})
+			row.Scopes = append(row.Scopes, virtualSQLScope{Values: values})
 		}
-		rows = append(rows, virtualSQLRow{ID: row.ID, Scopes: scopes})
+		rows = append(rows, row)
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return rows, nil
 }

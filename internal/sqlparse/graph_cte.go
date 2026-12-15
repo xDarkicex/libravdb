@@ -3,10 +3,13 @@ package sqlparse
 import (
 	"bytes"
 	"strings"
+	"sync"
 
 	"github.com/xDarkicex/lexer"
 	"github.com/xDarkicex/lexer/parser"
 )
+
+var graphSelectDocs = sync.Pool{New: func() any { return new(parser.QueryDoc) }}
 
 // LowerGraphQuery translates MATCH bodies to read-only CALL sources. Callers
 // must use the returned source for all subsequent parsing and binding.
@@ -87,7 +90,12 @@ func LowerGraphQuery(src []byte) ([]byte, []GraphHistory) {
 func GraphSelect(body []byte, previous string) ([]byte, bool) {
 	call := "CALL { " + string(body) + " } graph_rows"
 	src := []byte("SELECT * FROM " + call)
-	doc := new(parser.QueryDoc)
+	// Parse resets the document. Only the generated SQL escapes this call.
+	// Keep unusually large graph blocks out of the shared pool.
+	doc := graphSelectDocs.Get().(*parser.QueryDoc)
+	if len(src) <= 16<<10 {
+		defer graphSelectDocs.Put(doc)
+	}
 	if parser.Parse(src, doc) != nil || len(doc.Nodes) == 0 {
 		return nil, false
 	}

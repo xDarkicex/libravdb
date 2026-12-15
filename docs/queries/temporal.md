@@ -7,6 +7,7 @@
 | When did a graph result change? | [MATCH history](#querying-graph-history) |
 | Could events connect in time order? | [Temporal paths](#time-respecting-paths) |
 | Which events declare a dependency? | [Causal lineage](#explicit-causal-lineage) |
+| How many paths or distinct destinations are reachable? | [Temporal aggregates](#compact-histories-multiple-causes-and-temporal-aggregates) |
 | Which facts applied then, given what we knew? | [Bitemporal reads](#bitemporal-graphrag-retrieval) |
 
 The graph examples use [the cookbook setup](../unified-query-cookbook.md#set-up-the-example)
@@ -280,6 +281,149 @@ contains one entry per child on the path, starting with the first effect.
 Cause IDs determine propagation even for out-of-order ingestion. This
 retrieves declared dependencies. It does not infer causal effects from
 correlations or commit order.
+
+## Compact histories, multiple causes and temporal aggregates
+
+Enable `WithCypherMultiPathMatch(maxWork)` for these query-local relations.
+Their first argument names a CTE. Removed rows with `change_kind = 'removed'`
+do not participate. Use an explicit ORDER BY when order matters.
+
+### Return one history or a compact tree
+
+```sql
+WITH events AS (SELECT event_id, cause_id, provenance FROM signals)
+SELECT target, path_ids, path_provenance
+FROM causal_lineage('events', 'e0') l WHERE target = 'e42'
+```
+
+A simple unqualified target equality with a string literal can reconstruct
+only that target's path. Validation, depth limits and work charges are the
+same as for expanded lineage. Asking for every expanded path in a chain
+still produces quadratic output.
+
+```sql
+WITH events AS (SELECT event_id, cause_id, provenance FROM signals)
+SELECT origin, node_index, parent_index, target, hops, provenance
+FROM causal_compact('events', 'e0') c ORDER BY node_index
+```
+
+`causal_compact` accepts the same optional positive hop cap and unique
+event IDs as `causal_lineage`. Index zero denotes the implicit origin.
+Each child has a positive index greater than its parent's. To rebuild a
+path, follow parent indices to zero, reverse the child IDs and prepend the
+origin. Reverse the child provenance values without adding an origin value.
+Indices belong to one execution. Retain the complete compact result if
+later reconstruction is needed. A WHERE or LIMIT on the compact rows can
+omit a referenced parent. Compact traversal charges one unit per emitted
+node in addition to input validation and upstream cycle checks.
+
+### Count declared dependencies with multiple parents
+
+```sql
+WITH links AS (SELECT cause_id, event_id FROM dependencies)
+SELECT target, min_hops, max_hops, path_count
+FROM causal_dag('links', 'e0') d ORDER BY target
+```
+
+Each distinct text pair declares a directed dependency. Null or empty cause
+IDs declare roots and contribute no edge. Repeated nonempty pairs are an
+error. A child may have several different parents. The result includes
+`origin` and one row per reachable descendant. A diamond produces two
+paths to its shared descendant. Any cycle reachable from the origin is an
+error, even if the cycle excludes the origin. Incoming edges from outside
+the reachable subgraph contribute nothing. The work budget charges input
+rows and both discovery and topological processing of reachable edges.
+These are declared dependencies. They cannot establish intervention effects.
+
+### Count strictly increasing temporal walks
+
+```sql
+WITH events AS (SELECT src, dst, event_time FROM signals)
+SELECT target, walk_count FROM temporal_counts('events', 'a') t
+ORDER BY target
+```
+
+Use any one of the following sources with the same events CTE.
+
+| Source | Result |
+|---|---|
+| `temporal_counts('events','a')` | One row per target with the number of nonempty walks |
+| `temporal_reach('events','a')` | One target per reachable vertex, including a return to the origin |
+| `temporal_hop_counts('events','a',4)` | One row per nonzero target and hops combination, with walk_count for that exact length up to four |
+
+The event columns are nonempty text `src` and `dst`, plus `event_time`
+or, if absent, `snapshot_lsn`. The time axis follows `temporal_paths`.
+Each row represents an event, so parallel events contribute separately.
+A vertex can recur later. Equal timestamps form one batch. Each edge
+extends earlier walks and an edge from the origin starts a new walk.
+Only after the batch ends do these increments become available.
+Consequently an A to B event and a B to C event at the same time cannot
+form a two-hop walk. Reachability uses Boolean presence and cannot overflow.
+Counts and DAG path counts report an error on signed BIGINT overflow.
+
+These explicit aggregates read only endpoints, times and removal markers.
+They do not evaluate embeddings, vector drift or per-path payloads.
+Use `temporal_paths` for those semantics. Work charges cover input rows,
+events processed, and, for bounded counts, each active hop coefficient
+extended. An outer LIMIT does not truncate validation or counting.
+
+### Automatic reductions for temporal SQL
+
+The virtual SELECT planner can evaluate the following queries without
+materializing a separate history for every walk. Use any one of these
+SELECT statements with the events CTE.
+
+```sql
+WITH events AS (SELECT src, dst, event_time FROM signals)
+SELECT COUNT(*) AS total FROM temporal_paths('events', 'a') p
+```
+
+```sql
+SELECT DISTINCT target FROM temporal_paths('events', 'a') p
+
+SELECT target, COUNT(*) AS total
+FROM temporal_paths('events', 'a') p GROUP BY target
+
+SELECT target, hops, COUNT(target) AS total
+FROM temporal_paths('events', 'a', 4) p GROUP BY target, hops
+```
+
+Eligible projections use the generated columns `target` and `hops` or
+`COUNT(*)`, `COUNT(target)` and `COUNT(hops)`. The planner accepts
+direct grouping keys and top-level DISTINCT. Filters, joins, HAVING,
+window aggregates, path payloads and embedded vectors use ordinary
+evaluation. Simple counts and groups over `causal_lineage` can also
+avoid constructing provenance arrays. A single-parent lineage already
+has a unique row per descendant.
+
+At each hop the executor can combine walks ending at the same vertex
+and exact tick. They have identical possible continuations. It adds
+their multiplicities and retains their first traversal position.
+The original work budget still applies to every represented walk.
+For endpoint-only analytics where the budget should instead measure
+aggregate operations, use the explicit temporal aggregate sources above.
+
+### Distinct counts
+
+```sql
+WITH events AS (SELECT src, dst, event_time FROM signals)
+SELECT hops, COUNT(*) AS walks, COUNT(DISTINCT p.target) AS destinations
+FROM temporal_paths('events', 'a', 4) p
+GROUP BY hops ORDER BY hops
+```
+
+COUNT(DISTINCT column) counts each non-null value once per group and
+returns zero on empty ungrouped input. A column may be qualified by its
+table alias. Give each count a different output alias when selecting
+several together. DISTINCT over a star, a tuple, a computed expression
+or a window is outside this syntax.
+
+For eligible temporal walks, counting distinct targets retains one
+representative per target. Counting distinct hop lengths, or grouping by
+hop length, retains the endpoint and depth together. Ordinary counts in
+the same query still use the multiplicities of the represented walks.
+For example, two parallel events from A to B contribute two walks and
+one destination. A later walk back to A counts A as a destination too.
 
 ## Bitemporal GraphRAG retrieval
 

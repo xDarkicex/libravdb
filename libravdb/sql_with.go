@@ -109,7 +109,7 @@ func (db *Database) cypherBindingRowWithKinds(binding cypherMatchBinding, vector
 		if record, ok := binding.vertices[alias]; ok {
 			values := cloneMetadata(record.Metadata)
 			if values == nil {
-				values = make(map[string]interface{})
+				values = make(map[string]any)
 			}
 			values["id"] = record.ID
 			if vectorColumn != "" && len(record.Vector) > 0 {
@@ -260,6 +260,10 @@ func (db *Database) projectCypherReturn(ctx context.Context, src []byte, doc *pa
 			out = append(out, projected)
 		}
 	}
+	return db.finishCypherProjection(ctx, src, doc, stmt, projections, columns, out, params, legacy)
+}
+
+func (db *Database) finishCypherProjection(ctx context.Context, src []byte, doc *parser.QueryDoc, stmt *parser.SelectStmt, projections []parser.Projection, columns []string, out []virtualSQLRow, params *optimizer.ParameterSet, legacy QueryParams) ([]virtualSQLRow, []string, error) {
 	if stmt.Distinct {
 		out = cypherDistinctRows(src, doc, projections, out)
 	}

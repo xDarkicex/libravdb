@@ -2981,6 +2981,11 @@ func (e *Engine) listVisibleAtLSN(collectionName string, snapshotLSN uint64, fn 
 // deterministic record-ID/version order and are defensively cloned before
 // the callback observes them.
 func (e *Engine) ListVersionsBetween(collectionName string, startLSN, endLSN uint64, fn func(*storage.TemporalVersion) bool) error {
+	return e.ListOwnedVersionsBetween(collectionName, startLSN, endLSN, storage.TemporalRangeOptions{Metadata: true, Vector: true}, fn)
+}
+
+// ListOwnedVersionsBetween only copies payloads the caller will consume.
+func (e *Engine) ListOwnedVersionsBetween(collectionName string, startLSN, endLSN uint64, opts storage.TemporalRangeOptions, fn func(*storage.TemporalVersion) bool) error {
 	if fn == nil {
 		return fmt.Errorf("temporal version callback is nil")
 	}
@@ -2996,18 +3001,21 @@ func (e *Engine) ListVersionsBetween(collectionName string, startLSN, endLSN uin
 	if startLSN < e.oldestRetainedLSN {
 		return fmt.Errorf("%w: LSN %d < oldest retained %d", ErrRetentionExpired, startLSN, e.oldestRetainedLSN)
 	}
-	ids := make([]string, 0, len(collection.Records)+len(collection.HistoricalVersions))
-	seen := make(map[string]struct{}, len(collection.Records)+len(collection.HistoricalVersions))
-	for id := range collection.Records {
-		seen[id] = struct{}{}
-		ids = append(ids, id)
-	}
-	for id := range collection.HistoricalVersions {
-		if _, ok := seen[id]; !ok {
+	var ids []string
+	if opts.ID != nil {
+		ids = []string{*opts.ID}
+	} else {
+		ids = make([]string, 0, len(collection.Records)+len(collection.HistoricalVersions))
+		for id := range collection.Records {
 			ids = append(ids, id)
 		}
+		for id := range collection.HistoricalVersions {
+			if _, ok := collection.Records[id]; !ok {
+				ids = append(ids, id)
+			}
+		}
+		sort.Strings(ids)
 	}
-	sort.Strings(ids)
 	toTime := func(lsn uint64) time.Time {
 		if lsn == 0 {
 			return time.Time{}
@@ -3026,9 +3034,15 @@ func (e *Engine) ListVersionsBetween(collectionName string, startLSN, endLSN uin
 				continue
 			}
 			row := &storage.TemporalVersion{
-				ID: id, Metadata: cloneMetadata(v.Metadata), Vector: cloneVector(v.Vector),
-				Ordinal: v.Ordinal, Version: uint64(i + 1), BeginLSN: v.BeginLSN, EndLSN: v.EndLSN,
+				ID: id, Ordinal: v.Ordinal, Version: uint64(i + 1),
+				BeginLSN: v.BeginLSN, EndLSN: v.EndLSN,
 				BeginTime: toTime(v.BeginLSN), EndTime: toTime(v.EndLSN),
+			}
+			if opts.Metadata {
+				row.Metadata = cloneMetadata(v.Metadata)
+			}
+			if opts.Vector {
+				row.Vector = cloneVector(v.Vector)
 			}
 			if !fn(row) {
 				return nil
@@ -3036,9 +3050,13 @@ func (e *Engine) ListVersionsBetween(collectionName string, startLSN, endLSN uin
 		}
 		if current := collection.Records[id]; current != nil && !current.Deleted && current.CreatedLSN <= endLSN {
 			row := &storage.TemporalVersion{
-				ID: id, Metadata: cloneMetadata(current.Metadata), Vector: cloneVector(current.Vector),
-				Ordinal: current.Ordinal, Version: current.Version, BeginLSN: current.CreatedLSN,
-				BeginTime: toTime(current.CreatedLSN),
+				ID: id, Ordinal: current.Ordinal, Version: current.Version, BeginLSN: current.CreatedLSN, BeginTime: toTime(current.CreatedLSN),
+			}
+			if opts.Metadata {
+				row.Metadata = cloneMetadata(current.Metadata)
+			}
+			if opts.Vector {
+				row.Vector = cloneVector(current.Vector)
 			}
 			if !fn(row) {
 				return nil
@@ -4956,10 +4974,13 @@ func (e *Engine) normalizeCommitCatalogLocked() {
 // commitTimestampForLSN returns the UTC timestamp for a committed LSN by
 // binary-searching the catalog. Returns (0, false) if the LSN is not found.
 func (e *Engine) commitTimestampForLSN(lsn uint64) (int64, bool) {
-	for i := len(e.commitCatalog) - 1; i >= 0; i-- {
-		if e.commitCatalog[i].LSN == lsn {
-			return e.commitCatalog[i].Timestamp, true
-		}
+	entries := e.commitCatalog
+	if n := len(entries); n > 0 && entries[n-1].LSN == lsn {
+		return entries[n-1].Timestamp, true
+	}
+	i := sort.Search(len(entries), func(i int) bool { return entries[i].LSN >= lsn })
+	if i < len(entries) && entries[i].LSN == lsn {
+		return entries[i].Timestamp, true
 	}
 	return 0, false
 }

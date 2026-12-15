@@ -200,3 +200,22 @@ func BenchmarkBinder_Bind(b *testing.B) {
 		_ = binder.Bind(doc)
 	}
 }
+
+func TestVectorColumnNameUsesFirstCatalogMatch(t *testing.T) {
+	b := NewBuilder()
+	b.AddTable("items", []ColumnInfo{{Name: "pk", Type: TypeString}, {Name: "embedding", Type: TypeVector}, {Name: "other", Type: TypeVector}})
+	b.AddTable("labels", []ColumnInfo{{Name: "label", Type: TypeString}})
+	cat, err := Load(b.Build(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]string{"items": "embedding", "labels": ""} {
+		table, err := cat.GetTable(HashIdentifier(name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := cat.VectorColumnName(table); got != want {
+			t.Fatalf("%s vector column %q, want %q", name, got, want)
+		}
+	}
+}

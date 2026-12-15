@@ -1,9 +1,11 @@
 package libravdb
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 
@@ -34,53 +36,50 @@ func (e *Executor) executeRRF(ctx context.Context, plan *optimizer.PhysicalPlan,
 		return nil, err
 	}
 
-	candidateIDs, err := e.rrfCandidateIDs(ctx, col, plan, snapshotLSN)
+	// An omitted LIMIT is -1. A zero-sized page needs no candidate scan.
+	if plan.Limit == 0 {
+		return &SearchResults{Columns: plan.Projections}, nil
+	}
+	records, err := e.rrfRecords(ctx, col, plan, snapshotLSN)
 	if err != nil {
 		return nil, err
 	}
-	if len(candidateIDs) == 0 {
+	if len(records) == 0 {
 		return &SearchResults{Columns: plan.Projections}, nil
 	}
-	joinedMetadata, err := e.rrfJoinedMetadata(ctx, col, plan, candidateIDs, snapshotLSN)
+	joinedMetadata, err := e.rrfJoinedMetadata(ctx, col, plan, records, snapshotLSN)
 	if err != nil {
 		return nil, err
 	}
 
-	candidates := make([]rrfCandidate, 0, len(candidateIDs))
-	for id := range candidateIDs {
+	// All candidates see the same bound full-text query for each signal.
+	width := len(plan.RRFComponents)
+	lexical := make([]preparedFTSPredicate, width)
+	for i, c := range plan.RRFComponents {
+		if c.Kind == optimizer.RRFComponentFTSRank {
+			lexical[i] = preparePlainRank(c.TextQuery)
+		}
+	}
+	candidates := make([]rrfCandidate, 0, len(records))
+	allValues := make([]float64, len(records)*width)
+	allValid := make([]bool, len(records)*width)
+	for j := range records {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		var rec *Record
-		if snapshotLSN != 0 {
-			rec, err = col.GetAtLSN(ctx, id, snapshotLSN)
-		} else if visible, visibleErr := recordsVisibleInContext(ctx, col); visibleErr == nil {
-			for i := range visible {
-				if visible[i].ID == id {
-					rec = &visible[i]
-					break
-				}
-			}
-			if rec == nil {
-				err = fmt.Errorf("record %q is not visible", id)
-			}
-		} else {
-			err = visibleErr
-		}
-		if err != nil || rec == nil {
-			continue
-		}
-		values := make([]float64, len(plan.RRFComponents))
-		valid := make([]bool, len(plan.RRFComponents))
+		rec := &records[j]
+		start, end := j*width, (j+1)*width
+		values := allValues[start:end:end]
+		valid := allValid[start:end:end]
 		for i := range plan.RRFComponents {
-			value, ok, valueErr := e.rrfComponentValue(ctx, col, rec, plan.RRFComponents[i], snapshotLSN)
+			value, ok, valueErr := e.rrfComponentValue(ctx, col, rec, plan.RRFComponents[i], snapshotLSN, &lexical[i])
 			if valueErr != nil {
 				return nil, valueErr
 			}
 			values[i], valid[i] = value, ok
 		}
 		metadata := rec.Metadata
-		if joined, ok := joinedMetadata[id]; ok {
+		if joined, ok := joinedMetadata[rec.ID]; ok {
 			metadata = joined
 		}
 		candidates = append(candidates, rrfCandidate{record: rec, metadata: metadata, values: values, valid: valid})
@@ -97,25 +96,12 @@ func (e *Executor) executeRRF(ctx context.Context, plan *optimizer.PhysicalPlan,
 		addRankSignal(candidates, componentIndex, component.Ascending, k, func(i int) string { return candidates[i].record.ID })
 	}
 
-	sort.SliceStable(candidates, func(i, j int) bool {
-		if candidates[i].score != candidates[j].score {
-			return candidates[i].score > candidates[j].score
-		}
-		return candidates[i].record.ID < candidates[j].record.ID
-	})
-	if plan.Offset > 0 {
-		if plan.Offset >= len(candidates) {
-			candidates = nil
-		} else {
-			candidates = candidates[plan.Offset:]
-		}
-	}
-	if plan.Limit > 0 && plan.Limit < len(candidates) {
-		candidates = candidates[:plan.Limit]
-	}
-
-	out := &SearchResults{Columns: plan.Projections, Results: make([]*SearchResult, 0, len(candidates))}
-	for _, candidate := range candidates {
+	// Every signal must rank the entire candidate set. Only the final
+	// fused order can be truncated. Sort indices to avoid moving wide rows.
+	order := rrfWindow(candidates, plan.Offset, plan.Limit)
+	out := &SearchResults{Columns: plan.Projections, Results: make([]*SearchResult, 0, len(order))}
+	for _, i := range order {
+		candidate := &candidates[i]
 		metadata := make(map[string]interface{}, len(plan.Projections)+1)
 		if len(plan.Projections) == 0 {
 			metadata = cloneMetadata(candidate.metadata)
@@ -150,11 +136,45 @@ func (e *Executor) executeRRF(ctx context.Context, plan *optimizer.PhysicalPlan,
 	return out, nil
 }
 
+func rrfWindow(candidates []rrfCandidate, offset, limit int) []int {
+	offset = max(0, offset)
+	if offset >= len(candidates) {
+		return nil
+	}
+	end := len(candidates)
+	if limit > 0 && limit < end-offset {
+		end = offset + limit
+	}
+	compare := func(i, j int) int {
+		a, b := &candidates[i], &candidates[j]
+		if c := cmp.Compare(b.score, a.score); c != 0 {
+			return c
+		}
+		if c := strings.Compare(a.record.ID, b.record.ID); c != 0 {
+			return c
+		}
+		return cmp.Compare(i, j)
+	}
+	if end <= len(candidates)/4 {
+		h := bestK[int]{k: end, items: make([]int, 0, end), compare: compare}
+		for i := range candidates {
+			h.offer(i)
+		}
+		return h.sorted()[offset:]
+	}
+	order := make([]int, len(candidates))
+	for i := range order {
+		order[i] = i
+	}
+	slices.SortFunc(order, compare)
+	return order[offset:end]
+}
+
 // rrfJoinedMetadata preserves the relational side of a multimodal query. RRF
 // ranks the base/graph candidate once, but a SELECT may also project columns
 // from ordinary JOIN relations (for example author.name). Reuse the existing
 // join row semantics so ON predicates and SQL NULL padding stay consistent.
-func (e *Executor) rrfJoinedMetadata(ctx context.Context, left *Collection, plan *optimizer.PhysicalPlan, candidateIDs map[string]struct{}, snapshotLSN uint64) (map[string]map[string]interface{}, error) {
+func (e *Executor) rrfJoinedMetadata(ctx context.Context, left *Collection, plan *optimizer.PhysicalPlan, leftRecords []Record, snapshotLSN uint64) (map[string]map[string]interface{}, error) {
 	if len(plan.Joins) == 0 {
 		return nil, nil
 	}
@@ -162,31 +182,6 @@ func (e *Executor) rrfJoinedMetadata(ctx context.Context, left *Collection, plan
 	if plan.Joins[0].LeftAlias != "" {
 		leftAlias = plan.Joins[0].LeftAlias
 	}
-	leftRecords := make([]Record, 0, len(candidateIDs))
-	for id := range candidateIDs {
-		var rec *Record
-		var err error
-		if snapshotLSN != 0 {
-			rec, err = left.GetAtLSN(ctx, id, snapshotLSN)
-		} else if visible, visibleErr := recordsVisibleInContext(ctx, left); visibleErr == nil {
-			for i := range visible {
-				if visible[i].ID == id {
-					rec = &visible[i]
-					break
-				}
-			}
-			if rec == nil {
-				err = fmt.Errorf("record %q is not visible", id)
-			}
-		} else {
-			err = visibleErr
-		}
-		if err != nil || rec == nil {
-			continue
-		}
-		leftRecords = append(leftRecords, *rec)
-	}
-
 	rows := make([]sqlJoinRow, 0, len(leftRecords))
 	leftColumns := collectionColumns(left)
 	for i := range leftRecords {
@@ -231,114 +226,117 @@ func (e *Executor) rrfJoinedMetadata(ctx context.Context, left *Collection, plan
 	return out, nil
 }
 
-func (e *Executor) rrfCandidateIDs(ctx context.Context, col *Collection, plan *optimizer.PhysicalPlan, snapshotLSN uint64) (map[string]struct{}, error) {
+// rrfRecords resolves visibility once. Filtering, join projection and every
+// ranking signal must read the same record version, including staged writes.
+func (e *Executor) rrfRecords(ctx context.Context, col *Collection, plan *optimizer.PhysicalPlan, snapshotLSN uint64) ([]Record, error) {
+	var records []Record
+	var err error
+	if snapshotLSN == 0 {
+		records, err = recordsVisibleInContext(ctx, col)
+		if err != nil {
+			return nil, err
+		}
+	}
+	joined := len(plan.Joins) > 0 || len(plan.GraphJoins) > 0
 	var ids map[string]struct{}
-	if len(plan.GraphJoins) > 0 {
+	if joined {
 		var anchors []string
-		var err error
-		if snapshotLSN != 0 {
+		switch {
+		case snapshotLSN != 0:
 			anchors, err = e.multiModalAnchorsAtLSN(ctx, col, plan.Joins, snapshotLSN)
-		} else if len(plan.Joins) > 0 {
-			anchors, err = e.multiModalAnchors(ctx, col, plan.Joins)
-		} else {
-			visibleIDs, visibleErr := e.rrfVisibleIDs(ctx, col, snapshotLSN, nil)
-			err = visibleErr
-			for id := range visibleIDs {
-				anchors = append(anchors, id)
+		case len(plan.Joins) > 0:
+			anchors, err = e.multiModalAnchorsFromRecords(ctx, records, plan.Joins)
+		default:
+			anchors = make([]string, len(records))
+			for i := range records {
+				anchors[i] = records[i].ID
 			}
 		}
 		if err != nil {
 			return nil, err
 		}
-		if snapshotLSN != 0 {
+		switch {
+		case len(plan.GraphJoins) == 0:
+			ids = make(map[string]struct{}, len(anchors))
+			for _, id := range anchors {
+				ids[id] = struct{}{}
+			}
+		case snapshotLSN != 0:
 			ids, err = e.multiModalGraphCandidatesAtLSN(ctx, col, plan, anchors, snapshotLSN)
-		} else {
+		default:
 			ids, err = e.multiModalGraphCandidates(ctx, col, plan.GraphJoins, anchors)
 		}
-		if err != nil {
+		if err != nil || len(ids) == 0 {
 			return nil, err
 		}
-	} else if len(plan.Joins) > 0 {
-		anchors, err := e.multiModalAnchors(ctx, col, plan.Joins)
-		if err != nil {
-			return nil, err
-		}
-		ids = make(map[string]struct{}, len(anchors))
-		for _, id := range anchors {
-			ids[id] = struct{}{}
-		}
-	} else {
-		visibleIDs, err := e.rrfVisibleIDs(ctx, col, snapshotLSN, nil)
-		if err != nil {
-			return nil, err
-		}
-		ids = visibleIDs
 	}
-
-	// Apply source-side WHERE predicates after graph traversal. Terminal
-	// predicates are already pushed into the graph traversal and are excluded
-	// here by alias.
-	filtered := make(map[string]struct{}, len(ids))
-	for id := range ids {
-		var rec *Record
-		var err error
-		if snapshotLSN != 0 {
-			rec, err = col.GetAtLSN(ctx, id, snapshotLSN)
+	if snapshotLSN != 0 {
+		if joined {
+			records = make([]Record, 0, len(ids))
+			for id := range ids {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				if rec, err := col.GetAtLSN(ctx, id, snapshotLSN); err == nil && rec != nil {
+					records = append(records, *rec)
+				}
+			}
 		} else {
-			r, getErr := col.Get(ctx, id)
-			if getErr == nil {
-				rec = &r
-			} else if visible, visibleErr := recordsVisibleInContext(ctx, col); visibleErr == nil {
-				for i := range visible {
-					if visible[i].ID == id {
-						rec = &visible[i]
-						break
-					}
-				}
-			} else {
-				err = visibleErr
+			err = col.ListVisibleAtLSN(ctx, snapshotLSN, func(rec *Record) bool { records = append(records, *rec); return true })
+			if err != nil {
+				return nil, err
 			}
 		}
-		if err != nil || rec == nil {
-			continue
-		}
-		predicates := plan.Predicates
-		if len(plan.GraphJoins) > 0 {
-			alias := plan.GraphJoins[0].LeftAlias
-			predicates = nil
-			for _, predicate := range plan.Predicates {
-				if predicate.Alias == "" || strings.EqualFold(predicate.Alias, alias) {
-					predicates = append(predicates, predicate)
-				}
+	}
+	// Terminal predicates have already been handled by graph traversal.
+	predicates := plan.Predicates
+	if len(plan.GraphJoins) > 0 {
+		alias := plan.GraphJoins[0].LeftAlias
+		predicates = nil
+		for _, p := range plan.Predicates {
+			if p.Alias == "" || strings.EqualFold(p.Alias, alias) {
+				predicates = append(predicates, p)
 			}
 		}
-		if len(predicates) == 0 || recordMatchesPredicates(*rec, predicates) {
-			filtered[id] = struct{}{}
+	}
+	if (!joined || snapshotLSN != 0) && len(predicates) == 0 {
+		return records, nil
+	}
+	filtered := make([]Record, 0, len(records))
+	for i := range records {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		rec := &records[i]
+		if joined && snapshotLSN == 0 {
+			if _, ok := ids[rec.ID]; !ok {
+				continue
+			}
+		}
+		if recordMatchesPredicates(*rec, predicates) {
+			filtered = append(filtered, *rec)
 		}
 	}
 	return filtered, nil
 }
 
-func (e *Executor) rrfVisibleIDs(ctx context.Context, col *Collection, snapshotLSN uint64, _ []optimizer.RelationalPredicate) (map[string]struct{}, error) {
-	ids := make(map[string]struct{})
-	if snapshotLSN != 0 {
-		err := col.ListVisibleAtLSN(ctx, snapshotLSN, func(rec *Record) bool {
-			ids[rec.ID] = struct{}{}
-			return true
-		})
-		return ids, err
-	}
-	records, err := recordsVisibleInContext(ctx, col)
-	if err != nil {
-		return nil, err
-	}
-	for _, rec := range records {
-		ids[rec.ID] = struct{}{}
-	}
-	return ids, nil
+func preparePlainRank(query string) preparedFTSPredicate {
+	root := parseFTSQueryConfig(query, "plain", "simple")
+	return preparedFTSPredicate{root: root, terms: simpleFTSConjunction(root)}
 }
 
-func (e *Executor) rrfComponentValue(ctx context.Context, col *Collection, rec *Record, component optimizer.RRFComponent, snapshotLSN uint64) (float64, bool, error) {
+func (p *preparedFTSPredicate) rankPlain(text string) float64 {
+	if len(p.terms) == 0 {
+		return 0
+	}
+	// Bound repeated scans of long documents for large conjunctions.
+	if len(p.terms) > 8 {
+		return rankFTSQuery(text, "simple", 0, p.root, len(p.terms))
+	}
+	return p.rankConjunction(text)
+}
+
+func (e *Executor) rrfComponentValue(ctx context.Context, col *Collection, rec *Record, component optimizer.RRFComponent, snapshotLSN uint64, lexical *preparedFTSPredicate) (float64, bool, error) {
 	switch component.Kind {
 	case optimizer.RRFComponentVectorDistance:
 		if len(rec.Vector) == 0 || len(rec.Vector) != len(component.Vector) {
@@ -353,7 +351,7 @@ func (e *Executor) rrfComponentValue(ctx context.Context, col *Collection, rec *
 		if !ok || text == nil {
 			return 0, false, nil
 		}
-		rank := ftsRankText(recordMetaToString(text), component.TextQuery, "plain")
+		rank := lexical.rankPlain(recordMetaToString(text))
 		// A zero lexical score is not a member of the lexical result list and
 		// therefore contributes no reciprocal-rank term.
 		return rank, rank > 0, nil
@@ -441,6 +439,9 @@ func (db *Database) rankMixedRows(ctx context.Context, src []byte, doc *parser.Q
 		} else if !vector && !asc && arg.Kind != parser.NodeKindIdentifier {
 			return nil, fmt.Errorf("unsupported mixed RRF signal")
 		}
+		// Mixed queries can bind the search text from the current row.
+		var lastQuery string
+		var prepared preparedFTSPredicate
 		for i, row := range rows {
 			c := &candidates[i]
 			c.valid[0] = false
@@ -464,7 +465,11 @@ func (db *Database) rankMixedRows(ctx context.Context, src []byte, doc *parser.Q
 					return nil, err
 				}
 				if text != nil && query != nil {
-					rank := ftsRankText(recordMetaToString(text), recordMetaToString(query), "plain")
+					if s := recordMetaToString(query); s != lastQuery {
+						lastQuery = s
+						prepared = preparePlainRank(s)
+					}
+					rank := prepared.rankPlain(recordMetaToString(text))
 					c.values[0], c.valid[0] = rank, rank > 0
 				}
 			} else {

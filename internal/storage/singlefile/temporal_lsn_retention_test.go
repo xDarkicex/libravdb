@@ -149,3 +149,42 @@ func TestRetainedHistoryStatsTrackCompactionAndReopen(t *testing.T) {
 		t.Fatalf("reopened history stats = versions=%d bytes=%d, want zero", versions, bytes)
 	}
 }
+
+func TestCommitCatalogTimestampTie(t *testing.T) {
+	e := &Engine{commitCatalog: []commitEntry{{LSN: 18, Timestamp: 100}, {LSN: 21, Timestamp: 100}, {LSN: 24, Timestamp: 101}}}
+	ts, err := e.ResolveLSN(18)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _, err := e.ResolveTimestamp(ts)
+	if err != nil || got != 21 {
+		t.Fatalf("tied timestamp resolved to %d, %v", got, err)
+	}
+	for _, id := range []uint64{0, 17, 19, 22, 25} {
+		if _, ok := e.commitTimestampForLSN(id); ok {
+			t.Fatalf("unexpected LSN %d", id)
+		}
+	}
+}
+func BenchmarkCommitTimeLookup(b *testing.B) {
+	e := &Engine{commitCatalog: make([]commitEntry, 65536)}
+	for i := range e.commitCatalog {
+		e.commitCatalog[i] = commitEntry{LSN: uint64(i + 1), Timestamp: int64(i)}
+	}
+	for _, name := range []string{"old", "mixed", "latest"} {
+		b.Run(name, func(b *testing.B) {
+			id := uint64(1)
+			for b.Loop() {
+				switch name {
+				case "mixed":
+					id = (id+7919)%65536 + 1
+				case "latest":
+					id = 65536
+				}
+				if ts, ok := e.commitTimestampForLSN(id); !ok || ts != int64(id-1) {
+					b.Fatal(id)
+				}
+			}
+		})
+	}
+}

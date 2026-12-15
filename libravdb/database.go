@@ -826,12 +826,7 @@ func (db *Database) vectorColumnName(name string) string {
 	if err != nil {
 		return ""
 	}
-	for _, column := range cat.AllColumns(table) {
-		if column.Type == catalog.TypeVector {
-			return column.Name
-		}
-	}
-	return ""
+	return cat.VectorColumnName(table)
 }
 
 // metadataFieldToCatalogType maps a metadata FieldType to a catalog column type.

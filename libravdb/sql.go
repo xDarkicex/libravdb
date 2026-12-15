@@ -150,9 +150,12 @@ func (db *Database) queryWithBoundParamsAndConfigInternal(ctx context.Context, s
 		}
 		// The physical join projects one collection. A table-labelled MATCH
 		// needs the shared graph reader to project each vertex from its owner.
-		if len(doc.SelectStmts) == 1 && stmt.FromTable.Kind == parser.NodeKindGraphTable &&
-			doc.GraphTables[stmt.FromTable.ID].TableEnd == 0 && (db.matchGraphTable(src, doc) != nil || hasBoundScore(doc, stmt)) {
-			return db.executeCypherMultiPath(ctx, src, doc, boundParams, legacyParams)
+		if len(doc.SelectStmts) == 1 && stmt.FromTable.Kind == parser.NodeKindGraphTable && doc.GraphTables[stmt.FromTable.ID].TableEnd == 0 {
+			// The physical graph join can stop at LIMIT before ordering vertex IDs.
+			orderedIDs := len(stmt.OrderTerms) > 0 && qualifiedIDReturn(src, doc, stmt)
+			if orderedIDs || db.matchGraphTable(src, doc) != nil || hasBoundScore(doc, stmt) {
+				return db.executeCypherMultiPath(ctx, src, doc, boundParams, legacyParams)
+			}
 		}
 	}
 	if len(doc.MergeStmts) > 0 {
@@ -243,6 +246,13 @@ func (db *Database) queryWithBoundParamsAndConfigInternal(ctx context.Context, s
 	// document shape instead of being flattened into scalar catalog bytes.
 	if root := rootSelectIndex(doc); root >= 0 && root < len(doc.SelectStmts) && virtualSelectHasJSON(src, doc, &doc.SelectStmts[root]) {
 		return db.executeSubquerySelect(ctx, src, doc, boundParams, legacyParams)
+	}
+	// The physical aggregate does not deduplicate scalar inputs. Use the
+	// row evaluator for DISTINCT counts, including mixed aggregate lists.
+	for _, a := range doc.AggregateExprs {
+		if a.Func == parser.AggCount && a.Distinct {
+			return db.executeSubquerySelect(ctx, src, doc, boundParams, legacyParams)
+		}
 	}
 	// Window functions require a post-filter partition/order pass before the
 	// outer ORDER BY/LIMIT. Keep them in the query-local virtual evaluator so

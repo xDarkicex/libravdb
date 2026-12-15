@@ -392,13 +392,17 @@ func ftsRankTextConfig(text, query, mode, config string) float64 {
 }
 
 func ftsRankTextConfigNorm(text, query, mode, config string, normalization uint32) float64 {
-	vector := buildFTSVectorConfig(text, config)
 	root := parseFTSQueryConfig(query, mode, config)
-	if root == nil || !ftsQueryMatches(vector, root) {
+	return rankFTSQuery(text, config, normalization, root, ftsPositiveTermCount(root))
+}
+
+// rankFTSQuery keeps the parsed query immutable across ranked documents.
+func rankFTSQuery(text, config string, normalization uint32, root *ftsQueryNode, denominator int) float64 {
+	if denominator == 0 {
 		return 0
 	}
-	denominator := ftsPositiveTermCount(root)
-	if denominator == 0 {
+	vector := buildFTSVectorConfig(text, config)
+	if !ftsQueryMatches(vector, root) {
 		return 0
 	}
 	score := ftsNodeScore(vector, root)

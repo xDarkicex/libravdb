@@ -288,6 +288,16 @@ func TestTemporalAcceptanceMatrix_HistoricalEpochOverlay(t *testing.T) {
 	baseLSN := baseSnap.LSN
 	baseSnap.Close()
 
+	// Timestamp reads select the latest commit at a tied timestamp.
+	// Ensure the next write actually belongs to a later clock tick.
+	deadline := time.Now().Add(2 * time.Second)
+	for !time.Now().After(baseTime) {
+		if time.Now().After(deadline) {
+			t.Fatal("clock did not advance past base snapshot")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
 	if err := col.Insert(ctx, "post-snapshot", []float32{0, 0, 1}, nil); err != nil {
 		t.Fatalf("insert post-snapshot: %v", err)
 	}
