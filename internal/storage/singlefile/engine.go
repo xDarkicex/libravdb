@@ -6850,6 +6850,26 @@ func (c *Collection) Exists(ctx context.Context, id string) (bool, error) {
 	return record != nil && !record.Deleted, nil
 }
 
+// WithRecoveryVectors lends a lookup only during checkpoint recovery.
+// Records decoded by the storage codec own immutable Go arrays. Live
+// writes and WAL replay can replace them with recyclable off-heap slots.
+// The callback must not reenter storage or retain the lookup itself.
+func (c *Collection) WithRecoveryVectors(restore func(func(string) []float32) error) error {
+	c.engine.mu.RLock()
+	defer c.engine.mu.RUnlock()
+	col := c.engine.state.Collections[c.name]
+	if c.engine.status.Load() != int32(storage.StatusRecoveringIndexes) || col == nil || col.Deleted || len(col.vectorSlots) != 0 {
+		return restore(nil)
+	}
+	return restore(func(id string) []float32 {
+		r := col.Records[id]
+		if r == nil || r.Deleted {
+			return nil
+		}
+		return r.Vector
+	})
+}
+
 func (c *Collection) GetByOrdinal(ordinal uint32) ([]float32, error) {
 	c.engine.mu.RLock()
 	defer c.engine.mu.RUnlock()

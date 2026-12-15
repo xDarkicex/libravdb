@@ -56,3 +56,65 @@ func TestHNSWSnapshotFallback(t *testing.T) {
 		})
 	}
 }
+
+func TestHNSWSharedCheckpointVectors(t *testing.T) {
+	ctx := context.Background()
+	for _, unit := range []bool{true, false} {
+		path := filepath.Join(t.TempDir(), "shared.db")
+		createAndCompact(t, ctx, path, restartBenchConfig{count: 513, dim: 16, indexType: HNSW, unitVectors: unit})
+		open := func() (*Database, *Collection) {
+			db, err := Open(WithStoragePath(path))
+			if err != nil {
+				t.Fatal(err)
+			}
+			col, err := db.GetCollection("restart_bench")
+			if err != nil {
+				db.Close()
+				t.Fatal(err)
+			}
+			return db, col
+		}
+		db, col := open()
+		profile := col.DebugRawVectorStoreProfile()
+		want := 0
+		if unit {
+			want = 513
+		}
+		if profile["shared_vector_count"] != want || profile["local_vector_count"] != 513-want {
+			db.Close()
+			t.Fatalf("unit=%v profile=%v", unit, profile)
+		}
+		rec, err := col.Get(ctx, "vec_0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		results, err := col.Search(ctx, rec.Vector, 1)
+		if err != nil || len(results.Results) != 1 || results.Results[0].ID != "vec_0" {
+			t.Fatalf("search %v %v", results, err)
+		}
+		if err := col.Update(ctx, "vec_0", rec.Vector, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := col.Delete(ctx, "vec_1"); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.storage.(interface{ Compact() error }).Compact(); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		db, col = open()
+		count, err := col.Count(ctx)
+		if err != nil || count != 512 {
+			t.Fatalf("count %d %v", count, err)
+		}
+		results, err = col.Search(ctx, rec.Vector, 1)
+		if err != nil || len(results.Results) != 1 || results.Results[0].ID != "vec_0" {
+			t.Fatalf("second search %v %v", results, err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

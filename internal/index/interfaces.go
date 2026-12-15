@@ -259,6 +259,10 @@ func (w *hnswWrapper) SerializeToBytes() ([]byte, error) {
 	return w.index.SerializeToBytes()
 }
 
+func (w *hnswWrapper) RestoreWithVectors(ctx context.Context, data []byte, lookup func(string) []float32) error {
+	return w.index.RestoreWithVectors(ctx, data, lookup)
+}
+
 // DeserializeFromBytes delegates to the wrapped HNSW index
 func (w *hnswWrapper) DeserializeFromBytes(ctx context.Context, data []byte) error {
 	return w.index.DeserializeFromBytes(ctx, data)

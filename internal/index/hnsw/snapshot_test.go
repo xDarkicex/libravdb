@@ -103,3 +103,50 @@ func TestHNSWSnapshotRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestHNSWSharedVectorLifetime(t *testing.T) {
+	ctx := context.Background()
+	fresh := func() *Index {
+		h, err := NewHNSW(&Config{Dimension: 2, M: 8, EfConstruction: 32, EfSearch: 16, ML: 1, Metric: util.L2Distance})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { h.Close() })
+		return h
+	}
+	src, dst := fresh(), fresh()
+	for i, id := range []string{"same", "different", "missing"} {
+		if err := src.Insert(ctx, &VectorEntry{ID: id, Vector: []float32{float32(i + 1), 2}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	data, err := src.SerializeToBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	records := map[string][]float32{"same": {1, 2}, "different": {4, 4}}
+	if err := dst.RestoreWithVectors(ctx, data, func(id string) []float32 { return records[id] }); err != nil {
+		t.Fatal(err)
+	}
+	if &dst.nodes.Get(0).Vector[0] != &records["same"][0] || dst.sharedCount != 1 || dst.rawVectorStore.Profile().VectorCount != 2 {
+		t.Fatal("unexpected shared or local vector ownership")
+	}
+	clear(data)
+	clear(records)
+	runtime.GC()
+	results, err := dst.Search(ctx, []float32{1, 2}, 3, nil)
+	if err != nil || len(results) != 3 || results[0].ID != "same" {
+		t.Fatalf("search %v %v", results, err)
+	}
+	results[0].Vector[0] = 99
+	if dst.nodes.Get(0).Vector[0] != 1 {
+		t.Fatal("search result aliases checkpoint data")
+	}
+	if err := dst.Delete(ctx, "same"); err != nil {
+		t.Fatal(err)
+	}
+	dst.reclamation.tryReclaim(dst)
+	if dst.RawVectorStoreProfile()["shared_vector_count"] != 0 {
+		t.Fatal("retired node kept checkpoint data")
+	}
+}

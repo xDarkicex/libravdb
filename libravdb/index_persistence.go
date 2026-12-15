@@ -97,25 +97,40 @@ func (b *indexPersistenceBridge) DeserializeIndex(collectionName string, indexBy
 	if err != nil {
 		return fmt.Errorf("deserialize: create index for %s: %w", collectionName, err)
 	}
-	if err := idx.DeserializeFromBytes(context.Background(), indexBytes); err != nil {
-		idx.Close()
-		return fmt.Errorf("deserialize: load index for %s: %w", collectionName, err)
-	}
+	restore := idx.DeserializeFromBytes
+	count := -1
 	if IndexType(config.IndexType) == HNSW && b.engine != nil {
 		col, err := b.engine.GetCollection(collectionName)
 		if err != nil {
 			idx.Close()
 			return err
 		}
-		count, err := col.Count(context.Background())
+		count, err = col.Count(context.Background())
 		if err != nil {
 			idx.Close()
 			return err
 		}
-		if size := idx.Size(); count != size {
-			idx.Close()
-			return fmt.Errorf("HNSW snapshot has %d nodes for %d records", size, count)
+		source, canShare := col.(interface {
+			WithRecoveryVectors(func(func(string) []float32) error) error
+		})
+		dest, canRestore := idx.(interface {
+			RestoreWithVectors(context.Context, []byte, func(string) []float32) error
+		})
+		if canShare && canRestore {
+			restore = func(ctx context.Context, data []byte) error {
+				return source.WithRecoveryVectors(func(lookup func(string) []float32) error {
+					return dest.RestoreWithVectors(ctx, data, lookup)
+				})
+			}
 		}
+	}
+	if err := restore(context.Background(), indexBytes); err != nil {
+		idx.Close()
+		return fmt.Errorf("deserialize: load index for %s: %w", collectionName, err)
+	}
+	if size := idx.Size(); count >= 0 && count != size {
+		idx.Close()
+		return fmt.Errorf("HNSW snapshot has %d nodes for %d records", size, count)
 	}
 	b.mu.Lock()
 	b.cache[collectionName] = idx

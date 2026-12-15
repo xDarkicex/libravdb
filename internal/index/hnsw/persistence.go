@@ -2,6 +2,7 @@ package hnsw
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -485,6 +486,12 @@ func snapshotUint32Reader(r io.Reader) func(*uint32) error {
 }
 
 func (h *Index) readNodes(ctx context.Context, reader io.Reader) error {
+	return h.readNodesWithVectors(ctx, reader, nil)
+}
+
+const sharedPageSize = 256
+
+func (h *Index) readNodesWithVectors(ctx context.Context, reader io.Reader, lookup func(string) []float32) error {
 	readUint32 := snapshotUint32Reader(reader)
 	// Read total node count
 	var nodeCount uint32
@@ -563,7 +570,27 @@ func (h *Index) readNodes(ctx context.Context, reader io.Reader) error {
 			Level:   int(level),
 			Slot:    SentinelNodeID,
 		}
-		if h.rawVectorStore != nil {
+		var shared []float32
+		if lookup != nil {
+			v := lookup(nodeID)
+			// Cosine indexes may contain normalized values while records retain
+			// the original vector. Never replace one representation with another.
+			if len(v) == len(vector) && bytes.Equal(raw, unsafe.Slice((*byte)(unsafe.Pointer(&v[0])), len(raw))) {
+				shared = v
+			}
+		}
+		if shared != nil {
+			if h.sharedVectors == nil {
+				h.sharedVectors = make([]*[sharedPageSize]*float32, (nodeCount+sharedPageSize-1)/sharedPageSize)
+			}
+			page := ordinal / sharedPageSize
+			if h.sharedVectors[page] == nil {
+				h.sharedVectors[page] = new([sharedPageSize]*float32)
+			}
+			h.sharedVectors[page][ordinal%sharedPageSize] = &shared[0]
+			h.sharedCount++
+			node.setVector(shared)
+		} else if h.rawVectorStore != nil {
 			ref, err := h.rawVectorStore.Put(vector)
 			if err != nil {
 				h.releaseUnpublishedNode(node)
