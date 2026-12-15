@@ -198,6 +198,17 @@ func (db *Database) executeMixedWithBudget(ctx context.Context, src []byte, doc 
 	if err != nil {
 		return nil, err
 	}
+	if stmt.Distinct {
+		// The result ID carries the left binding. An exported "id" can name
+		// another vertex, so deduplicate the projected values themselves.
+		rows, err = distinctGraphBlockRows(rows, columns)
+		if err != nil {
+			return nil, err
+		}
+		projected := *stmt
+		projected.Distinct = false
+		stmt = &projected
+	}
 	if orderByBoundScore(doc, stmt) {
 		ordered := *stmt
 		ordered.OrderBy = parser.NodeRef{}

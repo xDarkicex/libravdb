@@ -15,8 +15,13 @@ func applyGroupedCypherOrderTerms(ctx context.Context, src []byte, doc *parser.Q
 		keys []interface{}
 	}
 	ordered := make([]orderedRow, len(rows))
+	// All keys live until this sort finishes.
+	storage := make([]interface{}, len(rows)*len(terms))
 	for i, row := range rows {
-		keys := make([]interface{}, len(terms))
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		keys := storage[i*len(terms) : (i+1)*len(terms)]
 		for j, term := range terms {
 			if len(returnNames) != 0 {
 				keys[j], _ = lookupVirtualMapValue(row.Values, returnNames[j])
