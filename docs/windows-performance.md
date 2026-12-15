@@ -100,3 +100,43 @@ go test -run '^$' -bench BenchmarkGraphCompactScan -benchmem -benchtime=500ms -c
 go test -run '^$' -bench BenchmarkMappedFirstTouch -benchmem -benchtime=500ms -count=5 -cpu=8 ./internal/memory
 go test -run '^$' -bench 'BenchmarkPositionalRead|BenchmarkReadBatch' -benchmem -benchtime=500ms -count=5 -cpu=8 ./internal/storage/singlefile
 ```
+
+## Windows cold filesystem reads
+
+Run `go run ./scripts/coldio -rounds 9` on Windows. This writes 3.375 GiB
+of temporary data across 108 fixtures, one 32 MiB file at a time. See
+[raw samples](windows-cold-io.csv) for timings and volume counters.
+
+The harness creates fresh random data with unbuffered write-through I/O,
+flushes and closes the file, then times two ordinary cached passes with
+separate handles. Each round rotates the mode order. The first passes
+recorded at least 32 MiB read on the volume, and repeat passes at most
+0.39 MiB. These counters include other volume activity and cannot establish
+whether the NVMe controller cached the data. No global cache flush is needed.
+
+Median milliseconds per 32 MiB on a Sandisk PC SN5100S NVMe SSD, nine
+rounds. Timings include open, access, page sampling and close. Mapping
+samples touch one byte per 4 KiB page. Explicit reads copy the full file
+and verify every byte outside the timer. The scattered pattern visits
+all 2,048 blocks with a fixed stride of 613 blocks, wrapping at EOF.
+
+| Mode | First | Repeat |
+| --- | ---: | ---: |
+| Map | 36.26 | 10.95 |
+| Map with PrefetchVirtualMemory | 28.64 | 12.71 |
+| Sequential 4 KiB synchronous | 41.42 | 24.72 |
+| Sequential 4 KiB overlapped, depth 1 | 397.42 | 26.13 |
+| Sequential 4 KiB overlapped, depth 8 | 204.75 | 24.47 |
+| Sequential 16 KiB synchronous | 38.24 | 11.22 |
+| Sequential 16 KiB overlapped, depth 1 | 148.36 | 11.23 |
+| Sequential 16 KiB overlapped, depth 8 | 64.75 | 11.19 |
+| Sequential 128 KiB synchronous | 30.21 | 6.51 |
+| Scattered 16 KiB synchronous | 189.98 | 13.67 |
+| Scattered 16 KiB overlapped, depth 1 | 235.56 | 13.61 |
+| Scattered 16 KiB overlapped, depth 8 | 67.32 | 13.64 |
+
+The queue submits batches of up to eight requests before waiting for
+pending completions. Compare within each access pattern. Prefetching is
+a candidate for cold, dense mapping scans. Queuing is a candidate for
+independent scattered reads. Neither result establishes an end-to-end
+speedup for database queries or startup.
