@@ -565,6 +565,8 @@ throughout. Both VALID_AT and TEMPORAL_PATHS accept RFC3339 instants.
 
 ### Retrieve evidence under both clocks
 
+![At the original commit, seed a qualifies at tick 20. MATCH finds b and c. Both have squared L2 distance 2, so target ID breaks the tie in favor of b.](../assets/evidence-ranking.svg)
+
 ```sql
 WITH facts AS (
   SELECT doc_id, valid_from, valid_until FROM policies AS OF LSN $known
@@ -575,7 +577,7 @@ WITH facts AS (
   RETURN a.id AS seed, b.id AS target, b.kind AS provenance,
          b.vec AS embedding
 )
-SELECT seed, target, provenance, embedding <=> $q AS distance
+SELECT seed, target, provenance, embedding <-> $q AS distance
 FROM evidence ORDER BY distance, target LIMIT 1
 ```
 
@@ -585,7 +587,10 @@ FROM evidence ORDER BY distance, target LIMIT 1
 | Corrected checkpoint | 20 | None | No rows |
 | Corrected checkpoint | 19 | a | b |
 
-Both neighbors now have vector `[1,0]`. The target ID breaks the tie.
+Both neighbors have vector `[1,0]`. Their squared L2 distance from `[0,1]`
+is 2, so the target ID breaks the tie. Try `embedding <=> $q` for cosine
+distance. Both scores become 1 and the same document wins.
+
 The policy controls business-time eligibility. The database snapshot
 also pins graph and vector state. If the documents or edges have their
 own effective dates, check those separately.

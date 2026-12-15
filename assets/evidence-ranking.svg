@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 148" width="1000" height="148" role="img" aria-labelledby="title desc">
+  <title id="title">Ranking evidence at the original checkpoint</title>
+  <desc id="desc">At the original commit, policy a is valid at tick 20. Its cited documents b and c tie on squared L2 distance. Ordering by target ID selects b.</desc>
+  <defs>
+    <pattern id="grid" width="16" height="16" patternUnits="userSpaceOnUse">
+      <circle cx="8" cy="8" r=".8" fill="#38342b"/>
+    </pattern>
+    <linearGradient id="engine">
+      <stop stop-color="#ffac45"/>
+      <stop offset="1" stop-color="#ff812b"/>
+    </linearGradient>
+    <style>
+      text { text-anchor:middle; font-family:Arial,sans-serif; font-size:20px; font-weight:600; fill:#f6ead5 }
+      .code text { font-family:monospace; font-size:16px; font-weight:normal; fill:#dfbf92 }
+      .lines { stroke:#ff993e; stroke-width:2.3; stroke-linejoin:round; stroke-linecap:round; fill:none }
+    </style>
+  </defs>
+  <rect width="1000" height="148" rx="18" fill="#0d0e0e"/>
+  <rect width="1000" height="148" rx="18" fill="url(#grid)"/>
+  <g class="lines">
+    <path d="M205 74h46m-7-7 7 7-7 7M435 74h46m-7-7 7 7-7 7M665 74h46m-7-7 7 7-7 7"/>
+  </g>
+  <g class="code" transform="translate(0 39)">
+    <text x="112">AS OF LSN</text>
+    <text x="343">valid_at</text>
+    <text x="573">MATCH</text>
+  </g>
+  <g transform="translate(0 81)">
+    <text x="112">Original commit</text>
+    <text x="343">Eligible seed</text>
+    <text x="573">Cited documents</text>
+  </g>
+  <g class="code" transform="translate(0 114)">
+    <text x="112">$known</text>
+    <text x="343">a at tick 20</text>
+    <text x="573">b, c</text>
+  </g>
+  <rect x="735" y="22" width="242" height="104" rx="12" fill="#191814" stroke="#967853"/>
+  <rect x="735" y="22" width="242" height="44" rx="10" fill="url(#engine)"/>
+  <text x="856" y="51" style="fill:#201207">Rank by &lt;-&gt;</text>
+  <text x="856" y="103" style="fill:#ffb065">b wins the tie</text>
+</svg>
