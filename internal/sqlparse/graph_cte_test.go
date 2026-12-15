@@ -43,3 +43,26 @@ func TestGraphRangeSpans(t *testing.T) {
 		t.Fatal("incorrect range spans")
 	}
 }
+
+func TestGraphSelectIsolation(t *testing.T) {
+	const correlated = "MATCH (a {id:seeds.pk}) RETURN a.id AS target"
+	const plain = "MATCH (b) RETURN b.kind AS kind"
+	for range 8 {
+		t.Run("worker", func(t *testing.T) {
+			t.Parallel()
+			for range 50 {
+				for _, tc := range []struct{ body, want string }{
+					{correlated, "SELECT graph_rows.target FROM seeds JOIN CALL { " + correlated + " } graph_rows ON true"},
+					{"MATCH (broken", ""},
+					{plain, "SELECT graph_rows.kind FROM CALL { " + plain + " } graph_rows"},
+					{"MATCH (b) RETURN b.id AS x, b.kind AS x", ""},
+				} {
+					got, ok := GraphSelect([]byte(tc.body), "seeds")
+					if ok != (tc.want != "") || string(got) != tc.want {
+						t.Fatalf("GraphSelect(%q) = %q, %v, want %q", tc.body, got, ok, tc.want)
+					}
+				}
+			}
+		})
+	}
+}
