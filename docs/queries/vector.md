@@ -1,0 +1,99 @@
+# Vector queries
+
+Use [the cookbook fixture](../unified-query-cookbook.md#set-up-the-example)
+for the `docs` queries below. Bind `$q` to `[]float32{0, 1}`. The `documents`
+examples assume a vector column named `embedding` and a text column named `content`.
+
+Choose `Collection.Search(ctx, vector, k)` for nearest neighbors under the
+collection metric. Flat scans are exact. HNSW and IVF-PQ can miss neighbors.
+Use SQL to select a metric explicitly, join candidates or score a historical
+vector. Use [EXPLAIN](sql.md#physical-plan-reuse-and-sql-metrics) to inspect
+the chosen plan. A LIMIT alone does not guarantee an index lookup.
+
+## Distance functions and operators
+
+`VECTOR_DISTANCE` and `SIMILARITY` can be used in projections, predicates,
+ordering, joins, temporal queries, and combined scoring expressions.
+
+The pgvector-style operators are:
+
+| Operator | Meaning | Ordering convention |
+| --- | --- | --- |
+| `<->` | Squared L2 distance | Smaller is closer |
+| `<#>` | Negative inner product | Smaller is a better inner product |
+| `<=>` | Cosine distance | Smaller is closer |
+
+```sql
+SELECT id,
+       VECTOR_DISTANCE(embedding, $query_vector) AS distance
+FROM documents
+ORDER BY distance ASC, id ASC
+LIMIT 10;
+
+SELECT id, embedding <=> $query_vector AS cosine_distance
+FROM documents
+ORDER BY cosine_distance
+LIMIT 10;
+```
+
+Vector literals and typed vector parameters are supported. The query vector
+must have the same dimension as the column. Vector scores can participate in
+arithmetic expressions and aliases used by `ORDER BY`.
+
+## Unified vector and lexical ranking
+
+`FTS_RANK` and `RRF` allow vector and lexical signals to be combined in one
+projection:
+
+```sql
+SELECT id,
+       RRF(
+           VECTOR_DISTANCE(embedding, $query_vector),
+           FTS_RANK(content, $text_query)
+       ) AS relevance
+FROM documents
+ORDER BY relevance DESC
+LIMIT 10;
+```
+
+`GRAPH_CENTRALITY` may be included as a third ranking signal for graph-backed
+collections.
+
+## Ranking graph bindings
+
+Qualify the vector with its binding and give repeated column names distinct
+aliases. The same destination can appear once for each matching path. Filters
+apply before ranking and an unmatched optional destination has a null score.
+This single-path example works with the default configuration.
+
+```sql
+SELECT d.id AS seed, m.id AS target, VECTOR_DISTANCE(m.vec, $q) AS dist
+FROM docs d JOIN MATCH (d)-[:CITES]->(m)
+WHERE d.pk = 'a' AND m.tenant = 'local'
+ORDER BY dist LIMIT 1
+```
+
+Joined rows support squared L2 distance (`<->`), negative inner product
+(`<#>`) and cosine distance (`<=>`). Scoring evaluates the bound rows
+exactly. Standalone ANN queries retain their indexed plans.
+
+## Hybrid ranking over graph results
+
+Use RRF in the SQL projection over graph bindings. Each signal contributes
+`1 / (60 + rank)` starting at rank one. Distances rank ascending, similarity
+and numeric columns rank descending, and a zero lexical match contributes
+nothing. Null signals are skipped. Each path participates independently.
+
+```sql
+WITH paths AS (
+  MATCH (a)-[:CITES]->(b)
+  RETURN a.id AS seed, b.id AS target, b.vec AS vec, b.kind AS kind
+)
+SELECT target, RRF(VECTOR_DISTANCE(vec, $q), FTS_RANK(kind, 'invoice')) AS score
+FROM paths ORDER BY score DESC, target
+```
+
+For one row per destination, group the paths before ranking. For a worked
+three-signal query see [combine ranking signals](../unified-query-cookbook.md#combine-ranking-signals).
+For historical vectors see [semantic drift](../unified-query-cookbook.md#measure-semantic-drift)
+and [the Go temporal index](../unified-query-cookbook.md#search-an-index-of-historical-vectors).

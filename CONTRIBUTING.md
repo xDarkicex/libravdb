@@ -449,7 +449,7 @@ go tool cover -html=coverage.out
 
 1. **Code Documentation**: GoDoc comments for public APIs
 2. **User Documentation**: Guides and tutorials in `docs/`
-3. **Architecture Documentation**: Design documents in `docs/design/`
+3. **Architecture Documentation**: Implementation guides in [docs/architecture](docs/architecture/overview.md)
 4. **Examples**: Working code examples in `examples/`
 
 ### Documentation Standards
