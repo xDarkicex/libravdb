@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"fmt"
+	"slices"
 	"sort"
 
 	"github.com/xDarkicex/libravdb/internal/storage"
@@ -52,6 +53,18 @@ func prepareChanges(frames []walRecord) (stagedChangeCommit, error) {
 			}
 			result.Nonce = payload.Nonce
 			result.Timestamp = payload.Timestamp
+			continue
+		}
+		if isEdgeBlock(frame) {
+			block, err := decodeEdgeBlock(frame.Payload)
+			if err != nil {
+				return result, err
+			}
+			result.Rows = slices.Grow(result.Rows, block.n)
+			for i := 0; i < block.n; i++ {
+				row := block.row(i)
+				result.Rows = append(result.Rows, changeMutation{LSN: frame.Header.LSN + uint64(i), Collection: block.name, Source: row.Src, Target: row.Tgt, Kind: row.Kind, Operation: "edge_add"})
+			}
 			continue
 		}
 		mutation, err := decodeChangeMutation(frame)

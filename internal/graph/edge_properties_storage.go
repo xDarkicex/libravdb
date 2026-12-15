@@ -39,9 +39,9 @@ func propertyPageSlot(page *EdgePropertyPage) []byte {
 	return unsafe.Slice((*byte)(unsafe.Add(unsafe.Pointer(page), -64)), 4096)
 }
 
-// appendPropertyBytes appends one length-prefixed property envelope to the
-// page-owned logical stream and returns a ref whose low word is the logical
-// offset of that record. Property values may span overflow pages.
+// References start at the page containing the length prefix, with a local
+// offset. Both the prefix and payload may straddle property pages. The head
+// owns the full chain for retirement, independent of individual references.
 func (g *graphStore) appendPropertyBytes(head *EdgeTablePage, properties []byte, pool *memory.ShardedFreeList, shard int) (uint64, error) {
 	if len(properties) == 0 {
 		return 0, nil
@@ -50,65 +50,37 @@ func (g *graphStore) appendPropertyBytes(head *EdgeTablePage, properties []byte,
 		return 0, fmt.Errorf("edge properties exceed uint32 storage limit")
 	}
 
-	root := head.Header.PropertyRoot
-	var last *EdgePropertyPage
-	var lastID uint32
-	var logical uint64
-	if root != 0 {
-		lastID = root
-		last = g.propertyReg.Get(lastID)
-		if last == nil {
-			return 0, fmt.Errorf("missing edge property root page %d", root)
-		}
-		for last != nil {
-			logical += uint64(last.Used)
-			if last.Next == 0 {
-				break
+	last := g.propertyReg.Get(head.PropertyTail)
+	if head.PropertyTail != 0 && last == nil {
+		return 0, fmt.Errorf("missing edge property tail page %d", head.PropertyTail)
+	}
+	var prefix [4]byte
+	binary.LittleEndian.PutUint32(prefix[:], uint32(len(properties)))
+	var ref uint64
+	for _, part := range [2][]byte{prefix[:], properties} {
+		for len(part) > 0 {
+			if last == nil || int(last.Used) == EdgePropertyPageDataSize {
+				next, id, err := g.newPropertyPage(pool, shard)
+				if err != nil {
+					return 0, err
+				}
+				if last == nil {
+					head.Header.PropertyRoot = id
+				} else {
+					last.Next = id
+				}
+				head.PropertyTail = id
+				last = next
 			}
-			lastID = last.Next
-			last = g.propertyReg.Get(lastID)
-			if last == nil {
-				return 0, fmt.Errorf("missing edge property page %d", lastID)
+			if ref == 0 {
+				ref = makePropertyRef(head.PropertyTail, last.Used)
 			}
+			n := copy(last.Data[last.Used:], part)
+			last.Used += uint32(n)
+			part = part[n:]
 		}
 	}
-
-	if last == nil {
-		var err error
-		last, root, err = g.newPropertyPage(pool, shard)
-		if err != nil {
-			return 0, err
-		}
-		head.Header.PropertyRoot = root
-		lastID = root
-	}
-
-	entryOffset := logical
-	remaining := make([]byte, 4+len(properties))
-	binary.LittleEndian.PutUint32(remaining[:4], uint32(len(properties)))
-	copy(remaining[4:], properties)
-	for len(remaining) > 0 {
-		available := EdgePropertyPageDataSize - int(last.Used)
-		if available == 0 {
-			next, nextID, err := g.newPropertyPage(pool, shard)
-			if err != nil {
-				return 0, err
-			}
-			last.Next = nextID
-			last = next
-			lastID = nextID
-			available = EdgePropertyPageDataSize
-		}
-		n := len(remaining)
-		if n > available {
-			n = available
-		}
-		copy(last.Data[last.Used:], remaining[:n])
-		last.Used += uint32(n)
-		remaining = remaining[n:]
-	}
-	_ = lastID
-	return makePropertyRef(root, uint32(entryOffset)), nil
+	return ref, nil
 }
 
 func (g *graphStore) readPropertyStream(root, offset uint32, length int) ([]byte, error) {

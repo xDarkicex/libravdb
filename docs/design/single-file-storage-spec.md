@@ -67,9 +67,17 @@ Rules:
 
 Page `0` is fixed-size header.
 
+The header layout remains version 2. Older readers accepted higher numeric
+versions, so the `LIBRASOA` signature prevents them from opening databases
+that may contain graph WAL blocks. On first open of a v2 `LIBRAVDB` or
+`LIBRAFDB` file, the engine locks the file, recovers and syncs a temporary
+copy, then atomically replaces the original. Existing scalar WAL entries
+remain valid. The public open path retains its separate v1 migration.
+Unknown signatures and unsupported future layouts are rejected.
+
 ```text
 struct FileHeader {
-    byte[8] magic = "LIBRAVDB";
+    byte[8] magic = "LIBRASOA";
     uint16 format_version;
     uint16 page_size;
     uint32 feature_flags;

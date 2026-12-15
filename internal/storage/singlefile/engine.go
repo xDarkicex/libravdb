@@ -27,9 +27,12 @@ import (
 )
 
 const (
-	pageSize               = 4096
-	formatVersion          = uint16(2) // On-disk file layout (header page, metapage, chunk framing)
-	fileMagic              = "LIBRAFDB"
+	pageSize      = 4096
+	formatVersion = uint16(2) // On-disk file layout (header page, metapage, chunk framing)
+	// The layout is unchanged. Earlier engines accept higher numeric
+	// versions, so only a distinct signature fences the edge-block codec.
+	fileMagic              = "LIBRASOA"
+	feedFileMagic          = "LIBRAFDB"
 	legacyFileMagic        = "LIBRAVDB"
 	fileCreator            = "libravdb/2.0.0 xDarkicex" // 24 bytes — embedded in file header
 	headerMagic     uint32 = 0x4C564442
@@ -667,6 +670,7 @@ type batchEntry struct {
 	newNodeAssignments []newNodeAssignment
 	// Graph operations that share this batch's commit LSN. Staged graph
 	// mutations are published only after the WAL transaction syncs.
+	graphWork      int // scheduling only; never used to index record entries
 	graphAdds      []storage.GraphEdgeOp
 	graphRemoves   []storage.GraphEdgeOp
 	graphNodeDrops []storage.GraphNodeDropOp
@@ -814,7 +818,7 @@ func New(path string, opts ...Option) (storage.Engine, error) {
 		if _, err := file.ReadAt(buf, 0); err == nil {
 			magic := string(buf[:8])
 			version := binary.LittleEndian.Uint16(buf[8:10])
-			if (magic == fileMagic || magic == legacyFileMagic) && version == 1 {
+			if magic == legacyFileMagic && version == 1 {
 				file.Close()
 				return nil, storage.ErrV1FormatMigrationRequired
 			}
@@ -1620,6 +1624,10 @@ func (e *Engine) readHeader() (*fileHeader, error) {
 	return header, nil
 }
 
+func knownFileMagic(magic string) bool {
+	return magic == fileMagic || magic == feedFileMagic || magic == legacyFileMagic
+}
+
 func (e *Engine) readHeaderAllowLegacy() (*fileHeader, error) {
 	bufPtr := pagePool.Get().(*[]byte)
 	buf := *bufPtr
@@ -1627,10 +1635,13 @@ func (e *Engine) readHeaderAllowLegacy() (*fileHeader, error) {
 	if _, err := e.file.ReadAt(buf, 0); err != nil {
 		return nil, fmt.Errorf("read header: %w", err)
 	}
-	if string(buf[:8]) != fileMagic && string(buf[:8]) != legacyFileMagic {
+	if !knownFileMagic(string(buf[:8])) {
 		return nil, fmt.Errorf("invalid database file magic")
 	}
 	version := binary.LittleEndian.Uint16(buf[8:10])
+	if version != formatVersion && !(version == 1 && string(buf[:8]) == legacyFileMagic) {
+		return nil, fmt.Errorf("unsupported database format version %d (reader supports %d)", version, formatVersion)
+	}
 	header := &fileHeader{}
 	copy(header.Magic[:], buf[:8])
 	header.FormatVersion = version
@@ -1639,7 +1650,7 @@ func (e *Engine) readHeaderAllowLegacy() (*fileHeader, error) {
 	header.FileID = binary.LittleEndian.Uint64(buf[16:24])
 	header.CreatedUnixNano = binary.LittleEndian.Uint64(buf[24:32])
 
-	if version >= 2 {
+	if version == formatVersion {
 		// V2 header: 96-byte data with Creator field, checksum at 96:100.
 		expected := crc32.Checksum(buf[:96], castagnoli)
 		if got := binary.LittleEndian.Uint32(buf[96:100]); got != expected {
@@ -3270,6 +3281,17 @@ func (e *Engine) SetPendingCommunityState(chunk []byte, checksum uint32) {
 // collection graph. If no target is registered for the collection, the frame
 // is deferred for later replay.
 func (e *Engine) replayGraphEdgeAdd(record walRecord, commitLSN uint64) error {
+	if isEdgeBlock(record) {
+		block, err := decodeEdgeBlock(record.Payload)
+		if err != nil {
+			return fmt.Errorf("edge block LSN %d: %w", record.Header.LSN, err)
+		}
+		if target := e.graphRecoveryTargets[block.name]; target != nil {
+			return block.replay(target, commitLSN)
+		}
+		e.deferredGraphFrames = append(e.deferredGraphFrames, deferredGraphFrame{record: record, commitLSN: commitLSN})
+		return nil
+	}
 	payload, err := decodeGraphEdgeAddPayload(record.Payload)
 	if err != nil {
 		return fmt.Errorf("decode graph edge add at LSN %d: %w", record.Header.LSN, err)
@@ -3358,6 +3380,19 @@ func (e *Engine) SetGraphRecoveryTarget(collection string, target storage.GraphR
 		keep := true
 		switch record.Header.RecordType {
 		case recordTypeGraphEdgeAdd:
+			if isEdgeBlock(record) {
+				block, err := decodeEdgeBlock(record.Payload)
+				if err != nil {
+					replayErr = err
+				} else if block.name == collection {
+					if err := block.replay(target, deferred.commitLSN); err != nil {
+						replayErr = err
+					} else {
+						keep = false
+					}
+				}
+				break
+			}
 			if payload, err := decodeGraphEdgeAddPayload(record.Payload); err == nil && payload.Collection == collection {
 				if err := target.ReplayEdgeAdd(payload.Src, payload.Tgt, payload.Weight, payload.Kind, payload.Properties, deferred.commitLSN); err != nil {
 					replayErr = fmt.Errorf("deferred edge add replay LSN %d: %w", deferred.commitLSN, err)
@@ -3566,12 +3601,14 @@ func (e *Engine) AppendGraphEdges(ctx context.Context, adds, removes []storage.G
 	// Graph operations use the same request/flush completion mechanism as
 	// record writes. A graph transaction is not considered committed until its
 	// callback has received the WAL commit LSN.
+	work := graphFlushWork(adds, removes, nodeDrops)
 	request, err := e.admitBatch(batchEntry{
+		graphWork:         work,
 		graphAdds:         adds,
 		graphRemoves:      removes,
 		graphNodeDrops:    nodeDrops,
 		graphCommitTarget: onCommit,
-	}, 0)
+	}, work)
 	if err != nil {
 		return 0, err
 	}
@@ -5424,15 +5461,15 @@ func (e *Engine) appendBatchRunWALLocked(batches []batchEntry) (uint64, uint64, 
 	}
 	ensureRecordCapacity(collection, entryCount)
 
-	// Count graph edge ops in this batch run.
+	// Estimate one frame per contiguous block. Mixed runs grow on demand.
 	graphFrameCount := 0
 	for i := range batches {
-		graphFrameCount += len(batches[i].graphAdds) + len(batches[i].graphRemoves) + len(batches[i].graphNodeDrops)
+		graphFrameCount += (len(batches[i].graphAdds)+maxBlockRows-1)/maxBlockRows + len(batches[i].graphRemoves) + len(batches[i].graphNodeDrops)
 	}
 
 	txID := e.nextTxID()
 	beginLSN := e.nextLSN()
-	frames := make([]walRecord, entryCount+graphFrameCount+2)
+	frames := make([]walRecord, entryCount+1, entryCount+graphFrameCount+2)
 	frames[0] = newFrame(recordTypeTxBegin, beginLSN, txID, 0, emptyPayload())
 	prevLSN := beginLSN
 	frameIndex := 1
@@ -5547,27 +5584,25 @@ func (e *Engine) appendBatchRunWALLocked(batches []batchEntry) (uint64, uint64, 
 		for _, op := range batches[i].graphRemoves {
 			lsn := e.nextLSN()
 			payload := encodeGraphEdgeRemovePayload(graphEdgeRemovePayload{Collection: op.Collection, Src: op.Src, Tgt: op.Tgt, Kind: op.Kind})
-			frames[frameIndex] = newFrame(recordTypeGraphEdgeRemove, lsn, txID, prevLSN, payload)
+			frames = append(frames, newFrame(recordTypeGraphEdgeRemove, lsn, txID, prevLSN, payload))
 			prevLSN = lsn
-			frameIndex++
 		}
-		for _, op := range batches[i].graphAdds {
+		for adds := batches[i].graphAdds; len(adds) > 0; {
 			lsn := e.nextLSN()
-			payload := encodeGraphEdgeAddPayload(graphEdgeAddPayload{Collection: op.Collection, Src: op.Src, Tgt: op.Tgt, Weight: op.Weight, Kind: op.Kind, Properties: op.Properties})
-			frames[frameIndex] = newFrame(recordTypeGraphEdgeAdd, lsn, txID, prevLSN, payload)
+			frame, n := e.edgeFrame(edgeRun{adds: adds}, lsn, txID, prevLSN)
+			frames = append(frames, frame)
 			prevLSN = lsn
-			frameIndex++
+			adds = adds[n:]
 		}
 		for _, drop := range batches[i].graphNodeDrops {
 			lsn := e.nextLSN()
 			payload := encodeGraphNodeDropPayload(graphNodeDropPayload{Collection: drop.Collection, NodeID: drop.NodeID})
-			frames[frameIndex] = newFrame(recordTypeGraphNodeDrop, lsn, txID, prevLSN, payload)
+			frames = append(frames, newFrame(recordTypeGraphNodeDrop, lsn, txID, prevLSN, payload))
 			prevLSN = lsn
-			frameIndex++
 		}
 	}
 	commitLSN := e.nextLSN()
-	frames[frameIndex] = e.makeTxCommitFrame(commitLSN, txID, prevLSN)
+	frames = append(frames, e.makeTxCommitFrame(commitLSN, txID, prevLSN))
 
 	written, err := e.appendTransactionLocked(frames)
 	for i := range batches {
@@ -5630,6 +5665,25 @@ func (e *Engine) putRecord(ctx context.Context, name string, entry *index.Vector
 	return e.admitBatch(batchEntry{collection: name, entry: entry}, 1)
 }
 
+// Budget graph requests by both row count and property volume. Half a
+// default group or 1 MiB of properties can trigger the fast flush. Explicit
+// group targets keep their existing delay until a full group accumulates.
+func graphFlushWork(adds, removes []storage.GraphEdgeOp, drops []storage.GraphNodeDropOp) int {
+	rows := len(adds) + len(removes) + len(drops)
+	if rows >= batchSize {
+		return batchSize
+	}
+	const bytesPerUnit = (2 << 20) / batchSize
+	size := 0
+	for i := range adds {
+		size += len(adds[i].Properties)
+		if size >= 2<<20 {
+			return batchSize
+		}
+	}
+	return max(rows, size/bytesPerUnit)
+}
+
 func (e *Engine) admitBatch(batch batchEntry, entryCount int) (walRequestHandle, error) {
 	if err := e.writesAvailable(); err != nil {
 		return walRequestHandle{}, err
@@ -5650,7 +5704,7 @@ func (e *Engine) admitBatch(batch batchEntry, entryCount int) (walRequestHandle,
 	}
 	bufferedEntries := 0
 	for i := range e.batchBuffer.entries {
-		bufferedEntries += e.batchBuffer.entries[i].count()
+		bufferedEntries += e.batchBuffer.entries[i].count() + e.batchBuffer.entries[i].graphWork
 	}
 	// A single request occupying at least half a group is already batched.
 	// Under default grouping, flush it without waiting for more writers.
@@ -5863,7 +5917,11 @@ func (e *Engine) commitTx(ctx context.Context, ops []storage.TxOperation, receip
 
 	txID := e.nextTxID()
 	beginLSN := e.nextLSN()
-	frames := make([]walRecord, len(ops)+2)
+	capacity := len(ops) + 2
+	if ops[0].Type == storage.TxOperationGraphEdgeAdd {
+		capacity = min(capacity, 8)
+	}
+	frames := make([]walRecord, 1, capacity)
 	frames[0] = newFrame(recordTypeTxBegin, beginLSN, txID, 0, emptyPayload())
 	prevLSN := beginLSN
 
@@ -5881,7 +5939,8 @@ func (e *Engine) commitTx(ctx context.Context, ops []storage.TxOperation, receip
 			break
 		}
 	}
-	for i, op := range ops {
+	for i := 0; i < len(ops); i++ {
+		op := ops[i]
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -5898,6 +5957,7 @@ func (e *Engine) commitTx(ctx context.Context, ops []storage.TxOperation, receip
 		}
 
 		lsn := e.nextLSN()
+		var frame walRecord
 		switch op.Type {
 		case storage.TxOperationPut:
 			current := collection.Records[op.ID]
@@ -5934,7 +5994,7 @@ func (e *Engine) commitTx(ctx context.Context, ops []storage.TxOperation, receip
 			if err != nil {
 				return err
 			}
-			frames[i+1] = newFrame(recordTypeRecordPut, lsn, txID, prevLSN, payload)
+			frame = newFrame(recordTypeRecordPut, lsn, txID, prevLSN, payload)
 		case storage.TxOperationDelete:
 			payload, err := encodeRecordDeletePayloadBinary(recordDeletePayload{
 				Collection: op.Collection,
@@ -5943,27 +6003,21 @@ func (e *Engine) commitTx(ctx context.Context, ops []storage.TxOperation, receip
 			if err != nil {
 				return err
 			}
-			frames[i+1] = newFrame(recordTypeRecordDelete, lsn, txID, prevLSN, payload)
+			frame = newFrame(recordTypeRecordDelete, lsn, txID, prevLSN, payload)
 		case storage.TxOperationGraphEdgeAdd:
-			payload := encodeGraphEdgeAddPayload(graphEdgeAddPayload{
-				Collection: op.Collection,
-				Src:        op.EdgeSrc,
-				Tgt:        op.EdgeTgt,
-				Weight:     op.EdgeWeight,
-				Kind:       op.EdgeKind,
-				Properties: op.EdgeProperties,
-			})
-			frames[i+1] = newFrame(recordTypeGraphEdgeAdd, lsn, txID, prevLSN, payload)
+			var n int
+			frame, n = e.edgeFrame(edgeRun{ops: ops[i:]}, lsn, txID, prevLSN)
+			i += n - 1
 		case storage.TxOperationGraphEdgeRemove:
 			payload := encodeGraphEdgeRemovePayload(graphEdgeRemovePayload{
 				Collection: op.Collection, Src: op.EdgeSrc, Tgt: op.EdgeTgt, Kind: op.EdgeKind,
 			})
-			frames[i+1] = newFrame(recordTypeGraphEdgeRemove, lsn, txID, prevLSN, payload)
+			frame = newFrame(recordTypeGraphEdgeRemove, lsn, txID, prevLSN, payload)
 		case storage.TxOperationGraphNodeDrop:
 			payload := encodeGraphNodeDropPayload(graphNodeDropPayload{
 				Collection: op.Collection, NodeID: op.EdgeSrc,
 			})
-			frames[i+1] = newFrame(recordTypeGraphNodeDrop, lsn, txID, prevLSN, payload)
+			frame = newFrame(recordTypeGraphNodeDrop, lsn, txID, prevLSN, payload)
 		case storage.TxOperationGraphVertexLabel:
 			node := labelNodes[recordKey{collection: op.Collection, id: op.ID}]
 			if node == 0 {
@@ -5980,10 +6034,11 @@ func (e *Engine) commitTx(ctx context.Context, ops []storage.TxOperation, receip
 			}
 			labelPayloads[i] = graphVertexLabelPayload{Collection: owner, NodeID: node, Label: op.VertexLabel}
 			payload := encodeGraphVertexLabelPayload(labelPayloads[i])
-			frames[i+1] = newFrame(recordTypeGraphVertexLabel, lsn, txID, prevLSN, payload)
+			frame = newFrame(recordTypeGraphVertexLabel, lsn, txID, prevLSN, payload)
 		default:
 			return fmt.Errorf("unsupported transaction operation type %d", op.Type)
 		}
+		frames = append(frames, frame)
 		prevLSN = lsn
 	}
 
@@ -5998,7 +6053,7 @@ func (e *Engine) commitTx(ctx context.Context, ops []storage.TxOperation, receip
 	}
 
 	commitLSN := e.nextLSN()
-	frames[len(frames)-1] = e.makeTxCommitFrame(commitLSN, txID, prevLSN)
+	frames = append(frames, e.makeTxCommitFrame(commitLSN, txID, prevLSN))
 
 	// Test-only failpoint: if set, return an error after building frames
 	// but before writing the commit marker. Used by epoch atomicity tests.

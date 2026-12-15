@@ -11,7 +11,12 @@ package graph
 type EdgeTablePage struct {
 	Header  EdgeTableHeader // 32 bytes
 	Inline  [8]Edge         // 192 bytes (8 × 24)
-	Padding [3808]byte      // 3808 = 4032 - 32 - 192; overflow edge records
+	Padding [EdgePageOverflowCapacity * 24]byte
+	// Only the head uses these registry slots. Protected by Header.Mutex.
+	// The last 16 bytes of the slot were unused after 158 overflow edges.
+	TailSlot     uint32
+	PropertyTail uint32
+	_            [8]byte
 }
 
 // EdgeTableHeader contains page metadata
@@ -37,7 +42,7 @@ const (
 // table. It uses the same 4032-byte user area and allocator as edge pages, but
 // has its own registry identity and is linked from EdgeTableHeader.PropertyRoot.
 // Data is an append-only logical byte stream; an edge reference points at a
-// four-byte length prefix in that stream.
+// four-byte length prefix on the referenced page.
 type EdgePropertyPage struct {
 	Next uint32
 	Used uint32

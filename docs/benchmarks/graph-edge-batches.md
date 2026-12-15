@@ -177,3 +177,72 @@ timeouts, JSON encoding, result construction and durable commits can all
 allocate. The Python benchmark with mixed JSON edges measured 137.1 to
 110.5 µs for native calls, 133.5 to 111.7 µs for multi-row SQL and 837.8
 to 813.7 µs for individual SQL on one 50-sample run per build.
+
+### Durable graph writes
+
+The head adjacency page stores registry slots for the current edge and
+property tails. The slots fit in the unused space following the 158 overflow
+entries. Appending finds the destination page in constant time. Writing a
+property still costs time proportional to its byte length. An edge points to
+the page and local offset where its length prefix starts. Deleting the last
+edge on an overflow page moves the tail back before retiring that page.
+
+Both direct graph commits and SQL epoch commits encode consecutive adds for
+one collection as columns in an edge-add WAL frame. A block contains up to
+4,096 edges and 8 MiB of property data. A collection change, removal, label
+or record mutation ends the run. A singleton uses the existing scalar format.
+A common source, kind and weight are stored once for homogeneous fanout.
+Property end offsets index one byte slab. Each row retains its own logical
+mutation LSN and the transaction shares one commit LSN.
+
+Opening an older v2 database automatically upgrades its signature to
+`LIBRASOA`, even if the application never writes a graph edge. The first
+open requires space for a temporary copy in the same directory. Existing
+scalar records remain readable alongside new block payloads (0x81).
+
+Before first open, stop older applications and back up the database.
+Upgrade every application that shares the file. v1.6.42 rejects the new
+signature with `invalid database file magic`. Compaction preserves the
+graph WAL. To roll back, restore the pre-upgrade backup. Changes made
+after the backup will be absent from the restored file.
+
+Direct graph requests now contribute to the group flush threshold. Under
+default settings, a single request with 128 graph mutations or 1 MiB of
+properties triggers immediate flushing. Smaller requests can coalesce.
+Mixed SQL epochs retain their own synchronous transaction boundary.
+Neither path publishes an acknowledged commit before synchronous WAL
+completion when synchronous durability is configured.
+
+Run these commands from the repository root on each build. For an older
+checkout, copy the two graph_durable_bench_test.go files into their
+respective packages first.
+
+```sh
+go test ./libravdb -run '^$' -bench '^BenchmarkDurableFanout$' -benchtime=1x -count=3 -cpu=1
+go test ./internal/storage/singlefile -run '^$' -bench '^BenchmarkGraphGroupCommit$' -benchtime=128x -count=3 -cpu=1
+```
+
+The fanout benchmark times 32,768 distinct edges, including 128 SQL session
+epoch begins, native staging calls, synchronous commits and graph publication.
+Endpoint setup and database close are excluded. The group benchmark isolates
+128-edge requests through the direct storage queue and includes WAL sync
+and change capture, without graph publication. Compare WAL bytes using the
+write counters. File growth also includes checkpoints and file replacement
+during automatic compaction.
+
+#### Apple M2 durable results
+
+Medians of three runs with one Go CPU, baseline 6b597f8 and the same
+benchmark sources on both builds. Each epoch fanout run has 128 commits.
+
+| Workload | Before | After | WAL bytes/edge before → after | Allocations per run before → after |
+| --- | ---: | ---: | ---: | ---: |
+| Epoch fanout, plain | 34,713 edges/s | 44,194 edges/s | 97.54 → 8.887 | 417,757 → 178,877 |
+| Epoch fanout, JSON | 26,342 edges/s | 37,338 edges/s | 142.5 → 57.89 | 779,682 → 442,468 |
+| Direct queue, one 128-edge commit | 6.54 ms | 4.35 ms | 98.07 → 9.773 | 265 → 10 |
+
+The baseline crossed the automatic compaction threshold, registering two
+checkpoint counter increments versus one after the change. File growth
+during the timed interval was 159.4 → 172.0 bytes per plain edge and
+204.4 → 221.0 with properties. These runs include that difference in
+maintenance work and do not establish a steady-state file size reduction.

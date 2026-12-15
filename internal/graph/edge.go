@@ -11,8 +11,8 @@ type Edge struct {
 	Target uint64  // 8 bytes - destination node ID
 	Weight float32 // 4 bytes - edge weight for ranking/scoring
 	Stamp  uint32  // 4 bytes: bits [31:24]=Kind, [23:0]=timestamp
-	// high 32 bits: property page-chain root registry ID
-	// low 32 bits: logical byte offset of the length-prefixed property value
+	// high 32 bits: registry ID of the page where the length prefix starts
+	// low 32 bits: byte offset of that prefix within the page
 	PropertyRef uint64
 }
 

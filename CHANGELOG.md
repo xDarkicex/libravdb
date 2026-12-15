@@ -2,6 +2,23 @@
 
 All releases follow [Go module versioning](https://go.dev/doc/modules/version-numbers). The Go module path is `github.com/xDarkicex/libravdb` (major version 1). Human release numbers are mapped to Go module versions below.
 
+## 1.6.43 - 2026-12-14
+
+### One-way database upgrade
+
+**Back up the database and upgrade all applications sharing it before first open.**
+Opening an older v2 file automatically replaces it with a recovered copy using
+the `LIBRASOA` signature. Allow space for one temporary database copy in the
+same directory. Older binaries cannot reopen the upgraded file. Rollback
+requires restoring the backup. Existing scalar graph WAL records remain readable.
+
+### Durable graph ingestion
+
+- Cache adjacency and property page tails for constant-time appends.
+- Include graph mutation counts and property bytes in group commit scheduling.
+- Pack consecutive graph edge additions into columnar WAL blocks while preserving transaction order and change feed positions.
+- Add durable benchmarks and regression coverage for recovery, migration, and rejection of unsupported future formats.
+
 ## 1.6.42 - 2026-12-14
 
 ### High degree graph adjacency

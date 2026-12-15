@@ -140,7 +140,7 @@ Best for large collections (>1M vectors) where memory efficiency is critical.
 The storage layer is a **single-file LSM engine** (`internal/storage/singlefile`):
 
 - **Page-based** with a 4096-byte page size.
-- **File header** at page 0 with magic `"LIBRAVDB"`, format version, WAL
+- **File header** at page 0 with magic `"LIBRASOA"`, format version, WAL
   boundaries, and active metapage pointer.
 - **Dual metapages** (A/B) alternating on each checkpoint for crash-safe root
   switching.

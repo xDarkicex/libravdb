@@ -942,6 +942,8 @@ func (g *graphStore) appendPagedEdge(nodeID uint64, edge Edge, properties []byte
 
 			g.rememberPageOwner(page, actualPool)
 			page.Header.PageSlot = g.pageReg.Register(page)
+			page.TailSlot = page.Header.PageSlot
+			page.PropertyTail = 0
 
 			actualPage, loaded := index.InsertIfAbsent(nodeID, page)
 			if loaded {
@@ -973,48 +975,40 @@ func (g *graphStore) appendPagedEdge(nodeID uint64, edge Edge, properties []byte
 			}
 			edge.PropertyRef = ref
 		}
-		if totalCount < EdgePageInlineCapacity {
-			page.Inline[totalCount] = edge
-		} else {
-			currPage := page
-			edgesToSkip := totalCount
-
-			for edgesToSkip >= EdgePageCapacity {
-				if currPage.Header.Overflow == 0 {
-					actualPool, slotBytes, err := g.allocatePageSlot(pool, int(shard))
-					if err != nil {
-						// Memory exhaustion handling: attempt GC and retry
-						runtime.GC()
-						actualPool, slotBytes, err = g.allocatePageSlot(pool, int(shard))
-						if err != nil {
-							unlockPage(&page.Header.Mutex)
-							return err
-						}
-					}
-					g.metrics.pagesAllocated.Add(1)
-					g.metrics.overfullPages.Add(1)
-					newPage := (*EdgeTablePage)(unsafe.Pointer(&slotBytes[64]))
-					newPage.Header.Overflow = 0
-					newPage.Header.PropertyRoot = 0
-					newPage.Header.Count = 0
-					newPage.Header.InlineCap = EdgePageInlineCapacity
-					newPage.Header.LayoutTag = LayoutV3
-
-					g.rememberPageOwner(newPage, actualPool)
-					newSlot := g.pageReg.Register(newPage)
-					currPage.Header.Overflow = newSlot
+		tail := page
+		if totalCount > EdgePageCapacity {
+			tail = g.pageReg.Get(page.TailSlot)
+			if tail == nil {
+				unlockPage(&page.Header.Mutex)
+				return fmt.Errorf("missing graph tail page %d", page.TailSlot)
+			}
+		}
+		pos := totalCount % EdgePageCapacity
+		if pos == 0 && totalCount != 0 {
+			actualPool, slot, err := g.allocatePageSlot(pool, int(shard))
+			if err != nil {
+				runtime.GC()
+				actualPool, slot, err = g.allocatePageSlot(pool, int(shard))
+				if err != nil {
+					unlockPage(&page.Header.Mutex)
+					return err
 				}
-				currPage = g.pageReg.Get(currPage.Header.Overflow)
-				edgesToSkip -= EdgePageCapacity
 			}
-
-			if edgesToSkip < EdgePageInlineCapacity {
-				currPage.Inline[edgesToSkip] = edge
-			} else {
-				idx := edgesToSkip - EdgePageInlineCapacity
-				extra := unsafe.Slice((*Edge)(unsafe.Pointer(&currPage.Padding[0])), EdgePageOverflowCapacity)
-				extra[idx] = edge
-			}
+			next := (*EdgeTablePage)(unsafe.Pointer(&slot[64]))
+			next.Header = EdgeTableHeader{InlineCap: EdgePageInlineCapacity, LayoutTag: LayoutV3}
+			g.rememberPageOwner(next, actualPool)
+			next.Header.PageSlot = g.pageReg.Register(next)
+			tail.Header.Overflow = next.Header.PageSlot
+			page.TailSlot = next.Header.PageSlot
+			tail = next
+			g.metrics.pagesAllocated.Add(1)
+			g.metrics.overfullPages.Add(1)
+		}
+		if pos < EdgePageInlineCapacity {
+			tail.Inline[pos] = edge
+		} else {
+			extra := unsafe.Slice((*Edge)(unsafe.Pointer(&tail.Padding[0])), EdgePageOverflowCapacity)
+			extra[pos-EdgePageInlineCapacity] = edge
 		}
 
 		page.Header.Count++
@@ -1132,6 +1126,7 @@ func (g *graphStore) removePagedEdge(nodeID uint64, targetToRemove uint64, kindT
 		if totalCount > EdgePageCapacity && (totalCount-1)%EdgePageCapacity == 0 {
 			if prevToLastPage != nil {
 				prevToLastPage.Header.Overflow = 0
+				page.TailSlot = prevToLastPage.Header.PageSlot
 				slotBytes := unsafe.Slice((*byte)(unsafe.Add(unsafe.Pointer(lastPage), -64)), 4096)
 				owner := g.forgetPageOwner(lastPage)
 				g.pageReg.Unregister(lastPage.Header.PageSlot)

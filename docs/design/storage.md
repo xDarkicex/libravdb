@@ -655,7 +655,7 @@ The engine stores all data in one `*.libravdb` file with these regions:
 
 | Page(s) | Region | Content |
 |---------|--------|---------|
-| 0 | File header | Magic `"LIBRAVDB"`, format version, WAL boundaries, active metapage |
+| 0 | File header | Magic `"LIBRASOA"`, format version, WAL boundaries, active metapage |
 | 1 | Metapage A | Durable root pointers, epoch, checksum |
 | 2 | Metapage B | Alternate metapage for crash-safe checkpoint switching |
 | 3+ | WAL region | Append-only write-ahead log with framed records |

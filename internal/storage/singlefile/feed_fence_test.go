@@ -39,6 +39,11 @@ func writeValidTestMarker(t *testing.T, dbPath string, fileID uint64) {
 
 func makeLegacyFeed(t *testing.T) (string, string) {
 	t.Helper()
+	return makeFeedWithMagic(t, legacyFileMagic)
+}
+
+func makeFeedWithMagic(t *testing.T, magic string) (string, string) {
+	t.Helper()
 	e := feedEngine(t)
 	cursor := feedCheckpoint(t, e)
 	feedWrite(t, e, 2)
@@ -50,7 +55,7 @@ func makeLegacyFeed(t *testing.T) (string, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	copy(data[:8], legacyFileMagic)
+	copy(data[:8], magic)
 	binary.LittleEndian.PutUint32(data[96:100], crc32.Checksum(data[:96], castagnoli))
 	if err := os.WriteFile(path, data, 0600); err != nil {
 		t.Fatal(err)
@@ -828,5 +833,51 @@ func TestFeedReplacementIndexRefreshFailureFreesDetachedOldSlabs(t *testing.T) {
 	}
 	if other.state.Collections["rows"] != installed {
 		t.Fatal("write-disabled engine reloaded and replaced state again")
+	}
+}
+
+func TestFeedFenceUpgradesScalarGraphFileOnce(t *testing.T) {
+	path, cursor := makeFeedWithMagic(t, feedFileMagic)
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := readTestFileID(t, path)
+	e := coordinationEngine(t, path)
+	assertFileMagic(t, path, fileMagic)
+	if id != readTestFileID(t, path) || len(feedRead(t, e, cursor, 10).Rows.Operations) != 2 {
+		t.Fatal("lost identity or changes")
+	}
+	after, err := os.Stat(path)
+	if err != nil || os.SameFile(before, after) {
+		t.Fatalf("expected atomic replacement: %v", err)
+	}
+	if err := e.Close(); err != nil {
+		t.Fatal(err)
+	}
+	coordinationEngine(t, path)
+	again, err := os.Stat(path)
+	if err != nil || !os.SameFile(after, again) {
+		t.Fatalf("repeated migration: %v", err)
+	}
+}
+
+func TestFeedFenceRejectsFutureLayout(t *testing.T) {
+	path, _ := makeFeedWithMagic(t, feedFileMagic)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	binary.LittleEndian.PutUint16(data[8:10], formatVersion+1)
+	binary.LittleEndian.PutUint32(data[96:100], crc32.Checksum(data[:96], castagnoli))
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if e, err := New(path); err == nil {
+		e.Close()
+		t.Fatal("downgraded newer format")
+	}
+	if after, err := os.ReadFile(path); err != nil || !bytes.Equal(data, after) {
+		t.Fatalf("future file modified: %v", err)
 	}
 }
