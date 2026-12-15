@@ -10,6 +10,7 @@ package libravdb
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
 	"reflect"
@@ -544,6 +545,9 @@ func (db *Database) executeGenericCTE(ctx context.Context, src []byte, doc *pars
 	if err != nil {
 		return nil, err
 	}
+	if outer.SetOp != parser.SetOpNone {
+		return db.mixedUnion(cteCtx, src, doc, outer, params, legacy)
+	}
 	rows, columns, err := db.evaluateVirtualSelectRows(cteCtx, src, doc, outer, nil, params, legacy)
 	if err != nil {
 		return nil, err
@@ -572,11 +576,7 @@ func (db *Database) evaluateQueryCTEs(ctx context.Context, src []byte, doc *pars
 		if cte.Recursive {
 			rows, err = db.evaluateRecursiveCTE(cteCtx, src, doc, bodyStmt, virtualCTEName(name), params, legacy)
 		} else {
-			var columns []string
-			rows, columns, err = db.evaluateVirtualSelectRows(cteCtx, src, doc, bodyStmt, nil, params, legacy)
-			if err == nil {
-				rows, err = db.applyVirtualSelectClauses(cteCtx, src, doc, bodyStmt, rows, columns, params, legacy)
-			}
+			rows, _, err = db.virtualRelationRows(cteCtx, src, doc, bodyStmt, nil, params, legacy)
 		}
 		if err != nil {
 			return nil, fmt.Errorf("execute CTE %q: %w", name, err)
@@ -689,6 +689,9 @@ func (db *Database) executeSubquerySelect(ctx context.Context, src []byte, doc *
 		return nil, fmt.Errorf("subquery query has no outer SELECT")
 	}
 	stmt := &doc.SelectStmts[root]
+	if stmt.SetOp != parser.SetOpNone {
+		return db.mixedUnion(ctx, src, doc, stmt, params, legacy)
+	}
 	if result, handled, err := db.tryExecuteGraphSemijoin(ctx, src, doc, stmt, params, legacy); handled {
 		return result, err
 	}
@@ -1124,10 +1127,7 @@ func (db *Database) virtualSourceRowsForSelect(ctx context.Context, src []byte, 
 		// behave like a correlated/lateral relation when it references aliases
 		// from one or more outer SELECT levels.
 		body := &doc.SelectStmts[t.Derived.ID]
-		inner, columns, err := db.evaluateVirtualSelectRows(ctx, src, doc, body, outer, params, legacy)
-		if err == nil {
-			inner, err = db.applyVirtualSelectClauses(ctx, src, doc, body, inner, columns, params, legacy)
-		}
+		inner, _, err := db.virtualRelationRows(ctx, src, doc, body, outer, params, legacy)
 		if err != nil {
 			return nil, fmt.Errorf("execute derived table: %w", err)
 		}
@@ -2232,6 +2232,17 @@ func (db *Database) projectVirtualAggregateRows(ctx context.Context, src []byte,
 			return nil, nil, fmt.Errorf("aggregate virtual SELECT supports aggregate and window projections only")
 		}
 	}
+	// An ungrouped aggregate forms one group, even on empty input. Keep
+	// expression IDs and aliases until HAVING has evaluated that group.
+	if stmt.HavingExpr.Kind != parser.NodeKindUnknown {
+		ok, err := db.evalVirtualExpr(ctx, src, doc, stmt.HavingExpr, aggregateRow, params, legacy)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !ok {
+			return nil, columns, nil
+		}
+	}
 	// The aggregate evaluator also stores expression IDs and legacy names
 	// for intermediate lookups. Only projected keys belong in a final row.
 	// A window pass still needs the intermediate values.
@@ -2253,10 +2264,11 @@ func (db *Database) projectVirtualGroupedAggregateRows(ctx context.Context, src 
 	type virtualGroup struct {
 		rows []virtualSQLRow
 	}
-	groups := make(map[string]*virtualGroup)
-	order := make([]string, 0)
+	groups := make(map[any]*virtualGroup)
+	order := make([]any, 0)
 	for _, row := range rows {
-		key := ""
+		var key any
+		var composite strings.Builder
 		for _, ref := range stmt.GroupBy {
 			value, ok, err := db.virtualExprValue(ctx, src, doc, ref, row, params, legacy)
 			if err != nil {
@@ -2265,7 +2277,22 @@ func (db *Database) projectVirtualGroupedAggregateRows(ctx context.Context, src 
 			if !ok {
 				value = nil
 			}
-			key += aggregateValueKey(value) + "\x00"
+			part, err := distinctAggregateKey(value)
+			if err != nil {
+				return nil, nil, err
+			}
+			if len(stmt.GroupBy) == 1 {
+				key = part
+				break
+			}
+			// Length framing also permits embedded delimiters in text keys.
+			component := aggregateValueKey(part)
+			composite.WriteString(strconv.Itoa(len(component)))
+			composite.WriteByte(':')
+			composite.WriteString(component)
+		}
+		if len(stmt.GroupBy) > 1 {
+			key = composite.String()
 		}
 		if _, exists := groups[key]; !exists {
 			groups[key] = &virtualGroup{}
@@ -2559,7 +2586,7 @@ func (db *Database) evaluateVirtualAggregate(ctx context.Context, src []byte, do
 	count := int64(0)
 	var sum float64
 	var minValue, maxValue interface{}
-	seen := make(map[string]struct{})
+	seen := make(map[any]struct{})
 	hasValue := false
 	for _, row := range rows {
 		var value interface{}
@@ -2579,7 +2606,10 @@ func (db *Database) evaluateVirtualAggregate(ctx context.Context, src []byte, do
 			continue
 		}
 		if ae.Distinct {
-			key := aggregateValueKey(value)
+			key, err := distinctAggregateKey(value)
+			if err != nil {
+				return nil, err
+			}
 			if _, exists := seen[key]; exists {
 				continue
 			}
@@ -2797,6 +2827,25 @@ func (db *Database) evaluateOrderedSetAggregate(ctx context.Context, src []byte,
 	}
 }
 
+// Scalar keys retain their SQL representation without formatting each row.
+// Encode compound values with element boundaries and deterministic map order.
+func distinctAggregateKey(value any) (any, error) {
+	value = materializeSQLJSONValue(value)
+	switch value.(type) {
+	case nil, string, bool, int, int32, int64, uint32, uint64, float32, float64, time.Time:
+		return value, nil
+	}
+	value, _ = publicCypherValue(value)
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return nil, err
+	}
+	return struct {
+		kind reflect.Type
+		data string
+	}{reflect.TypeOf(value), string(encoded)}, nil
+}
+
 func aggregateValueKey(value interface{}) string {
 	return fmt.Sprintf("%T:%v", value, value)
 }
@@ -2839,7 +2888,7 @@ func (db *Database) virtualSubqueryValue(ctx context.Context, src []byte, doc *p
 	if sq.Stmt.Kind != parser.NodeKindSelectStmt || sq.Stmt.ID < 0 || int(sq.Stmt.ID) >= len(doc.SelectStmts) {
 		return nil, false, fmt.Errorf("invalid scalar subquery SELECT")
 	}
-	rows, columns, err := db.evaluateVirtualSelectRows(ctx, src, doc, &doc.SelectStmts[sq.Stmt.ID], &outer, params, legacy)
+	rows, columns, err := db.virtualRelationRows(ctx, src, doc, &doc.SelectStmts[sq.Stmt.ID], &outer, params, legacy)
 	if err != nil {
 		return nil, false, err
 	}
@@ -3496,7 +3545,7 @@ func (db *Database) virtualSubqueryRows(ctx context.Context, src []byte, doc *pa
 	if sq.Stmt.Kind != parser.NodeKindSelectStmt || sq.Stmt.ID < 0 || int(sq.Stmt.ID) >= len(doc.SelectStmts) {
 		return nil, false, fmt.Errorf("invalid IN subquery SELECT")
 	}
-	rows, _, err := db.evaluateVirtualSelectRows(ctx, src, doc, &doc.SelectStmts[sq.Stmt.ID], &outer, params, legacy)
+	rows, _, err := db.virtualRelationRows(ctx, src, doc, &doc.SelectStmts[sq.Stmt.ID], &outer, params, legacy)
 	return rows, true, err
 }
 
@@ -3795,6 +3844,18 @@ func virtualLikeMatch(value, pattern string, insensitive bool) bool {
 	return true
 }
 
+// Recursive anchors and deltas evaluate individual arms separately.
+func (db *Database) virtualRelationRows(ctx context.Context, src []byte, doc *parser.QueryDoc, stmt *parser.SelectStmt, outer *virtualSQLRow, params *optimizer.ParameterSet, legacy QueryParams) ([]virtualSQLRow, []string, error) {
+	if stmt.SetOp != parser.SetOpNone {
+		return db.virtualUnionRows(ctx, src, doc, stmt, outer, params, legacy)
+	}
+	rows, columns, err := db.evaluateVirtualSelectRows(ctx, src, doc, stmt, outer, params, legacy)
+	if err == nil {
+		rows, err = db.applyVirtualSelectClauses(ctx, src, doc, stmt, rows, columns, params, legacy)
+	}
+	return rows, columns, err
+}
+
 func (db *Database) applyVirtualSelectClauses(ctx context.Context, src []byte, doc *parser.QueryDoc, stmt *parser.SelectStmt, rows []virtualSQLRow, columns []string, params *optimizer.ParameterSet, legacy QueryParams) ([]virtualSQLRow, error) {
 	if stmt.Distinct && len(columns) != 0 {
 		// Compare the projection, including aliases named id, before paging.
@@ -3817,10 +3878,14 @@ func (db *Database) applyVirtualSelectClauses(ctx context.Context, src []byte, d
 			return nil, err
 		}
 	}
+	return pageVirtualRows(doc, src, stmt, rows, params), nil
+}
+
+func pageVirtualRows(doc *parser.QueryDoc, src []byte, stmt *parser.SelectStmt, rows []virtualSQLRow, params *optimizer.ParameterSet) []virtualSQLRow {
 	offset := virtualClauseInt(doc, src, stmt.Offset, stmt.OffsetExpr, params)
 	if offset > 0 {
 		if offset >= len(rows) {
-			return nil, nil
+			return nil
 		}
 		rows = rows[offset:]
 	}
@@ -3828,7 +3893,7 @@ func (db *Database) applyVirtualSelectClauses(ctx context.Context, src []byte, d
 	if limit >= 0 && limit < len(rows) {
 		rows = rows[:limit]
 	}
-	return rows, nil
+	return rows
 }
 
 func finishVirtualRows(db *Database, doc *parser.QueryDoc, src []byte, stmt *parser.SelectStmt, rows []virtualSQLRow, columns []string, params *optimizer.ParameterSet) *SearchResults {
