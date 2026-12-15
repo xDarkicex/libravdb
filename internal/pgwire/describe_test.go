@@ -241,6 +241,7 @@ func TestDescribeStatement_Aggregate(t *testing.T) {
 		want  ColumnMeta
 	}{
 		{query: "SELECT COUNT(*) FROM docs", want: ColumnMeta{Name: "count", TypeOID: OIDInt8}},
+		{query: "SELECT COUNT(DISTINCT title) AS titles FROM docs", want: ColumnMeta{Name: "titles", TypeOID: OIDInt8}},
 		{query: "SELECT SUM(rating) FROM docs", want: ColumnMeta{Name: "sum", TypeOID: OIDFloat8}},
 		{query: "SELECT AVG(score) FROM docs", want: ColumnMeta{Name: "avg", TypeOID: OIDFloat8}},
 		// MIN/MAX inherit the aggregate column's type from the catalog.

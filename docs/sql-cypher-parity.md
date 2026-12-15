@@ -578,3 +578,25 @@ their multiplicities and retains their first traversal position.
 The original work budget still applies to every represented walk.
 For endpoint-only analytics where the budget should instead measure
 aggregate operations, use the explicit temporal aggregate sources above.
+
+### Distinct counts
+
+```sql
+WITH events AS (SELECT src, dst, event_time FROM signals)
+SELECT hops, COUNT(*) AS walks, COUNT(DISTINCT p.target) AS destinations
+FROM temporal_paths('events', 'a', 4) p
+GROUP BY hops ORDER BY hops
+```
+
+COUNT(DISTINCT column) counts each non-null value once per group and
+returns zero on empty ungrouped input. A column may be qualified by its
+table alias. Give each count a different output alias when selecting
+several together. DISTINCT over a star, a tuple, a computed expression
+or a window is outside this syntax.
+
+For eligible temporal walks, counting distinct targets retains one
+representative per target. Counting distinct hop lengths, or grouping by
+hop length, retains the endpoint and depth together. Ordinary counts in
+the same query still use the multiplicities of the represented walks.
+For example, two parallel events from A to B contribute two walks and
+one destination. A later walk back to A counts A as a destination too.

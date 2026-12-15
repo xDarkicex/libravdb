@@ -244,6 +244,13 @@ func (db *Database) queryWithBoundParamsAndConfigInternal(ctx context.Context, s
 	if root := rootSelectIndex(doc); root >= 0 && root < len(doc.SelectStmts) && virtualSelectHasJSON(src, doc, &doc.SelectStmts[root]) {
 		return db.executeSubquerySelect(ctx, src, doc, boundParams, legacyParams)
 	}
+	// The physical aggregate does not deduplicate scalar inputs. Use the
+	// row evaluator for DISTINCT counts, including mixed aggregate lists.
+	for _, a := range doc.AggregateExprs {
+		if a.Func == parser.AggCount && a.Distinct {
+			return db.executeSubquerySelect(ctx, src, doc, boundParams, legacyParams)
+		}
+	}
 	// Window functions require a post-filter partition/order pass before the
 	// outer ORDER BY/LIMIT. Keep them in the query-local virtual evaluator so
 	// the physical relational plan cannot discard window scope.

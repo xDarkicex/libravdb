@@ -89,8 +89,24 @@ func planWalkReduction(src []byte, doc *parser.QueryDoc, stmt *parser.SelectStmt
 			return enumerateWalks
 		}
 		a := doc.AggregateExprs[p.Expr.ID]
-		if a.Func != parser.AggCount || a.HasWindow || a.Distinct || a.OrderedSet || a.Expr.Kind != parser.NodeKindUnknown && column(a.Expr) == "" {
+		if a.Func != parser.AggCount || a.HasWindow || a.OrderedSet {
 			return enumerateWalks
+		}
+		if a.Expr.Kind == parser.NodeKindUnknown && !a.Distinct {
+			continue
+		}
+		name := column(a.Expr)
+		if name == "" {
+			return enumerateWalks
+		}
+		// DISTINCT must retain the argument as well as every grouping key.
+		// Ordinary counts in the same SELECT sum the retained multiplicities.
+		if a.Distinct {
+			if name == "hops" {
+				mode = groupedDepths
+			} else if mode == countWalks {
+				mode = groupedTargets
+			}
 		}
 	}
 	return mode

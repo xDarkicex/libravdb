@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -2229,6 +2230,16 @@ func (db *Database) projectVirtualAggregateRows(ctx context.Context, src []byte,
 			values[name] = value
 		default:
 			return nil, nil, fmt.Errorf("aggregate virtual SELECT supports aggregate and window projections only")
+		}
+	}
+	// The aggregate evaluator also stores expression IDs and legacy names
+	// for intermediate lookups. Only projected keys belong in a final row.
+	// A window pass still needs the intermediate values.
+	if !virtualSelectHasWindow(doc, stmt) {
+		for key := range values {
+			if !slices.Contains(columns, key) {
+				delete(values, key)
+			}
 		}
 	}
 	return []virtualSQLRow{{Values: values}}, columns, nil

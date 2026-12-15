@@ -24,6 +24,9 @@ func Parse(src []byte, doc *parser.QueryDoc) error {
 func ParseExtended(src []byte, doc *parser.QueryDoc) (Options, error) {
 	var opts Options
 	err := parser.Parse(src, doc)
+	if err != nil && parseDistinctCount(src, doc) {
+		return opts, nil
+	}
 	if err == nil && len(doc.InsertGraphEdgeStmts) > 0 {
 		_, n, err := edgeShape(src, 0)
 		if err == nil && n != len(doc.InsertGraphEdgeStmts) {

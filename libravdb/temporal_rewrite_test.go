@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/xDarkicex/lexer/parser"
+	"github.com/xDarkicex/libravdb/internal/sqlparse"
 )
 
 func TestWalkRewriteSQL(t *testing.T) {
@@ -23,6 +24,12 @@ func TestWalkRewriteSQL(t *testing.T) {
 		mode       walkReduction
 	}{
 		{"COUNT(*) AS n", "", countWalks},
+		{"COUNT(DISTINCT p.target) AS n", "", groupedTargets},
+		{"COUNT(DISTINCT hops) AS n", "", groupedDepths},
+		{"COUNT(*) AS total,COUNT(DISTINCT target) AS targets,COUNT(DISTINCT hops) AS depths", "", groupedDepths},
+		{"hops,COUNT(DISTINCT target) AS n,COUNT(*) AS total", " GROUP BY hops ORDER BY hops", groupedDepths},
+		{"target,COUNT(DISTINCT p.hops) AS n", " GROUP BY target", groupedDepths},
+		{"COUNT(DISTINCT path_ids) AS n", "", enumerateWalks},
 		{"COUNT(p.target),COUNT(hops) AS n", "", countWalks},
 		{"DISTINCT target", " LIMIT 2 OFFSET 1", distinctTargets},
 		{"DISTINCT p.target AS dst,hops", " ORDER BY dst LIMIT 5", distinctDepths},
@@ -40,7 +47,7 @@ func TestWalkRewriteSQL(t *testing.T) {
 			q := prefix + tc.cols + " FROM temporal_paths('events'," + args + ") p"
 			src := []byte(q + tc.tail)
 			doc := new(parser.QueryDoc)
-			if err := parser.Parse(src, doc); err != nil {
+			if err := sqlparse.Parse(src, doc); err != nil {
 				t.Fatalf("%s: %v", src, err)
 			}
 			stmt := &doc.SelectStmts[rootSelectIndex(doc)]
@@ -156,7 +163,7 @@ func TestWalkReductionLimits(t *testing.T) {
 
 func TestLineageRewriteSQL(t *testing.T) {
 	db := seedTemporalChain(t, 32)
-	for _, selectClause := range []string{"COUNT(*) AS n", "COUNT(l.target) AS n", "DISTINCT l.hops", "DISTINCT target", "target,COUNT(hops) AS n", "hops,COUNT(*) AS n"} {
+	for _, selectClause := range []string{"COUNT(DISTINCT target) AS n", "COUNT(*) AS n", "COUNT(l.target) AS n", "DISTINCT l.hops", "DISTINCT target", "target,COUNT(hops) AS n", "hops,COUNT(*) AS n"} {
 		tail := ""
 		if selectClause == "target,COUNT(hops) AS n" {
 			tail = " GROUP BY target"
@@ -195,6 +202,97 @@ func TestWalkRewriteBudgetOverflow(t *testing.T) {
 		b := &mixedGraphRead{work: int(^uint(0) >> 1)}
 		if _, err := walkProjectedEvents(t.Context(), rows, "a", 100, false, b, temporalReadProjection{reduction: mode}); !errors.Is(err, ErrCypherMultiPathWorkBudget) {
 			t.Fatalf("mode %d: %v", mode, err)
+		}
+	}
+}
+
+func TestDistinctCountSQL(t *testing.T) {
+	db, _ := seedGraphParityFixture(t, 1000000)
+	mustExecSQL(t, db, "CREATE TABLE pairs (id TEXT PRIMARY KEY, src TEXT, dst TEXT, event_time BIGINT)")
+	mustExecSQL(t, db, `INSERT INTO pairs (id,src,dst,event_time) VALUES ('1','a','b',1),('2','a','b',1),('3','b','a',2),('4','a','c',3)`)
+	const prefix = "WITH steps AS (SELECT src,dst,event_time FROM pairs) "
+	for _, tc := range []struct {
+		q        string
+		total, n int64
+	}{
+		{"SELECT COUNT(*) AS total,COUNT(DISTINCT dst) AS n FROM pairs", 4, 3},
+		{prefix + "SELECT COUNT(*) AS total,COUNT(DISTINCT p.target) AS n FROM temporal_paths('steps',$start) p", 7, 3},
+		{prefix + "SELECT COUNT(*) AS total,COUNT(DISTINCT target) AS n FROM temporal_paths('steps','missing') p", 0, 0},
+	} {
+		r, err := db.QueryWithParams(t.Context(), tc.q, QueryParams{"start": "a"})
+		if err != nil || r.Total != 1 {
+			t.Fatalf("%s: %v", tc.q, err)
+		}
+		m := r.Results[0].Metadata
+		if len(m) != 2 || m["n"] != tc.n || m["total"] != tc.total {
+			t.Fatalf("%s: %v", tc.q, m)
+		}
+	}
+}
+
+func TestDistinctCountNullAndPrepared(t *testing.T) {
+	db, _ := seedGraphParityFixture(t, 100000)
+	mustExecSQL(t, db, "CREATE TABLE labels (id TEXT PRIMARY KEY, tag TEXT, team TEXT)")
+	mustExecSQL(t, db, `INSERT INTO labels (id,tag,team) VALUES ('a','one','x'),('b','one','x'),('c','two','x'),('d',NULL,'x'),('e',NULL,'y')`)
+	r, err := db.Query(t.Context(), "SELECT team,COUNT(DISTINCT tag) AS n FROM labels GROUP BY team ORDER BY team")
+	if err != nil || r.Total != 2 || r.Results[0].Metadata["n"] != int64(2) || r.Results[1].Metadata["n"] != int64(0) {
+		t.Fatal(r, err)
+	}
+	session, err := db.NewSQLSession(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	if err := session.Exec("PREPARE unique_tags AS SELECT COUNT(DISTINCT tag) AS n FROM labels WHERE team=$1"); err != nil {
+		t.Fatal(err)
+	}
+	for team, want := range map[string]int64{"x": 2, "y": 0, "empty": 0} {
+		r, err := session.Query("EXECUTE unique_tags('" + team + "')")
+		if err != nil || r.Total != 1 || r.Results[0].Metadata["n"] != want {
+			t.Fatal(team, r, err)
+		}
+	}
+}
+
+func TestDistinctCountRandomWalks(t *testing.T) {
+	db, _ := seedGraphParityFixture(t, 1000000)
+	mustExecSQL(t, db, "CREATE TABLE events_log (id TEXT PRIMARY KEY,src TEXT,dst TEXT,event_time BIGINT)")
+	rng := rand.New(rand.NewSource(72))
+	type edge struct{ src, dst, at int }
+	var edges []edge
+	for i := range 24 {
+		e := edge{rng.Intn(5), rng.Intn(5), rng.Intn(5)}
+		edges = append(edges, e)
+		mustExecSQL(t, db, fmt.Sprintf("INSERT INTO events_log (id,src,dst,event_time) VALUES ('%d','v%d','v%d',%d)", i, e.src, e.dst, e.at))
+	}
+	const q = "WITH events AS (SELECT src,dst,event_time FROM events_log) SELECT COUNT(DISTINCT target) AS vertices,COUNT(DISTINCT hops) AS depths,COUNT(*) AS total FROM temporal_paths('events',$start,$cap) p"
+	for start := range 6 {
+		for limit := 1; limit <= 5; limit++ {
+			targets, depths := map[int]bool{}, map[int]bool{}
+			var total int64
+			var visit func(int, int, int)
+			visit = func(v, tick, h int) {
+				if h == limit {
+					return
+				}
+				for _, e := range edges {
+					if e.src == v && e.at > tick {
+						targets[e.dst] = true
+						depths[h+1] = true
+						total++
+						visit(e.dst, e.at, h+1)
+					}
+				}
+			}
+			visit(start, -1, 0)
+			r, err := db.QueryWithParams(t.Context(), q, QueryParams{"start": fmt.Sprintf("v%d", start), "cap": limit})
+			if err != nil || r.Total != 1 {
+				t.Fatal(r, err)
+			}
+			m := r.Results[0].Metadata
+			if m["vertices"] != int64(len(targets)) || m["depths"] != int64(len(depths)) || m["total"] != total {
+				t.Fatalf("start %d cap %d: %v, want %d/%d/%d", start, limit, m, len(targets), len(depths), total)
+			}
 		}
 	}
 }
