@@ -275,14 +275,19 @@ func TestBatchInsert_Timeout(t *testing.T) {
 		{ID: "1", Vector: []float32{1.0, 2.0, 3.0}, Metadata: map[string]interface{}{"type": "test"}},
 	}
 
-	// Create batch with reasonable timeout
-	options := &BatchOptions{
-		Timeout: 100 * time.Millisecond, // Short but reasonable timeout
+	// Disk latency on hosted Windows runners can exceed a single clock
+	// interval by seconds. Exercise expiration independently of disk speed.
+	options := &BatchOptions{Timeout: 15 * time.Second}
+	ctx := context.Background()
+	expired, cancel := context.WithTimeout(ctx, 0)
+	defer cancel()
+	if _, err := collection.NewBatchInsert(entries, options).Execute(expired); err != context.DeadlineExceeded {
+		t.Fatalf("expired batch returned %v, want deadline exceeded", err)
+	}
+	if count, err := collection.Count(ctx); err != nil || count != 0 {
+		t.Fatalf("expired batch wrote records: count=%d err=%v", count, err)
 	}
 	batch := collection.NewBatchInsert(entries, options)
-
-	// Execute batch - should complete successfully since it's a simple operation
-	ctx := context.Background()
 	result, err := batch.Execute(ctx)
 	if err != nil {
 		t.Fatalf("Batch insert failed: %v", err)
