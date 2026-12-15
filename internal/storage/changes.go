@@ -29,6 +29,8 @@ type ChangeRows struct {
 // remaining rows; TransactionComplete says Next ends at a transaction boundary.
 // StartLSN is the baseline before which mutation enumeration is unavailable.
 type ChangePage struct {
+	// EmptyCommitLSNs keeps zero-mutation snapshots visible to local history readers.
+	EmptyCommitLSNs     []uint64   `json:"-"`
 	Rows                ChangeRows `json:"rows"`
 	Next                string     `json:"next"`
 	Watermark           string     `json:"watermark"`

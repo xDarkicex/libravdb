@@ -560,6 +560,12 @@ func (db *Database) evaluateQueryCTEs(ctx context.Context, src []byte, doc *pars
 			return nil, fmt.Errorf("CTE %q is not a relational SELECT", name)
 		}
 		bodyStmt := &doc.SelectStmts[cte.Body.ID]
+		if histories, _ := ctx.Value(graphHistoryKey{}).(graphHistoryRows); histories != nil {
+			if materialized, ok := histories[bodyStmt]; ok {
+				env[virtualCTEName(name)] = materialized
+				continue
+			}
+		}
 		var rows []virtualSQLRow
 		var err error
 		if cte.Recursive {
@@ -713,6 +719,37 @@ func firstVirtualValue(row virtualSQLRow, columns []string) (interface{}, bool) 
 	return nil, false
 }
 
+// A direct ORDER BY distance needs both operand bindings, which disappear
+// at projection. Resolve sibling sort aliases to their expressions too.
+func orderByBoundScore(doc *parser.QueryDoc, stmt *parser.SelectStmt) bool {
+	for _, term := range stmt.OrderTerms {
+		if term.Expr.Kind == parser.NodeKindVectorFunc || containsVectorScore(doc, term.Expr, true) {
+			return true
+		}
+	}
+	return false
+}
+
+func boundOrderTerms(src []byte, doc *parser.QueryDoc, stmt *parser.SelectStmt) []parser.OrderTerm {
+	terms := append([]parser.OrderTerm(nil), stmt.OrderTerms...)
+	for i, term := range terms {
+		if term.Expr.Kind != parser.NodeKindIdentifier {
+			continue
+		}
+		id := doc.Identifiers[term.Expr.ID]
+		if id.QualEnd > id.QualStart {
+			continue
+		}
+		for _, p := range doc.Projections[stmt.ProjectionsStart : stmt.ProjectionsStart+stmt.ProjectionsCount] {
+			if p.AliasEnd > p.Alias && strings.EqualFold(sourceSpan(src, p.Alias, p.AliasEnd), sourceSpan(src, id.Start, id.End)) {
+				terms[i].Expr = p.Expr
+				break
+			}
+		}
+	}
+	return terms
+}
+
 // evaluateVirtualSelectRows evaluates a relational SELECT into owned rows.
 // It is intentionally separate from the catalog executor: derived tables and
 // correlated subqueries are query-local virtual relations, so they must not
@@ -760,7 +797,14 @@ func (db *Database) evaluateVirtualSelectRows(ctx context.Context, src []byte, d
 				return nil, nil, err
 			}
 		}
-		next := make([]virtualSQLRow, 0)
+		var lookup *mixedJoinLookup
+		if !correlatedDerived && outer == nil {
+			lookup, err = indexMixedJoin(ctx, src, doc, join, rows, right)
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+		next := make([]virtualSQLRow, 0, len(rows))
 		matchedRight := make([]bool, len(right))
 		for _, left := range rows {
 			currentRight := right
@@ -772,7 +816,20 @@ func (db *Database) evaluateVirtualSelectRows(ctx context.Context, src []byte, d
 				}
 			}
 			matched := false
-			for j := range currentRight {
+			n := len(currentRight)
+			var positions []int
+			if lookup != nil {
+				if err := mixedGraphReadFrom(ctx).charge(ctx, 1); err != nil {
+					return nil, nil, err
+				}
+				positions = lookup.matches(left)
+				n = len(positions)
+			}
+			for pos := range n {
+				j := pos
+				if lookup != nil {
+					j = positions[pos]
+				}
 				if runtime := mixedGraphReadFrom(ctx); runtime != nil {
 					if err := runtime.charge(ctx, 1); err != nil {
 						return nil, nil, err
@@ -831,6 +888,12 @@ func (db *Database) evaluateVirtualSelectRows(ctx context.Context, src []byte, d
 		filtered = append(filtered, row)
 	}
 
+	if orderByBoundScore(doc, stmt) && !virtualSelectHasWindow(doc, stmt) {
+		filtered, err = applyGroupedCypherOrderTerms(ctx, src, doc, boundOrderTerms(src, doc, stmt), filtered, params, legacy, db)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
 	projected, columns, err := db.projectVirtualRows(ctx, src, doc, stmt, filtered, params, legacy)
 	if err != nil {
 		return nil, nil, err
@@ -843,10 +906,13 @@ func (db *Database) virtualIndexedSourceRows(ctx context.Context, src []byte, do
 		return nil, false, nil
 	}
 	t := &doc.TableExprs[stmt.FromTable.ID]
-	if t.IsDerived || t.Temporal || t.TemporalLSN || t.TemporalRange {
+	if t.IsFunction || t.IsDerived || t.Temporal || t.TemporalLSN || t.TemporalRange {
 		return nil, false, nil
 	}
 	table := sourceSpan(src, t.Start, t.End)
+	if _, cte := virtualCTEsFromContext(ctx)[virtualCTEName(table)]; cte {
+		return nil, false, nil
+	}
 	col, err := db.GetCollection(table)
 	if err != nil {
 		return nil, false, err
@@ -976,8 +1042,16 @@ func (db *Database) virtualSourceRows(ctx context.Context, src []byte, doc *pars
 			}
 			args = append(args, value)
 		}
-		if strings.EqualFold(sourceSpan(src, fn.NameStart, fn.NameEnd), "GRAPH_SEMIJOIN") {
-			rows, err := db.virtualGraphSemijoinRelationRows(ctx, args)
+		name := strings.ToUpper(sourceSpan(src, fn.NameStart, fn.NameEnd))
+		switch name {
+		case "GRAPH_SEMIJOIN", "TEMPORAL_PATHS", "CAUSAL_LINEAGE", "VALID_AT", "TEMPORAL_STATS", "IMPACT_AT", "EVENT_PATTERN", "TEMPORAL_ROUTES", "GRAPH_REACH", "GRAPH_METRICS":
+			var rows []virtualSQLRow
+			var err error
+			if name == "GRAPH_SEMIJOIN" {
+				rows, err = db.virtualGraphSemijoinRelationRows(ctx, args)
+			} else {
+				rows, err = db.temporalRelation(ctx, name, args)
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -1037,7 +1111,11 @@ func (db *Database) virtualSourceRows(ctx context.Context, src []byte, doc *pars
 		// Preserve the enclosing row scope. This is what makes a derived table
 		// behave like a correlated/lateral relation when it references aliases
 		// from one or more outer SELECT levels.
-		inner, _, err := db.evaluateVirtualSelectRows(ctx, src, doc, &doc.SelectStmts[t.Derived.ID], outer, params, legacy)
+		body := &doc.SelectStmts[t.Derived.ID]
+		inner, columns, err := db.evaluateVirtualSelectRows(ctx, src, doc, body, outer, params, legacy)
+		if err == nil {
+			inner, err = db.applyVirtualSelectClauses(ctx, src, doc, body, inner, columns, params, legacy)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("execute derived table: %w", err)
 		}
@@ -1153,12 +1231,16 @@ func (db *Database) virtualTemporalSourceRows(ctx context.Context, src []byte, t
 	}
 	required := virtualRequiredColumns(ctx, alias, sourceSpan(src, table.Start, table.End))
 	rows := make([]virtualSQLRow, 0)
+	vectorColumn := db.vectorColumnName(col.name)
 	err = col.ListVisibleAtLSN(ctx, snapshot.LSN, func(record *Record) bool {
 		values := cloneMetadataForVirtualColumns(record.Metadata, required)
 		if values == nil {
 			values = make(map[string]interface{})
 		}
 		values["id"] = record.ID
+		if vectorColumn != "" && len(record.Vector) > 0 {
+			values[vectorColumn] = cloneVector(record.Vector)
+		}
 		row := virtualSQLRow{ID: record.ID, Values: values}
 		qualifyVirtualRow(&row, alias)
 		if outer != nil {
@@ -1474,7 +1556,7 @@ func (db *Database) projectVirtualRows(ctx context.Context, src []byte, doc *par
 		return rows, nil, nil
 	}
 	if virtualSelectHasWindow(doc, stmt) {
-		if virtualSelectHasAggregate(doc, stmt) || virtualSelectHasCollectionAggregate(src, doc, stmt) {
+		if len(stmt.GroupBy) > 0 || virtualSelectHasAggregate(doc, stmt) || virtualSelectHasCollectionAggregate(src, doc, stmt) {
 			var projected []virtualSQLRow
 			var err error
 			if len(stmt.GroupBy) > 0 {
@@ -1489,7 +1571,7 @@ func (db *Database) projectVirtualRows(ctx context.Context, src []byte, doc *par
 		}
 		return db.projectVirtualWindowRows(ctx, src, doc, stmt, rows, params, legacy)
 	}
-	if virtualSelectHasAggregate(doc, stmt) || virtualSelectHasCollectionAggregate(src, doc, stmt) {
+	if len(stmt.GroupBy) > 0 || virtualSelectHasAggregate(doc, stmt) || virtualSelectHasCollectionAggregate(src, doc, stmt) {
 		if len(stmt.GroupBy) > 0 {
 			return db.projectVirtualGroupedAggregateRows(ctx, src, doc, stmt, rows, params, legacy)
 		}
@@ -1503,6 +1585,11 @@ func (db *Database) projectVirtualRows(ctx context.Context, src []byte, doc *par
 				rows[0].forEachVisibleVirtualValue(func(key string, _ interface{}) {
 					columns = append(columns, key)
 				})
+				sort.Strings(columns)
+			} else if stmt.FromTable.Kind == parser.NodeKindTableExpr {
+				schemas, _ := ctx.Value(historyColumnsKey{}).(map[string][]string)
+				table := doc.TableExprs[stmt.FromTable.ID]
+				columns = append(columns, schemas[virtualCTEName(sourceSpan(src, table.Start, table.End))]...)
 				sort.Strings(columns)
 			}
 			continue
@@ -1525,6 +1612,11 @@ func (db *Database) projectVirtualRows(ctx context.Context, src []byte, doc *par
 				return nil, nil, fmt.Errorf("unsupported virtual SELECT projection")
 			}
 			name = "expression"
+		case parser.NodeKindVectorFunc:
+			name = "vector_distance"
+			if doc.VectorFuncs[projection.Expr.ID].IsMaxSim {
+				name = "similarity"
+			}
 		case parser.NodeKindFunctionExpr:
 			if projection.Expr.ID < 0 || int(projection.Expr.ID) >= len(doc.FunctionExprs) {
 				return nil, nil, fmt.Errorf("invalid function expression reference")
@@ -1543,8 +1635,29 @@ func (db *Database) projectVirtualRows(ctx context.Context, src []byte, doc *par
 		}
 		columns = append(columns, name)
 	}
+	var fused map[int32][]float64
+	if mixedGraphReadFrom(ctx) != nil {
+		for j := int32(0); j < stmt.ProjectionsCount; j++ {
+			ref := doc.Projections[stmt.ProjectionsStart+j].Expr
+			if ref.Kind != parser.NodeKindFunctionExpr {
+				continue
+			}
+			fn := doc.FunctionExprs[ref.ID]
+			if !strings.EqualFold(sourceSpan(src, fn.NameStart, fn.NameEnd), "RRF") {
+				continue
+			}
+			scores, err := db.rankMixedRows(ctx, src, doc, ref, rows, params, legacy)
+			if err != nil {
+				return nil, nil, err
+			}
+			if fused == nil {
+				fused = make(map[int32][]float64)
+			}
+			fused[j] = scores
+		}
+	}
 	out := make([]virtualSQLRow, 0, len(rows))
-	for _, row := range rows {
+	for index, row := range rows {
 		values := make(map[string]interface{})
 		for j := int32(0); j < stmt.ProjectionsCount; j++ {
 			projection := &doc.Projections[stmt.ProjectionsStart+j]
@@ -1558,6 +1671,10 @@ func (db *Database) projectVirtualRows(ctx context.Context, src []byte, doc *par
 			var value interface{}
 			var ok bool
 			var err error
+			if scores, ok := fused[j]; ok {
+				values[name] = scores[index]
+				continue
+			}
 			switch projection.Expr.Kind {
 			case parser.NodeKindIdentifier:
 				value, ok = resolveVirtualIdentifier(ctx, src, &doc.Identifiers[projection.Expr.ID], row)
@@ -1565,7 +1682,7 @@ func (db *Database) projectVirtualRows(ctx context.Context, src []byte, doc *par
 				value, ok, err = db.virtualSubqueryValue(ctx, src, doc, projection.Expr, row, params, legacy)
 			case parser.NodeKindBinaryExpr, parser.NodeKindInExpr, parser.NodeKindBetweenExpr, parser.NodeKindUnaryExpr:
 				value, ok, err = db.virtualExprValue(ctx, src, doc, projection.Expr, row, params, legacy)
-			case parser.NodeKindFunctionExpr:
+			case parser.NodeKindFunctionExpr, parser.NodeKindVectorFunc:
 				value, ok, err = db.virtualExprValue(ctx, src, doc, projection.Expr, row, params, legacy)
 			case parser.NodeKindCaseExpr, parser.NodeKindCastExpr:
 				value, ok, err = db.virtualExprValue(ctx, src, doc, projection.Expr, row, params, legacy)
@@ -1786,10 +1903,20 @@ func virtualSelectHasScalarExpressions(src []byte, doc *parser.QueryDoc, stmt *p
 // scalar virtual-row evaluator; the physical vector executor owns both the
 // distance and the stored-vector projection.
 func nodeHasVectorDistanceExpression(doc *parser.QueryDoc, ref parser.NodeRef) bool {
+	return containsVectorScore(doc, ref, false)
+}
+
+func containsVectorScore(doc *parser.QueryDoc, ref parser.NodeRef, includeQualifiedFunctions bool) bool {
 	if doc == nil || ref.Kind == parser.NodeKindUnknown {
 		return false
 	}
 	switch ref.Kind {
+	case parser.NodeKindVectorFunc:
+		if !includeQualifiedFunctions || ref.ID < 0 || int(ref.ID) >= len(doc.VectorFuncs) {
+			return false
+		}
+		a := doc.VectorFuncs[ref.ID].VectorA
+		return a.Kind == parser.NodeKindIdentifier && doc.Identifiers[a.ID].QualEnd > doc.Identifiers[a.ID].QualStart
 	case parser.NodeKindBinaryExpr:
 		if ref.ID < 0 || int(ref.ID) >= len(doc.BinaryExprs) {
 			return false
@@ -1799,17 +1926,17 @@ func nodeHasVectorDistanceExpression(doc *parser.QueryDoc, ref parser.NodeRef) b
 		case lexer.KindL2Dist, lexer.KindIPDist, lexer.KindCosineDist:
 			return true
 		}
-		return nodeHasVectorDistanceExpression(doc, be.Left) || nodeHasVectorDistanceExpression(doc, be.Right)
+		return containsVectorScore(doc, be.Left, includeQualifiedFunctions) || containsVectorScore(doc, be.Right, includeQualifiedFunctions)
 	case parser.NodeKindCastExpr:
 		if ref.ID < 0 || int(ref.ID) >= len(doc.CastExprs) {
 			return false
 		}
-		return nodeHasVectorDistanceExpression(doc, doc.CastExprs[ref.ID].Expr)
+		return containsVectorScore(doc, doc.CastExprs[ref.ID].Expr, includeQualifiedFunctions)
 	case parser.NodeKindUnaryExpr:
 		if ref.ID < 0 || int(ref.ID) >= len(doc.UnaryExprs) {
 			return false
 		}
-		return nodeHasVectorDistanceExpression(doc, doc.UnaryExprs[ref.ID].Expr)
+		return containsVectorScore(doc, doc.UnaryExprs[ref.ID].Expr, includeQualifiedFunctions)
 	}
 	return false
 }
@@ -3252,20 +3379,20 @@ func (db *Database) virtualExprValue(ctx context.Context, src []byte, doc *parse
 			if err != nil || !ok {
 				return value, ok, err
 			}
-			if value == nil && groupedCypherQuery(ctx) != nil {
+			if value == nil {
 				return nil, true, nil
 			}
 			stored = vectorValue(value)
 		}
 		queryValue, ok, err := db.virtualExprValue(ctx, src, doc, vf.VectorB, row, params, legacy)
 		if err != nil || !ok || queryValue == nil {
-			return nil, false, err
+			return nil, ok, err
 		}
-		query := vectorValue(queryValue)
+		query := vectorOperand(queryValue)
 		if len(stored) == 0 || len(query) == 0 || len(stored) != len(query) {
 			return nil, false, fmt.Errorf("vector dimension mismatch")
 		}
-		if groupedCypherQuery(ctx) != nil && vf.VectorA.Kind == parser.NodeKindIdentifier {
+		if (groupedCypherQuery(ctx) != nil || mixedGraphReadFrom(ctx) != nil) && vf.VectorA.Kind == parser.NodeKindIdentifier {
 			keyword := lexer.KindError
 			if dialect, ok := any(doc).(interface{ VectorFunctionKeyword(int32) uint8 }); ok {
 				keyword = lexer.Kind(dialect.VectorFunctionKeyword(ref.ID))
@@ -3304,6 +3431,13 @@ func (db *Database) virtualExprValue(ctx context.Context, src []byte, doc *parse
 		return value, ok, nil
 	}
 	return nil, false, nil
+}
+
+func vectorOperand(value any) []float32 {
+	if text, ok := value.(string); ok {
+		return parseVectorLiteral(strings.TrimSpace(text))
+	}
+	return vectorValue(value)
 }
 
 func vectorValue(value interface{}) []float32 {
@@ -3428,6 +3562,12 @@ func (db *Database) evaluateVirtualScalarBinary(ctx context.Context, src []byte,
 	}
 	op := lexer.Kind(be.Operator)
 	switch op {
+	case lexer.KindL2Dist, lexer.KindIPDist, lexer.KindCosineDist:
+		score, ok := vectorOperatorScore(be.Operator, vectorOperand(right), vectorOperand(left))
+		if !ok {
+			return nil, false, fmt.Errorf("vector dimension mismatch or invalid operand")
+		}
+		return score, true, nil
 	case lexer.KindEquals:
 		return sqlValueEqual(left, right), true, nil
 	case lexer.KindNotEqual:
@@ -3623,44 +3763,25 @@ func virtualLikeMatch(value, pattern string, insensitive bool) bool {
 }
 
 func (db *Database) applyVirtualSelectClauses(ctx context.Context, src []byte, doc *parser.QueryDoc, stmt *parser.SelectStmt, rows []virtualSQLRow, columns []string, params *optimizer.ParameterSet, legacy QueryParams) ([]virtualSQLRow, error) {
-	_ = columns
-	if len(stmt.OrderTerms) == 0 && stmt.OrderBy.Kind != parser.NodeKindUnknown {
-		stmt.OrderTerms = []parser.OrderTerm{{Expr: stmt.OrderBy, IsDesc: stmt.IsDesc}}
+	if stmt.Distinct && len(columns) != 0 {
+		// Compare the projection, including aliases named id, before paging.
+		var err error
+		rows, err = distinctGraphBlockRows(rows, columns)
+		if err != nil {
+			return nil, err
+		}
 	}
-	if len(stmt.OrderTerms) > 0 {
-		term := stmt.OrderTerms[0]
-		type orderedRow struct {
-			row   virtualSQLRow
-			value interface{}
-			valid bool
-		}
-		ordered := make([]orderedRow, 0, len(rows))
-		for _, row := range rows {
-			value, ok, err := db.virtualExprValue(ctx, src, doc, term.Expr, row, params, legacy)
-			if err != nil {
-				return nil, err
-			}
-			ordered = append(ordered, orderedRow{row: row, value: value, valid: ok && value != nil})
-		}
-		sort.SliceStable(ordered, func(i, j int) bool {
-			left, right := ordered[i], ordered[j]
-			if left.valid != right.valid {
-				return !left.valid
-			}
-			if left.valid {
-				cmp := compareVirtualValues(left.value, right.value)
-				if cmp != 0 {
-					if term.IsDesc {
-						return cmp > 0
-					}
-					return cmp < 0
-				}
-			}
-			return left.row.ID < right.row.ID
-		})
-		rows = make([]virtualSQLRow, len(ordered))
-		for i := range ordered {
-			rows[i] = ordered[i].row
+	terms := stmt.OrderTerms
+	if len(terms) == 0 && stmt.OrderBy.Kind != parser.NodeKindUnknown {
+		terms = []parser.OrderTerm{{Expr: stmt.OrderBy, IsDesc: stmt.IsDesc}}
+	}
+	if len(terms) > 0 && !orderByBoundScore(doc, stmt) {
+		// A secondary key can decide which binding survives LIMIT. Use the
+		// same null placement and tie rules as the outer mixed query.
+		var err error
+		rows, err = applyGroupedCypherOrderTerms(ctx, src, doc, terms, rows, params, legacy, db)
+		if err != nil {
+			return nil, err
 		}
 	}
 	offset := virtualClauseInt(doc, src, stmt.Offset, stmt.OffsetExpr, params)
@@ -3753,6 +3874,8 @@ func virtualProjectionTypes(db *Database, doc *parser.QueryDoc, src []byte, stmt
 		}
 		be := &doc.BinaryExprs[projection.Expr.ID]
 		switch lexer.Kind(be.Operator) {
+		case lexer.KindL2Dist, lexer.KindIPDist, lexer.KindCosineDist:
+			types[i] = catalog.TypeFloat
 		case lexer.KindJSONContains, lexer.KindJSONContainedBy, lexer.KindJSONExists, lexer.KindJSONAny, lexer.KindJSONAll, lexer.KindJSONPathExists:
 			types[i] = catalog.TypeBool
 		case lexer.KindJSONExtractText, lexer.KindJSONPathText:
@@ -3769,6 +3892,8 @@ func virtualExprCatalogType(doc *parser.QueryDoc, src []byte, ref parser.NodeRef
 		return 0
 	}
 	switch ref.Kind {
+	case parser.NodeKindVectorFunc:
+		return catalog.TypeFloat
 	case parser.NodeKindString:
 		return catalog.TypeString
 	case parser.NodeKindNumber:
@@ -3810,6 +3935,9 @@ func virtualExprCatalogType(doc *parser.QueryDoc, src []byte, ref parser.NodeRef
 		if ref.ID >= 0 && int(ref.ID) < len(doc.FunctionExprs) {
 			fn := doc.FunctionExprs[ref.ID]
 			name := sourceSpan(src, fn.NameStart, fn.NameEnd)
+			if strings.EqualFold(name, "rrf") {
+				return catalog.TypeFloat
+			}
 			if strings.EqualFold(name, "now") {
 				return catalog.TypeTimestamp
 			}

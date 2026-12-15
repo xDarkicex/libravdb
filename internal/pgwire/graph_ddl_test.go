@@ -537,6 +537,45 @@ func TestPGWireSQLGraphParitySnapshotParameters(t *testing.T) {
 	defer client.Close()
 
 	var anchor, target string
+	var point int64
+	const history = "MATCH (a {id:'a'})-[:PGWIRE_PARITY_LINK]->(b) VERSIONS BETWEEN LSN $1 AND $2 RETURN b.id AS target"
+	if err := client.QueryRowContext(ctx, history, int64(lsn), int64(lsn)).Scan(&target, &point); err != nil || target != "b" || point != int64(lsn) {
+		t.Fatalf("history %q %d %v", target, point, err)
+	}
+	latest, err := db.LatestCommitLSN(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var kind string
+	const changes = "MATCH (a {id:'a'})-[:PGWIRE_PARITY_LINK]->(b) CHANGES BETWEEN LSN $1 AND $2 RETURN b.kind AS target"
+	if err := client.QueryRowContext(ctx, changes, int64(lsn), int64(latest)).Scan(&target, &point, &kind); err != nil || target != "invoice" || kind != "removed" || point != int64(latest) {
+		t.Fatalf("changes %q %d %q %v", target, point, kind, err)
+	}
+	const periods = "MATCH (a {id:'a'})-[:PGWIRE_PARITY_LINK]->(b) INTERVALS BETWEEN TIMESTAMP $1 AND $2 RETURN b.id AS target"
+	var until sql.NullInt64
+	// PostgreSQL transmits microseconds. Round up so the bound includes
+	// the nanosecond commit timestamp of the last write.
+	end, err := db.SnapshotAtLSN(ctx, latest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer end.Close()
+	bound := end.Timestamp.Add(time.Microsecond - time.Nanosecond).Truncate(time.Microsecond)
+	if err := client.QueryRowContext(ctx, periods, bound, bound).Scan(&target, &point, &until); err != nil || target != "b" || point != int64(latest) || until.Valid {
+		t.Fatalf("interval %q %d %v %v", target, point, until, err)
+	}
+	const changed = "WITH events AS (" + changes + ") SELECT target FROM events WHERE change_kind='added'"
+	if err := client.QueryRowContext(ctx, changed, int64(lsn), int64(latest)).Scan(&target); err != nil || target != "updated" {
+		t.Fatalf("event CTE %q %v", target, err)
+	}
+	const propagation = "WITH events AS (MATCH (a)-[:PGWIRE_PARITY_LINK]->(b) VERSIONS BETWEEN LSN $1 AND $2 RETURN a.id AS src,b.id AS dst) SELECT target FROM temporal_paths('events',$3) p"
+	if err := client.QueryRowContext(ctx, propagation, int64(lsn), int64(lsn), "a").Scan(&target); err != nil || target != "b" {
+		t.Fatalf("temporal path %q %v", target, err)
+	}
+	const graphCTE = "WITH paths AS (MATCH (a {id:$1})-[:PGWIRE_PARITY_LINK]->(b) RETURN b.id AS target) SELECT target FROM paths"
+	if err := client.QueryRowContext(ctx, graphCTE, "a").Scan(&target); err != nil || target != "b" {
+		t.Fatalf("graph CTE %q %v", target, err)
+	}
 	query := `WITH recent AS (SELECT pk, vec FROM docs AS OF LSN $1 WHERE tenant = $2)
 		MATCH (n {id:recent.pk})-[:PGWIRE_PARITY_LINK*1..2]->(m)
 		WHERE vector_distance(m.vec,recent.vec) < 0.3
@@ -591,5 +630,17 @@ func TestPGWireQualifiedGraphEdges(t *testing.T) {
 	}
 	if title != "report" || note != "O'Brien" {
 		t.Fatalf("got %q, %q", title, note)
+	}
+}
+
+func TestHistoryParameterOrdinals(t *testing.T) {
+	db, err := libravdb.Open(libravdb.WithStoragePath(t.TempDir() + "/params.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	oids, _, err := describeStatement(db, "MATCH (a) VERSIONS BETWEEN LSN $1 AND $2 RETURN vector_distance(a.vec,@q) AS distance", 3)
+	if err != nil || len(oids) != 3 || oids[0] != OIDInt8 || oids[1] != OIDInt8 || oids[2] != OIDFloat4Array {
+		t.Fatalf("got %v, %v", oids, err)
 	}
 }

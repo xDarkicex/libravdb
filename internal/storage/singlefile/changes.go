@@ -289,6 +289,9 @@ func (e *Engine) changePage(ctx context.Context, position changePosition, index,
 			return storage.ChangePage{}, err
 		}
 		commit := e.state.ChangeCommits[index]
+		if commit.RowCount == 0 && commit.LSN > position.LSN {
+			page.EmptyCommitLSNs = append(page.EmptyCommitLSNs, commit.LSN)
+		}
 		offset = appendChangeWindow(&page.Rows, e.state.ChangeRows, commit, offset, limit)
 		position = e.changePosition(index, offset)
 		if offset < commit.RowCount {
@@ -322,4 +325,62 @@ func validChangeOffset(commit changeCommit, p changePosition) bool {
 
 func isChangeStart(p changePosition) bool {
 	return p.LSN == p.Start && p.Offset == 0 && p.Nonce == [16]byte{}
+}
+
+// GraphCommitLSNs seeks directly into the retained commit index. It scans
+// at most 512 commits under the read lock and returns an exclusive cursor
+// for the next page. A zero kind requests every commit in (after, through].
+func (e *Engine) GraphCommitLSNs(ctx context.Context, after, through uint64, kind uint8) ([]uint64, uint64, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
+	if err := e.refreshIfBehind(); err != nil {
+		return nil, 0, err
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.closed.Load() {
+		return nil, 0, fmt.Errorf("database is closed")
+	}
+	if after < e.state.ChangeStartLSN {
+		return nil, 0, storage.ErrChangeCursor
+	}
+	commits := e.state.ChangeCommits
+	start := sort.Search(len(commits), func(i int) bool { return commits[i].LSN > after })
+	stop := sort.Search(len(commits), func(i int) bool { return commits[i].LSN > through })
+	if start >= stop {
+		return nil, through, nil
+	}
+	next := through
+	if stop-start > 512 {
+		stop = start + 512
+		next = commits[stop-1].LSN
+	}
+	out := make([]uint64, 0, stop-start)
+	rows := &e.state.ChangeRows
+	for _, c := range commits[start:stop] {
+		if err := ctx.Err(); err != nil {
+			return nil, 0, err
+		}
+		if kind != 0 {
+			relevant := false
+			for i := c.RowStart; i < c.RowStart+uint64(c.RowCount); i++ {
+				if i&255 == 0 {
+					if err := ctx.Err(); err != nil {
+						return nil, 0, err
+					}
+				}
+				op := rows.Operations[i]
+				if (op != "edge_add" && op != "edge_remove") || rows.Kinds[i] == kind {
+					relevant = true
+					break
+				}
+			}
+			if !relevant {
+				continue
+			}
+		}
+		out = append(out, c.LSN)
+	}
+	return out, next, ctx.Err()
 }
