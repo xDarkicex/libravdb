@@ -55,7 +55,6 @@ func NewManager(config MemoryConfig) MemoryManager {
 		mmapManager:       mmapManager,
 		pressureCallbacks: make([]func(usage MemoryUsage), 0),
 		releaseCallbacks:  make([]func(freed int64), 0),
-		done:              make(chan struct{}),
 	}
 }
 
@@ -252,6 +251,7 @@ func (m *manager) Start(ctx context.Context) error {
 	}
 
 	m.ctx, m.cancel = context.WithCancel(ctx)
+	m.done = make(chan struct{})
 
 	go m.monitorLoop()
 
@@ -261,20 +261,19 @@ func (m *manager) Start(ctx context.Context) error {
 // Stop ends memory monitoring
 func (m *manager) Stop() error {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-
 	if m.cancel == nil {
+		m.mu.Unlock()
 		return fmt.Errorf("memory manager not started")
 	}
-
 	m.cancel()
-
-	// Wait for monitor loop to finish
-	select {
-	case <-m.done:
-	case <-time.After(5 * time.Second):
-		// Timeout waiting for graceful shutdown
-	}
+	m.cancel = nil
+	done := m.done
+	// The monitor needs mu to finish its current tick. Keep ctx set to
+	// prevent restart until no monitor can access the registered indexes.
+	m.mu.Unlock()
+	<-done
+	m.mu.Lock()
+	defer m.mu.Unlock()
 
 	// Clean up memory mappings
 	if m.mmapManager != nil {
@@ -284,7 +283,6 @@ func (m *manager) Stop() error {
 	}
 
 	m.ctx = nil
-	m.cancel = nil
 
 	return nil
 }
