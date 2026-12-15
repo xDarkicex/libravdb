@@ -592,6 +592,9 @@ func (h *Index) readLinks(ctx context.Context, reader io.Reader) error {
 		return err
 	}
 
+	// Reuse one buffer for whole adjacency lists, decoding little-endian
+	// ordinals without a binary.Read allocation for every edge.
+	var edges []byte
 	// Read links for each node
 	for i := uint32(0); i < nodeCount; i++ {
 		if i%1024 == 0 {
@@ -640,15 +643,17 @@ func (h *Index) readLinks(ctx context.Context, reader io.Reader) error {
 				if connectionCount > maxCount {
 					return fmt.Errorf("connection count %d exceeds level %d capacity %d", connectionCount, level, maxCount)
 				}
-				destSlice := unsafe.Slice(node.Links[level], int(maxCount))
-				for k := uint32(0); k < connectionCount; k++ {
-					if err := binary.Read(reader, binary.LittleEndian, &destSlice[k]); err != nil {
-						return err
-					}
+				size := int(connectionCount) * 4
+				if cap(edges) < size {
+					edges = make([]byte, int(maxCount)*4)
+				}
+				if _, err := io.ReadFull(reader, edges[:size]); err != nil {
+					return err
 				}
 				// Older graphs may contain redundant self edges and repeated neighbors.
-				valid := destSlice[:0]
-				for _, target := range destSlice[:connectionCount] {
+				valid := unsafe.Slice(node.Links[level], int(maxCount))[:0]
+				for offset := 0; offset < size; offset += 4 {
+					target := binary.LittleEndian.Uint32(edges[offset:])
 					if target != nodeIndex && !slices.Contains(valid, target) {
 						valid = append(valid, target)
 					}
