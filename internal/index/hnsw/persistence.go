@@ -471,10 +471,24 @@ func (h *Index) readConfig(reader io.Reader) error {
 	return nil
 }
 
+// Reuse the scalar buffer across a snapshot section. binary.Read
+// allocates temporary storage for each scalar read through io.Reader.
+func snapshotUint32Reader(r io.Reader) func(*uint32) error {
+	var buf [4]byte
+	return func(dst *uint32) error {
+		if _, err := io.ReadFull(r, buf[:]); err != nil {
+			return err
+		}
+		*dst = binary.LittleEndian.Uint32(buf[:])
+		return nil
+	}
+}
+
 func (h *Index) readNodes(ctx context.Context, reader io.Reader) error {
+	readUint32 := snapshotUint32Reader(reader)
 	// Read total node count
 	var nodeCount uint32
-	if err := binary.Read(reader, binary.LittleEndian, &nodeCount); err != nil {
+	if err := readUint32(&nodeCount); err != nil {
 		return err
 	}
 
@@ -506,12 +520,12 @@ func (h *Index) readNodes(ctx context.Context, reader io.Reader) error {
 		}
 
 		var ordinal uint32
-		if err := binary.Read(reader, binary.LittleEndian, &ordinal); err != nil {
+		if err := readUint32(&ordinal); err != nil {
 			return err
 		}
 
 		var idLen uint32
-		if err := binary.Read(reader, binary.LittleEndian, &idLen); err != nil {
+		if err := readUint32(&idLen); err != nil {
 			return err
 		}
 		if idLen == 0 || uint64(idLen) > h.config.idMapKeyBytes() {
@@ -524,7 +538,7 @@ func (h *Index) readNodes(ctx context.Context, reader io.Reader) error {
 		nodeID := string(idBytes)
 		// Read vector dimension
 		var vectorLen uint32
-		if err := binary.Read(reader, binary.LittleEndian, &vectorLen); err != nil {
+		if err := readUint32(&vectorLen); err != nil {
 			return err
 		}
 
@@ -538,7 +552,7 @@ func (h *Index) readNodes(ctx context.Context, reader io.Reader) error {
 
 		// Read level
 		var level uint32
-		if err := binary.Read(reader, binary.LittleEndian, &level); err != nil {
+		if err := readUint32(&level); err != nil {
 			return err
 		}
 		if level >= MaxLevel {
@@ -586,9 +600,10 @@ func (h *Index) readNodes(ctx context.Context, reader io.Reader) error {
 }
 
 func (h *Index) readLinks(ctx context.Context, reader io.Reader) error {
+	readUint32 := snapshotUint32Reader(reader)
 	// Read total node count with links
 	var nodeCount uint32
-	if err := binary.Read(reader, binary.LittleEndian, &nodeCount); err != nil {
+	if err := readUint32(&nodeCount); err != nil {
 		return err
 	}
 
@@ -607,7 +622,7 @@ func (h *Index) readLinks(ctx context.Context, reader io.Reader) error {
 
 		// Read node index
 		var nodeIndex uint32
-		if err := binary.Read(reader, binary.LittleEndian, &nodeIndex); err != nil {
+		if err := readUint32(&nodeIndex); err != nil {
 			return err
 		}
 
@@ -620,7 +635,7 @@ func (h *Index) readLinks(ctx context.Context, reader io.Reader) error {
 
 		// Read number of levels
 		var levelCount uint32
-		if err := binary.Read(reader, binary.LittleEndian, &levelCount); err != nil {
+		if err := readUint32(&levelCount); err != nil {
 			return err
 		}
 
@@ -629,12 +644,12 @@ func (h *Index) readLinks(ctx context.Context, reader io.Reader) error {
 		h.initNodeArrays(node, node.Level, h.config.M)
 		for j := uint32(0); j < levelCount; j++ {
 			var level uint32
-			if err := binary.Read(reader, binary.LittleEndian, &level); err != nil {
+			if err := readUint32(&level); err != nil {
 				return err
 			}
 
 			var connectionCount uint32
-			if err := binary.Read(reader, binary.LittleEndian, &connectionCount); err != nil {
+			if err := readUint32(&connectionCount); err != nil {
 				return err
 			}
 
@@ -663,7 +678,7 @@ func (h *Index) readLinks(ctx context.Context, reader io.Reader) error {
 				// Skip the bytes if the level is invalid, to keep reader in sync
 				for k := uint32(0); k < connectionCount; k++ {
 					var dummy uint32
-					if err := binary.Read(reader, binary.LittleEndian, &dummy); err != nil {
+					if err := readUint32(&dummy); err != nil {
 						return err
 					}
 				}

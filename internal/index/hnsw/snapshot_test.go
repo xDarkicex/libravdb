@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"hash/crc32"
 	"runtime"
+	"slices"
 	"testing"
 
 	"github.com/xDarkicex/libravdb/internal/util"
@@ -75,6 +76,21 @@ func TestHNSWSnapshotRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	clear(data)
+	// Reconstruct expected incoming edges independently in source order.
+	for dst := 0; dst < target.nodes.Len(); dst++ {
+		node := target.nodes.Get(uint32(dst))
+		for level := 0; level <= node.Level; level++ {
+			var want []uint32
+			for src := 0; src < target.nodes.Len(); src++ {
+				if slices.Contains(target.getNodeLinks(target.nodes.Get(uint32(src)), level), uint32(dst)) {
+					want = append(want, uint32(src))
+				}
+			}
+			if got := target.getNodeBacklinks(node, level); !slices.Equal(got, want) {
+				t.Fatalf("node %d level %d backlinks %v, want %v", dst, level, got, want)
+			}
+		}
+	}
 	runtime.GC()
 	results, err := target.Search(ctx, []float32{1, 1}, 3, nil)
 	if err != nil || len(results) != 3 || results[0].ID != "b" {
