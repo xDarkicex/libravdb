@@ -145,7 +145,7 @@ func (db *Database) queryWithBoundParamsAndConfigInternal(ctx context.Context, s
 	}
 	if root := rootSelectIndex(doc); root >= 0 && root < len(doc.SelectStmts) {
 		stmt := &doc.SelectStmts[root]
-		if isMixedGraphRead(doc, stmt) || scoredJoin(doc, stmt) {
+		if isMixedGraphRead(doc, stmt) || bindingJoin(src, doc, stmt) {
 			return db.executeMixedGraphRead(ctx, src, doc, stmt, boundParams, legacyParams, sessionConfig)
 		}
 		// The physical join projects one collection. A table-labelled MATCH
