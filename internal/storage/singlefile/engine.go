@@ -3180,8 +3180,9 @@ func decodeIndexBlock(data []byte) ([]indexBlockEntry, error) {
 		if payloadLen > maxIndexEntrySize {
 			return nil, fmt.Errorf("index entry size %d exceeds limit %d", payloadLen, maxIndexEntrySize)
 		}
-		payload := make([]byte, payloadLen)
-		copy(payload, data[pos:pos+payloadLen])
+		// The verified block stays live through recovery. Limit capacity
+		// so appending to one payload cannot overwrite the next entry.
+		payload := data[pos : pos+payloadLen : pos+payloadLen]
 		pos += payloadLen
 		payloadChecksum := binary.LittleEndian.Uint32(data[pos:])
 		pos += 4
