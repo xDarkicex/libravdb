@@ -6651,6 +6651,33 @@ func cloneMetadataValue(value interface{}) interface{} {
 	}
 }
 
+func cloneProjectedEntry(record *recordValue, columns []string) *index.VectorEntry {
+	if columns == nil {
+		return cloneEntry(record)
+	}
+	entry := &index.VectorEntry{Ordinal: record.Ordinal, Version: record.Version, GraphNodeID: record.GraphNodeID}
+	for _, column := range columns {
+		value, ok := record.Metadata[column]
+		if !ok {
+			// SQL identifiers are case insensitive. Match joinRecordValue's lookup.
+			for name, v := range record.Metadata {
+				if strings.EqualFold(name, column) {
+					value, ok = v, true
+					break
+				}
+			}
+		}
+		if !ok {
+			continue
+		}
+		if entry.Metadata == nil {
+			entry.Metadata = make(map[string]any, len(columns))
+		}
+		entry.Metadata[column] = cloneMetadataValue(value)
+	}
+	return entry
+}
+
 func cloneEntry(record *recordValue) *index.VectorEntry {
 	return &index.VectorEntry{
 		ID:          "",
@@ -6984,6 +7011,12 @@ func (c *Collection) Delete(ctx context.Context, id string) error {
 
 // Iterate walks all live records.
 func (c *Collection) Iterate(ctx context.Context, fn func(*index.VectorEntry) error) error {
+	return c.IterateProjected(ctx, nil, fn)
+}
+
+// IterateProjected copies only the requested metadata fields and omits vectors.
+// A nil projection preserves full Iterate semantics. Callbacks run unlocked.
+func (c *Collection) IterateProjected(ctx context.Context, columns []string, fn func(*index.VectorEntry) error) error {
 	if fn == nil {
 		return fmt.Errorf("iterate callback cannot be nil")
 	}
@@ -7036,7 +7069,7 @@ func (c *Collection) Iterate(ctx context.Context, fn func(*index.VectorEntry) er
 			if record == nil || record.Deleted || record.Ordinal != ordinal {
 				continue
 			}
-			entry := cloneEntry(record)
+			entry := cloneProjectedEntry(record, columns)
 			entry.ID = id
 			chunk = append(chunk, entry)
 		}

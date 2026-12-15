@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -924,11 +925,11 @@ func recordMetaToString(v interface{}) string {
 	case []byte:
 		return string(t)
 	case int:
-		return fmt.Sprintf("%d", t)
+		return strconv.Itoa(t)
 	case int64:
-		return fmt.Sprintf("%d", t)
+		return strconv.FormatInt(t, 10)
 	case uint64:
-		return fmt.Sprintf("%d", t)
+		return strconv.FormatUint(t, 10)
 	case float64:
 		return fmt.Sprintf("%f", t)
 	case float32:

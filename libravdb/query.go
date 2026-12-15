@@ -458,6 +458,10 @@ func (qb *QueryBuilder) optimizeFilters() []filter.Filter {
 		return nil
 	}
 
+	if len(qb.filters) == 1 {
+		return qb.filters
+	}
+
 	// Create a copy of filters for optimization
 	optimized := make([]filter.Filter, len(qb.filters))
 	copy(optimized, qb.filters)
@@ -517,28 +521,24 @@ func (qb *QueryBuilder) applyFilters(results []*SearchResult, filters []filter.F
 		}
 	}
 
-	// Convert back to libravdb.SearchResult, preserving scores
-	// Create a map for quick lookup of original scores
-	scoreMap := make(map[string]float32)
-	versionMap := make(map[string]uint64)
-	for _, result := range results {
-		scoreMap[result.ID] = result.Score
-		versionMap[result.ID] = result.Version
+	// Filters may reorder or replace entries. Resolve original scores and
+	// versions by ID, keeping the last result for duplicate IDs.
+	if len(filterEntries) == 0 {
+		return []*SearchResult{}, nil
 	}
-
-	// Note: We cannot use ArenaSlice for the final filteredResults if we return it
-	// to the user, because the arena is reset and returned to the pool immediately.
+	originals := make(map[string]*SearchResult, len(results))
+	for _, r := range results {
+		originals[r.ID] = r
+	}
 	filteredResults := make([]*SearchResult, len(filterEntries))
 	for i, entry := range filterEntries {
-		filteredResults[i] = &SearchResult{
-			ID:       entry.ID,
-			Score:    scoreMap[entry.ID], // Preserve original score
-			Vector:   entry.Vector,
-			Metadata: entry.Metadata,
-			Version:  versionMap[entry.ID],
+		r := &SearchResult{ID: entry.ID, Vector: entry.Vector, Metadata: entry.Metadata}
+		if original := originals[entry.ID]; original != nil {
+			r.Score = original.Score
+			r.Version = original.Version
 		}
+		filteredResults[i] = r
 	}
-
 	return filteredResults, nil
 }
 
