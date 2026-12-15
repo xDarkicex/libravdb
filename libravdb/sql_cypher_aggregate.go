@@ -169,7 +169,7 @@ func (db *Database) cypherGroupedAggregate(ctx context.Context, src []byte, doc 
 			case int, int32, int64, uint64:
 				x, ok := toInt64(value)
 				if !ok || (x > 0 && integer > math.MaxInt64-x) || (x < 0 && integer < math.MinInt64-x) {
-					return nil, fmt.Errorf("Cypher aggregate integer overflow")
+					return nil, fmt.Errorf("integer overflow in Cypher aggregate")
 				}
 				integer += x
 			case float32:
@@ -177,7 +177,7 @@ func (db *Database) cypherGroupedAggregate(ctx context.Context, src []byte, doc 
 			case float64:
 				floats, total = true, total+value
 			default:
-				return nil, fmt.Errorf("Cypher numeric aggregate expects a number")
+				return nil, fmt.Errorf("numeric aggregate expects a number")
 			}
 		case parser.AggMin, parser.AggMax:
 			if best == nil || aggregate.Func == parser.AggMin && compareVirtualValues(value, best) < 0 ||

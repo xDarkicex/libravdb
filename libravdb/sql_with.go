@@ -7,7 +7,6 @@ import (
 	"strings"
 
 	"github.com/xDarkicex/lexer/parser"
-	"github.com/xDarkicex/libravdb/internal/graph"
 	"github.com/xDarkicex/libravdb/internal/optimizer"
 )
 
@@ -135,10 +134,6 @@ func (db *Database) cypherBindingRowWithKinds(binding cypherMatchBinding, vector
 		}
 	}
 	return row
-}
-
-func graphEdgeKindName(kind uint8) string {
-	return graph.EdgeKindName(kind)
 }
 
 func (db *Database) applyCypherWith(ctx context.Context, src []byte, doc *parser.QueryDoc, clause *parser.WithClause, rows []virtualSQLRow, params *optimizer.ParameterSet, legacy QueryParams) ([]virtualSQLRow, error) {

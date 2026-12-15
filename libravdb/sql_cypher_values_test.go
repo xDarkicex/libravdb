@@ -114,7 +114,7 @@ func TestSQLCypherSharedGraphAndHistoricalSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer epoch.Rollback(ctx)
+	defer rollbackTestEpoch(t, ctx, epoch)
 	if err := epoch.AddGraphEdge("mp_vertices", left, right, 1, ResolveEdgeKind("MULTIPATH_LINK")); err != nil {
 		t.Fatal(err)
 	}

@@ -3,6 +3,7 @@
 package memory
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -195,8 +196,7 @@ func (m *MemoryMap) Resize(newSize int64) error {
 	}
 	if newSize < m.size {
 		if err := m.file.Truncate(newSize); err != nil {
-			unix.Munmap(data)
-			return fmt.Errorf("failed to shrink file: %w", err)
+			return errors.Join(fmt.Errorf("failed to shrink file: %w", err), unix.Munmap(data))
 		}
 	}
 	err = unix.Munmap(m.data)

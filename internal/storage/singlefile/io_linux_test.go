@@ -70,7 +70,11 @@ func BenchmarkLinuxSnapshot(b *testing.B) {
 				if err := unix.Fadvise(int(f.Fd()), 0, 0, unix.FADV_SEQUENTIAL); err != nil {
 					b.Fatal(err)
 				}
-				defer unix.Fadvise(int(f.Fd()), 0, 0, unix.FADV_NORMAL)
+				defer func() {
+					if err := unix.Fadvise(int(f.Fd()), 0, 0, unix.FADV_NORMAL); err != nil {
+						b.Error(err)
+					}
+				}()
 			}
 			b.SetBytes(int64(len(buf)))
 			for b.Loop() {

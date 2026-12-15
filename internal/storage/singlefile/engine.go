@@ -1635,7 +1635,7 @@ func (e *Engine) readHeaderAllowLegacy() (*fileHeader, error) {
 		return nil, fmt.Errorf("invalid database file magic")
 	}
 	version := binary.LittleEndian.Uint16(buf[8:10])
-	if version != formatVersion && !(version == 1 && string(buf[:8]) == legacyFileMagic) {
+	if version != formatVersion && (version != 1 || string(buf[:8]) != legacyFileMagic) {
 		return nil, fmt.Errorf("unsupported database format version %d (reader supports %d)", version, formatVersion)
 	}
 	header := &fileHeader{}

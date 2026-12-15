@@ -19,7 +19,7 @@ import (
 )
 
 // ErrCypherMultiPathWorkBudget marks an exhausted candidate budget.
-var ErrCypherMultiPathWorkBudget = errors.New("Cypher multi-path MATCH work budget exceeded")
+var ErrCypherMultiPathWorkBudget = errors.New("multi-path MATCH work budget exceeded")
 
 // ErrHistoricalGraphIdentity marks a retained record without its original node identity.
 var ErrHistoricalGraphIdentity = errors.New("historical graph node identity is unavailable")

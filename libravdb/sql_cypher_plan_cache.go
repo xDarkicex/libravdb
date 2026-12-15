@@ -18,7 +18,7 @@ type cypherCachedPlan struct {
 // Parameterized MATCH properties are lowered to concrete traversal values.
 // They stay outside this cache until those slots can be rebound per execution.
 func (q *cypherMultiPathQuery) cypherPlanCacheKey() (string, bool) {
-	if q.mixedRead != nil || q.db.sqlPlanCache == nil || q.doc.Explain || len(q.doc.MergeStmts) != 0 || len(q.src) > 4096 || bytes.IndexAny(q.src, "$@?") != -1 {
+	if q.mixedRead != nil || q.db.sqlPlanCache == nil || q.doc.Explain || len(q.doc.MergeStmts) != 0 || len(q.src) > 4096 || bytes.ContainsAny(q.src, "$@?") {
 		return "", false
 	}
 	return string(q.src), true
