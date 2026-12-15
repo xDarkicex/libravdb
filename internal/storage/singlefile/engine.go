@@ -1,7 +1,6 @@
 package singlefile
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/binary"
@@ -2003,10 +2002,10 @@ func (e *Engine) replayWALFrom(lastApplied uint64, startOffset int64) error {
 	touchedCollections := make(map[string]struct{})
 	deltaProvider, _ := e.indexProvider.(IncrementalIndexRecoveryProvider)
 
-	read := walScanReader(e.file, startOffset, fileSize)
+	reader := replayReader{file: e.file, end: fileSize}
 	var headerBuf [16]byte
 	for fileSize >= 16 && offset >= 0 && offset <= fileSize-16 {
-		if err := read(headerBuf[:], offset); err != nil {
+		if err := reader.read(headerBuf[:], offset, false); err != nil {
 			if errors.Is(err, io.EOF) {
 				break
 			}
@@ -2057,7 +2056,7 @@ func (e *Engine) replayWALFrom(lastApplied uint64, startOffset int64) error {
 		}
 
 		payload := make([]byte, chunk.PayloadLen)
-		if err := read(payload, offset+16); err != nil {
+		if err := reader.read(payload, offset+16, true); err != nil {
 			return err
 		}
 		calculated := crc32.Checksum(payload, castagnoli)
@@ -4282,32 +4281,6 @@ func (e *Engine) compactFile() error {
 	return err
 }
 
-// walScanReader reads consecutive chunks together within the initial file size.
-func walScanReader(file *os.File, startOffset, fileSize int64) func([]byte, int64) error {
-	var reader *bufio.Reader
-	next := startOffset
-	return func(dst []byte, pos int64) error {
-		if reader == nil {
-			if fileSize-pos < 4096 {
-				_, err := file.ReadAt(dst, pos)
-				return err
-			}
-			reader = bufio.NewReaderSize(io.NewSectionReader(file, pos, fileSize-pos), 16<<10)
-		} else if pos != next {
-			if gap := pos - next; gap > 0 && gap <= int64(reader.Buffered()) {
-				if _, err := reader.Discard(int(gap)); err != nil {
-					return err
-				}
-			} else {
-				reader.Reset(io.NewSectionReader(file, pos, fileSize-pos))
-			}
-		}
-		next = pos + int64(len(dst))
-		_, err := io.ReadFull(reader, dst)
-		return err
-	}
-}
-
 // collectCommittedGraphWALLocked preserves committed graph frames and their
 // transaction boundaries in WAL order. Caller must hold e.mu.
 func (e *Engine) collectCommittedGraphWALLocked() ([]byte, error) {
@@ -4328,10 +4301,10 @@ func (e *Engine) collectCommittedGraphWALLocked() ([]byte, error) {
 	if offset < int64(3*pageSize) {
 		offset = int64(3 * pageSize)
 	}
-	read := walScanReader(e.file, offset, stat.Size())
+	reader := replayReader{file: e.file, end: stat.Size()}
 	started := false
 	for offset <= stat.Size()-16 {
-		if err := read(headerBuf[:], offset); err != nil {
+		if err := reader.read(headerBuf[:], offset, false); err != nil {
 			return nil, err
 		}
 		header := decodeChunkHeader(headerBuf[:])
@@ -4356,7 +4329,7 @@ func (e *Engine) collectCommittedGraphWALLocked() ([]byte, error) {
 				scratch = make([]byte, header.PayloadLen)
 			}
 			payload := scratch[:header.PayloadLen]
-			if err := read(payload, offset+16); err != nil {
+			if err := reader.read(payload, offset+16, true); err != nil {
 				return nil, err
 			}
 			record, err := decodeWALRecord(payload)
