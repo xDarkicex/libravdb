@@ -231,34 +231,48 @@ func (db *Database) executeMixedWithBudget(ctx context.Context, src []byte, doc 
 	return finishVirtualRows(db, doc, src, stmt, rows, columns, params), nil
 }
 
-// mixedUnion keeps every arm on the same epoch and work budget. Map by
-// ordinal before deduplicating, since each SELECT can name its own outputs.
 func (db *Database) mixedUnion(ctx context.Context, src []byte, doc *parser.QueryDoc, root *parser.SelectStmt, params *optimizer.ParameterSet, legacy QueryParams) (*SearchResults, error) {
+	rows, columns, err := db.virtualUnionRows(ctx, src, doc, root, nil, params, legacy)
+	if err != nil {
+		return nil, err
+	}
+	// Branch projection, ordering and paging have already run.
+	result := *root
+	result.Distinct = false
+	result.OrderBy = parser.NodeRef{}
+	result.Limit, result.Offset = -1, -1
+	result.LimitExpr, result.OffsetExpr = parser.NodeRef{}, parser.NodeRef{}
+	return finishVirtualRows(db, doc, src, &result, rows, columns, params), nil
+}
+
+// Keep UNION arms in the same scope and map columns by ordinal. Nested
+// relations consume these rows directly without materializing public results.
+func (db *Database) virtualUnionRows(ctx context.Context, src []byte, doc *parser.QueryDoc, root *parser.SelectStmt, outer *virtualSQLRow, params *optimizer.ParameterSet, legacy QueryParams) ([]virtualSQLRow, []string, error) {
 	var rows []virtualSQLRow
 	var columns []string
 	stmt := root
 	all := true
 	for {
 		if stmt.FromTable.Kind == parser.NodeKindMatchPattern || stmt.SetOp != parser.SetOpNone && stmt.SetOp != parser.SetOpUnion {
-			return nil, fmt.Errorf("mixed set operations require SQL SELECT branches connected by UNION or UNION ALL")
+			return nil, nil, fmt.Errorf("mixed set operations require SQL SELECT branches connected by UNION or UNION ALL")
 		}
 		if stmt.SetOp != parser.SetOpNone && (len(stmt.OrderTerms) > 0 || stmt.Limit >= 0 || stmt.Offset >= 0 || stmt.LimitExpr.Kind != parser.NodeKindUnknown || stmt.OffsetExpr.Kind != parser.NodeKindUnknown) {
-			return nil, fmt.Errorf("mixed UNION requires ordering and pagination after the final branch")
+			return nil, nil, fmt.Errorf("mixed UNION requires ordering and pagination after the final branch")
 		}
-		part, names, err := db.evaluateVirtualSelectRows(ctx, src, doc, stmt, nil, params, legacy)
+		part, names, err := db.evaluateVirtualSelectRows(ctx, src, doc, stmt, outer, params, legacy)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if stmt == root {
 			columns = names
 		}
 		if len(columns) != len(names) {
-			return nil, fmt.Errorf("mixed UNION column count mismatch")
+			return nil, nil, fmt.Errorf("mixed UNION column count mismatch")
 		}
 		if stmt.Distinct {
 			part, err = distinctGraphBlockRows(part, names)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 		if !slices.Equal(columns, names) {
@@ -274,14 +288,14 @@ func (db *Database) mixedUnion(ctx context.Context, src []byte, doc *parser.Quer
 		if !all {
 			rows, err = distinctGraphBlockRows(rows, columns)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 		if stmt.SetOp == parser.SetOpNone {
 			break
 		}
 		if stmt.UnionNext.Kind != parser.NodeKindSelectStmt {
-			return nil, fmt.Errorf("missing mixed UNION branch")
+			return nil, nil, fmt.Errorf("missing mixed UNION branch")
 		}
 		all = stmt.SetOpAll
 		stmt = &doc.SelectStmts[stmt.UnionNext.ID]
@@ -295,14 +309,14 @@ func (db *Database) mixedUnion(ctx context.Context, src []byte, doc *parser.Quer
 		out.OrderTerms = stmt.OrderTerms
 		names, err := cypherReturnOrderNames(src, doc, &out)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		rows, err = applyGroupedCypherOrderTerms(ctx, src, doc, stmt.OrderTerms, rows, params, legacy, db, names...)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
-	return finishVirtualRows(db, doc, src, &out, rows, columns, params), nil
+	return pageVirtualRows(doc, src, &out, rows, params), columns, nil
 }
 
 func (db *Database) mixedReadEpoch(ctx context.Context, src []byte, doc *parser.QueryDoc, params *optimizer.ParameterSet) (*EpochTx, func(), error) {
