@@ -776,31 +776,34 @@ func (db *Database) mixedGraphJoinRows(ctx context.Context, src []byte, doc *par
 	if err != nil {
 		return nil, err
 	}
-	if err := q.runMixedGraph([]virtualSQLRow{*outer}, nil); err != nil {
-		return nil, err
-	}
-	// The left row is already present at the SQL join boundary.
-	baseScopes := len(virtualRowScopes(*outer))
-	rows := make([]virtualSQLRow, 0, len(q.rows))
-	for _, row := range q.rows {
-		scopes := slices.Clone(row.Scopes[baseScopes:])
-		var values map[string]interface{}
-		for name, value := range row.Values {
+	// Build only the right side as each binding arrives. The SQL caller
+	// already owns the outer scopes. Never retain the traversal's mutable maps.
+	var rows []virtualSQLRow
+	err = q.runMixedGraph([]virtualSQLRow{*outer}, func(binding cypherMatchBinding) error {
+		base := binding.base
+		binding.base = virtualSQLRow{ID: base.ID}
+		row := q.bindingRow(binding)
+		var values map[string]any
+		for name, value := range base.Values {
 			if _, fromOuter := lookupVirtualMapValue(outer.Values, name); fromOuter {
 				continue
 			}
 			if value == nil && q.hasVertexAlias(name) {
-				scopes = append(scopes, virtualSQLScope{Alias: name, NullGraphVertex: true})
+				row.Scopes = append(row.Scopes, virtualSQLScope{Alias: name, NullGraphVertex: true})
 			}
 			if values == nil {
-				values = make(map[string]interface{})
+				values = make(map[string]any)
 			}
-			values[name] = value
+			values[name] = cloneMetadataValue(value)
 		}
 		if len(values) != 0 {
-			scopes = append(scopes, virtualSQLScope{Values: values})
+			row.Scopes = append(row.Scopes, virtualSQLScope{Values: values})
 		}
-		rows = append(rows, virtualSQLRow{ID: row.ID, Scopes: scopes})
+		rows = append(rows, row)
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return rows, nil
 }

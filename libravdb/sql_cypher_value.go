@@ -615,7 +615,7 @@ func (q *cypherMultiPathQuery) kindName(kind uint8) string {
 }
 
 func (q *cypherMultiPathQuery) bindingRow(binding cypherMatchBinding) virtualSQLRow {
-	row := q.db.cypherBindingRowWithKinds(binding, q.vectorName, q.kindNames, nil)
+	row := q.db.cypherBindingRowWithKinds(binding, q.vectorName, q.kindNames)
 	q.annotateMixedGraphRow(&row)
 	return row
 }

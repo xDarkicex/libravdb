@@ -118,7 +118,7 @@ type cypherMultiPathQuery struct {
 	wideVertices            map[uint64]int
 	binding                 cypherMatchBinding
 	rows                    []virtualSQLRow
-	returnIDs               map[string]map[string]any
+	idStream                *cypherIDStream
 	vectorName              string
 	collectionName          string
 	work                    int
@@ -226,7 +226,19 @@ func (db *Database) executeCypherMultiPath(ctx context.Context, src []byte, doc 
 
 func (q *cypherMultiPathQuery) finishReturn() (*SearchResults, error) {
 	db, src, doc, stmt, params, legacy := q.db, q.src, q.doc, q.stmt, q.params, q.legacy
-	rows, columns, err := db.projectCypherReturn(q.ctx, src, doc, stmt, q.rows, params, legacy)
+	var rows []virtualSQLRow
+	var columns []string
+	var err error
+	if s := q.idStream; s != nil {
+		rows, columns = s.rows, s.columns
+		if s.top != nil {
+			rows, err = s.finishTop(q.ctx)
+		} else if !s.windowed {
+			rows, columns, err = db.finishCypherProjection(q.ctx, src, doc, stmt, s.projections, columns, rows, params, legacy)
+		}
+	} else {
+		rows, columns, err = db.projectCypherReturn(q.ctx, src, doc, stmt, q.rows, params, legacy)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1098,7 +1110,13 @@ func (q *cypherMultiPathQuery) finishStage(i int) error {
 			if match := q.stages[i].match; match != nil {
 				match.matched = true
 			}
-			q.rows = append(q.rows, row)
+			if q.idStream != nil {
+				if err := q.streamIDRow(&row); err != nil {
+					return err
+				}
+			} else {
+				q.rows = append(q.rows, row)
+			}
 			if q.explain != nil {
 				q.explain[i].OutputRows++
 			}
@@ -1109,47 +1127,6 @@ func (q *cypherMultiPathQuery) finishStage(i int) error {
 		match.matched = true
 	}
 	return q.advanceStage(i)
-}
-
-// Only terminal, qualified .id projections can use these immutable scopes.
-// Predicates, WITH, writes and whole-vertex returns still get full bindings.
-func (q *cypherMultiPathQuery) prepareIDReturn() {
-	if q.stmt.ProjectionsCount == 0 || q.vectorName == "id" || len(q.graphOwners) > 0 {
-		return
-	}
-	for _, p := range q.doc.Projections[q.stmt.ProjectionsStart : q.stmt.ProjectionsStart+q.stmt.ProjectionsCount] {
-		if p.Star || p.Expr.Kind != parser.NodeKindIdentifier || p.Expr.ID < 0 || int(p.Expr.ID) >= len(q.doc.Identifiers) {
-			return
-		}
-		id := q.doc.Identifiers[p.Expr.ID]
-		if id.QualEnd <= id.QualStart || sourceSpan(q.src, id.Start, id.End) != "id" {
-			return
-		}
-	}
-	q.returnIDs = make(map[string]map[string]any)
-}
-
-func (q *cypherMultiPathQuery) terminalRow() virtualSQLRow {
-	b := q.binding
-	if q.returnIDs == nil || len(b.edges) != 0 || len(b.base.Scopes) > 0 {
-		return q.bindingRow(b)
-	}
-	// A WITH or UNWIND may carry a large list. Drop it only when each
-	// requested property resolves to a vertex, without a shadowing value.
-	if b.base.Values != nil {
-		for _, p := range q.doc.Projections[q.stmt.ProjectionsStart : q.stmt.ProjectionsStart+q.stmt.ProjectionsCount] {
-			id := q.doc.Identifiers[p.Expr.ID]
-			alias := sourceSpan(q.src, id.QualStart, id.QualEnd)
-			if _, ok := b.vertices[alias]; !ok {
-				return q.bindingRow(b)
-			}
-			if _, ok := lookupVirtualMapValue(b.base.Values, alias); ok {
-				return q.bindingRow(b)
-			}
-		}
-		b.base.Values = nil
-	}
-	return q.db.cypherBindingRowWithKinds(b, q.vectorName, q.kindNames, q.returnIDs)
 }
 
 func (q *cypherMultiPathQuery) advanceStage(i int) error {
@@ -1163,7 +1140,10 @@ func (q *cypherMultiPathQuery) advanceStage(i int) error {
 		if q.onBinding != nil {
 			return q.onBinding(q.binding)
 		}
-		q.rows = append(q.rows, q.terminalRow())
+		if q.idStream != nil {
+			return q.streamIDRow(nil)
+		}
+		q.rows = append(q.rows, q.bindingRow(q.binding))
 		return nil
 	}
 	if err := q.charge(); err != nil {

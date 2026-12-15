@@ -1,9 +1,11 @@
 package libravdb
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 
@@ -90,25 +92,12 @@ func (e *Executor) executeRRF(ctx context.Context, plan *optimizer.PhysicalPlan,
 		addRankSignal(candidates, componentIndex, component.Ascending, k, func(i int) string { return candidates[i].record.ID })
 	}
 
-	sort.SliceStable(candidates, func(i, j int) bool {
-		if candidates[i].score != candidates[j].score {
-			return candidates[i].score > candidates[j].score
-		}
-		return candidates[i].record.ID < candidates[j].record.ID
-	})
-	if plan.Offset > 0 {
-		if plan.Offset >= len(candidates) {
-			candidates = nil
-		} else {
-			candidates = candidates[plan.Offset:]
-		}
-	}
-	if plan.Limit > 0 && plan.Limit < len(candidates) {
-		candidates = candidates[:plan.Limit]
-	}
-
-	out := &SearchResults{Columns: plan.Projections, Results: make([]*SearchResult, 0, len(candidates))}
-	for _, candidate := range candidates {
+	// Every signal must rank the entire candidate set. Only the final
+	// fused order can be truncated. Sort indices to avoid moving wide rows.
+	order := rrfWindow(candidates, plan.Offset, plan.Limit)
+	out := &SearchResults{Columns: plan.Projections, Results: make([]*SearchResult, 0, len(order))}
+	for _, i := range order {
+		candidate := &candidates[i]
 		metadata := make(map[string]interface{}, len(plan.Projections)+1)
 		if len(plan.Projections) == 0 {
 			metadata = cloneMetadata(candidate.metadata)
@@ -141,6 +130,40 @@ func (e *Executor) executeRRF(ctx context.Context, plan *optimizer.PhysicalPlan,
 	}
 	out.Total = len(out.Results)
 	return out, nil
+}
+
+func rrfWindow(candidates []rrfCandidate, offset, limit int) []int {
+	offset = max(0, offset)
+	if offset >= len(candidates) {
+		return nil
+	}
+	end := len(candidates)
+	if limit > 0 && limit < end-offset {
+		end = offset + limit
+	}
+	compare := func(i, j int) int {
+		a, b := &candidates[i], &candidates[j]
+		if c := cmp.Compare(b.score, a.score); c != 0 {
+			return c
+		}
+		if c := strings.Compare(a.record.ID, b.record.ID); c != 0 {
+			return c
+		}
+		return cmp.Compare(i, j)
+	}
+	if end <= len(candidates)/4 {
+		h := bestK[int]{k: end, items: make([]int, 0, end), compare: compare}
+		for i := range candidates {
+			h.offer(i)
+		}
+		return h.sorted()[offset:]
+	}
+	order := make([]int, len(candidates))
+	for i := range order {
+		order[i] = i
+	}
+	slices.SortFunc(order, compare)
+	return order[offset:end]
 }
 
 // rrfJoinedMetadata preserves the relational side of a multimodal query. RRF

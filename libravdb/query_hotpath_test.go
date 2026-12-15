@@ -140,3 +140,55 @@ func TestQueryHotLexicalParity(t *testing.T) {
 		}
 	}
 }
+
+const graphProduct = "MATCH (a),(b),(c),(d),(e),(f) RETURN a.id AS first, f.id AS last"
+
+func BenchmarkSQLGraphWindows(b *testing.B) {
+	db := seedMultiPathMatch(b, 100000)
+	for _, tc := range []struct {
+		name, suffix string
+		count        int
+	}{
+		{"all", "", 729}, {"page", " LIMIT 10", 10}, {"ordered", " ORDER BY last DESC, first LIMIT 10", 10}, {"distinct", " DISTINCT", 9},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			sql := graphProduct + tc.suffix
+			if tc.name == "distinct" {
+				sql = strings.Replace(graphProduct, "RETURN ", "RETURN DISTINCT ", 1)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				result, err := db.Query(b.Context(), sql)
+				if err != nil {
+					b.Fatal(err)
+				}
+				if len(result.Results) != tc.count {
+					b.Fatalf("got %d", len(result.Results))
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkSQLJoinStream(b *testing.B) {
+	db, _ := seedGraphParityFixture(b, 100000)
+	for _, tc := range []struct {
+		name, join string
+		count      int
+	}{{"mandatory", "JOIN", 3}, {"optional", "LEFT JOIN", 5}} {
+		b.Run(tc.name, func(b *testing.B) {
+			params := QueryParams{"q": []float32{0, 1}}
+			query := "SELECT d.id AS seed, m.id AS target, VECTOR_DISTANCE(m.vec,$q) AS dist FROM docs d " + tc.join + " MATCH (d)-[:STAGE5_LINK]->(m)"
+			b.ReportAllocs()
+			for b.Loop() {
+				result, err := db.QueryWithParams(b.Context(), query, params)
+				if err != nil {
+					b.Fatal(err)
+				}
+				if len(result.Results) != tc.count {
+					b.Fatalf("got %d", len(result.Results))
+				}
+			}
+		})
+	}
+}

@@ -81,10 +81,10 @@ func (db *Database) executeCypherPipe(ctx context.Context, src []byte, doc *pars
 }
 
 func (db *Database) cypherBindingRow(binding cypherMatchBinding, vectorColumn string) virtualSQLRow {
-	return db.cypherBindingRowWithKinds(binding, vectorColumn, nil, nil)
+	return db.cypherBindingRowWithKinds(binding, vectorColumn, nil)
 }
 
-func (db *Database) cypherBindingRowWithKinds(binding cypherMatchBinding, vectorColumn string, kinds map[uint8][]string, ids map[string]map[string]any) virtualSQLRow {
+func (db *Database) cypherBindingRowWithKinds(binding cypherMatchBinding, vectorColumn string, kinds map[uint8][]string) virtualSQLRow {
 	// Most path matches bind only a handful of aliases.
 	var localAliases [8]string
 	aliases := localAliases[:0]
@@ -107,25 +107,13 @@ func (db *Database) cypherBindingRowWithKinds(binding cypherMatchBinding, vector
 	}
 	for _, alias := range aliases {
 		if record, ok := binding.vertices[alias]; ok {
-			var values map[string]any
-			if ids != nil {
-				values = ids[record.ID]
-				if values == nil {
-					values = map[string]any{"id": record.ID}
-					// Bound the cache even on large scans with no repeated vertices.
-					if len(ids) < 256 {
-						ids[record.ID] = values
-					}
-				}
-			} else {
-				values = cloneMetadata(record.Metadata)
-				if values == nil {
-					values = make(map[string]any)
-				}
-				values["id"] = record.ID
-				if vectorColumn != "" && len(record.Vector) > 0 {
-					values[vectorColumn] = cloneVector(record.Vector)
-				}
+			values := cloneMetadata(record.Metadata)
+			if values == nil {
+				values = make(map[string]any)
+			}
+			values["id"] = record.ID
+			if vectorColumn != "" && len(record.Vector) > 0 {
+				values[vectorColumn] = cloneVector(record.Vector)
 			}
 			row.Scopes = append(row.Scopes, virtualSQLScope{Alias: alias, Values: values, Vector: record.Vector, CypherNode: binding.nodes[alias]})
 			if row.ID == "" {
@@ -272,6 +260,10 @@ func (db *Database) projectCypherReturn(ctx context.Context, src []byte, doc *pa
 			out = append(out, projected)
 		}
 	}
+	return db.finishCypherProjection(ctx, src, doc, stmt, projections, columns, out, params, legacy)
+}
+
+func (db *Database) finishCypherProjection(ctx context.Context, src []byte, doc *parser.QueryDoc, stmt *parser.SelectStmt, projections []parser.Projection, columns []string, out []virtualSQLRow, params *optimizer.ParameterSet, legacy QueryParams) ([]virtualSQLRow, []string, error) {
 	if stmt.Distinct {
 		out = cypherDistinctRows(src, doc, projections, out)
 	}
