@@ -9,9 +9,18 @@ import (
 )
 
 type observation struct {
-	tick    int64
-	instant any
-	metric  float64
+	tick     int64
+	instant  any
+	metric   float64
+	integer  int64
+	integral bool
+}
+
+func (s observation) measurement() any {
+	if s.integral {
+		return s.integer
+	}
+	return s.metric
 }
 
 func elapsedTicks(start, end int64) (int64, error) {
@@ -64,6 +73,9 @@ func summarizeObservations(ctx context.Context, rows []virtualSQLRow, bound any,
 		sample := observation{tick: tick, instant: instant}
 		if impact {
 			v, _ := r.lookup("", "metric")
+			if _, floating := v.(float64); !floating {
+				sample.integer, sample.integral = toInt64(v)
+			}
 			sample.metric, err = temporalNumber(v)
 			if err != nil {
 				return nil, err
@@ -131,13 +143,25 @@ func summarizeObservations(ctx context.Context, rows []virtualSQLRow, bound any,
 		if impact {
 			values["before_value"], values["after_value"], values["delta"] = nil, nil, nil
 			if before != nil {
-				values["before_value"] = before.metric
+				values["before_value"] = before.measurement()
 			}
 			if after != nil {
-				values["after_value"] = after.metric
+				values["after_value"] = after.measurement()
 			}
 			if before != nil && after != nil {
-				values["delta"] = after.metric - before.metric
+				if before.integral && after.integral {
+					a, b := after.integer, before.integer
+					if b < 0 && a > math.MaxInt64+b || b > 0 && a < math.MinInt64+b {
+						return nil, fmt.Errorf("integer impact delta overflow")
+					}
+					values["delta"] = a - b
+				} else {
+					delta := after.metric - before.metric
+					if math.IsInf(delta, 0) {
+						return nil, fmt.Errorf("impact delta overflow")
+					}
+					values["delta"] = delta
+				}
 			}
 		} else {
 			values["first_matched_at"], values["last_matched_at"] = first, last

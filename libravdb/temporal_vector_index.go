@@ -150,13 +150,17 @@ type neighborHeap []TemporalNeighbor
 
 func (h neighborHeap) Len() int { return len(h) }
 func (h neighborHeap) Less(i, j int) bool {
-	if h[i].Distance != h[j].Distance {
-		return h[i].Distance > h[j].Distance
+	return worseNeighbor(h[i], h[j])
+}
+
+func worseNeighbor(a, b TemporalNeighbor) bool {
+	if a.Distance != b.Distance {
+		return a.Distance > b.Distance
 	}
-	if h[i].ID != h[j].ID {
-		return h[i].ID > h[j].ID
+	if a.ID != b.ID {
+		return a.ID > b.ID
 	}
-	return h[i].FromLSN > h[j].FromLSN
+	return a.FromLSN > b.FromLSN
 }
 func (h neighborHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
 func (h *neighborHeap) Push(v any)   { *h = append(*h, v.(TemporalNeighbor)) }
@@ -187,7 +191,17 @@ func (idx *TemporalVectorIndex) search(ctx context.Context, at uint64, q []float
 	if len(q) != idx.dimensions || !finiteVector(q) {
 		return nil, fmt.Errorf("invalid query vector")
 	}
-	var hits neighborHeap
+	hits, err := idx.collectNeighbors(ctx, at, q, k, limit, nil)
+	if err != nil {
+		return nil, err
+	}
+	sort.Sort(sort.Reverse(hits))
+	return hits, nil
+}
+
+// collectNeighbors keeps an unsorted radius result or a bounded max-heap.
+// Clustering reuses its radius buffer and only sorts the final component.
+func (idx *TemporalVectorIndex) collectNeighbors(ctx context.Context, at uint64, q []float32, k int, limit float64, hits neighborHeap) (neighborHeap, error) {
 	var visit func(*versionTree)
 	visit = func(n *versionTree) {
 		if n == nil || ctx.Err() != nil || at != 0 && (at < n.minStart || at >= n.maxEnd) {
@@ -228,9 +242,15 @@ func (idx *TemporalVectorIndex) search(ctx context.Context, at uint64, q []float
 				hits = append(hits, hit)
 				continue
 			}
-			heap.Push(&hits, hit)
-			if len(hits) > k {
-				heap.Pop(&hits)
+			if len(hits) < k {
+				hits = append(hits, hit)
+				if len(hits) == k {
+					heap.Init(&hits)
+				}
+			} else if worseNeighbor(hits[0], hit) {
+				// A distance tie can still improve the ID or interval tie break.
+				hits[0] = hit
+				heap.Fix(&hits, 0)
 			}
 			if len(hits) == k {
 				limit = hits[0].Distance
@@ -241,7 +261,6 @@ func (idx *TemporalVectorIndex) search(ctx context.Context, at uint64, q []float
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	sort.Sort(sort.Reverse(hits))
 	return hits, nil
 }
 
@@ -282,14 +301,15 @@ func (idx *TemporalVectorIndex) ClustersAt(ctx context.Context, at uint64, maxSq
 	sort.Strings(ids)
 	assigned := make(map[string]bool, len(ids))
 	var groups [][]string
+	var hits neighborHeap
 	for _, seed := range ids {
 		if assigned[seed] {
 			continue
 		}
 		assigned[seed] = true
 		group := []string{seed}
-		for i := 0; i < len(group); i++ {
-			hits, err := idx.search(ctx, at, records[group[i]], 0, maxSquaredDistance)
+		for i := 0; i < len(group) && len(assigned) < len(ids); i++ {
+			hits, err = idx.collectNeighbors(ctx, at, records[group[i]], 0, maxSquaredDistance, hits[:0])
 			if err != nil {
 				return nil, err
 			}
@@ -302,6 +322,9 @@ func (idx *TemporalVectorIndex) ClustersAt(ctx context.Context, at uint64, maxSq
 		}
 		sort.Strings(group)
 		groups = append(groups, group)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	return groups, nil
 }

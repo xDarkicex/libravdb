@@ -289,6 +289,9 @@ func (e *Engine) changePage(ctx context.Context, position changePosition, index,
 			return storage.ChangePage{}, err
 		}
 		commit := e.state.ChangeCommits[index]
+		if commit.RowCount == 0 && commit.LSN > position.LSN {
+			page.EmptyCommitLSNs = append(page.EmptyCommitLSNs, commit.LSN)
+		}
 		offset = appendChangeWindow(&page.Rows, e.state.ChangeRows, commit, offset, limit)
 		position = e.changePosition(index, offset)
 		if offset < commit.RowCount {
@@ -362,6 +365,11 @@ func (e *Engine) GraphCommitLSNs(ctx context.Context, after, through uint64, kin
 		if kind != 0 {
 			relevant := false
 			for i := c.RowStart; i < c.RowStart+uint64(c.RowCount); i++ {
+				if i&255 == 0 {
+					if err := ctx.Err(); err != nil {
+						return nil, 0, err
+					}
+				}
 				op := rows.Operations[i]
 				if (op != "edge_add" && op != "edge_remove") || rows.Kinds[i] == kind {
 					relevant = true
@@ -374,5 +382,5 @@ func (e *Engine) GraphCommitLSNs(ctx context.Context, after, through uint64, kin
 		}
 		out = append(out, c.LSN)
 	}
-	return out, next, nil
+	return out, next, ctx.Err()
 }

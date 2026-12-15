@@ -198,6 +198,17 @@ func (db *Database) executeMixedWithBudget(ctx context.Context, src []byte, doc 
 	if err != nil {
 		return nil, err
 	}
+	if stmt.Distinct {
+		// The result ID carries the left binding. An exported "id" can name
+		// another vertex, so deduplicate the projected values themselves.
+		rows, err = distinctGraphBlockRows(rows, columns)
+		if err != nil {
+			return nil, err
+		}
+		projected := *stmt
+		projected.Distinct = false
+		stmt = &projected
+	}
 	if orderByBoundScore(doc, stmt) {
 		ordered := *stmt
 		ordered.OrderBy = parser.NodeRef{}
@@ -849,7 +860,8 @@ func distinctGraphBlockRows(rows []virtualSQLRow, columns []string) ([]virtualSQ
 	out := rows[:0]
 	for _, row := range rows {
 		for i, column := range columns {
-			values[i], _ = publicCypherValue(row.Values[column])
+			// Lazy JSON wrappers have no exported fields. Compare their SQL values.
+			values[i], _ = publicCypherValue(materializeSQLJSONValue(row.Values[column]))
 		}
 		bytes, err := json.Marshal(values)
 		if err != nil {

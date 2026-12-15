@@ -679,3 +679,12 @@ func TestGraphCommitLSNsPaging(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestHistoryEmptyCommits(t *testing.T) {
+	e := &Engine{state: &persistedState{}}
+	e.state.ChangeCommits = []changeCommit{{LSN: 2, Nonce: testNonce(2)}, {LSN: 5, Nonce: testNonce(5)}}
+	page, err := e.changePage(t.Context(), changePosition{}, 0, 2)
+	if err != nil || len(page.EmptyCommitLSNs) != 2 || page.EmptyCommitLSNs[0] != 2 || page.EmptyCommitLSNs[1] != 5 {
+		t.Fatalf("%v %v", page.EmptyCommitLSNs, err)
+	}
+}

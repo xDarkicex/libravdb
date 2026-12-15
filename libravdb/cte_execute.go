@@ -797,7 +797,14 @@ func (db *Database) evaluateVirtualSelectRows(ctx context.Context, src []byte, d
 				return nil, nil, err
 			}
 		}
-		next := make([]virtualSQLRow, 0)
+		var lookup *mixedJoinLookup
+		if !correlatedDerived && outer == nil {
+			lookup, err = indexMixedJoin(ctx, src, doc, join, rows, right)
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+		next := make([]virtualSQLRow, 0, len(rows))
 		matchedRight := make([]bool, len(right))
 		for _, left := range rows {
 			currentRight := right
@@ -809,7 +816,20 @@ func (db *Database) evaluateVirtualSelectRows(ctx context.Context, src []byte, d
 				}
 			}
 			matched := false
-			for j := range currentRight {
+			n := len(currentRight)
+			var positions []int
+			if lookup != nil {
+				if err := mixedGraphReadFrom(ctx).charge(ctx, 1); err != nil {
+					return nil, nil, err
+				}
+				positions = lookup.matches(left)
+				n = len(positions)
+			}
+			for pos := range n {
+				j := pos
+				if lookup != nil {
+					j = positions[pos]
+				}
 				if runtime := mixedGraphReadFrom(ctx); runtime != nil {
 					if err := runtime.charge(ctx, 1); err != nil {
 						return nil, nil, err
@@ -868,7 +888,7 @@ func (db *Database) evaluateVirtualSelectRows(ctx context.Context, src []byte, d
 		filtered = append(filtered, row)
 	}
 
-	if orderByBoundScore(doc, stmt) {
+	if orderByBoundScore(doc, stmt) && !virtualSelectHasWindow(doc, stmt) {
 		filtered, err = applyGroupedCypherOrderTerms(ctx, src, doc, boundOrderTerms(src, doc, stmt), filtered, params, legacy, db)
 		if err != nil {
 			return nil, nil, err
@@ -1091,7 +1111,11 @@ func (db *Database) virtualSourceRows(ctx context.Context, src []byte, doc *pars
 		// Preserve the enclosing row scope. This is what makes a derived table
 		// behave like a correlated/lateral relation when it references aliases
 		// from one or more outer SELECT levels.
-		inner, _, err := db.evaluateVirtualSelectRows(ctx, src, doc, &doc.SelectStmts[t.Derived.ID], outer, params, legacy)
+		body := &doc.SelectStmts[t.Derived.ID]
+		inner, columns, err := db.evaluateVirtualSelectRows(ctx, src, doc, body, outer, params, legacy)
+		if err == nil {
+			inner, err = db.applyVirtualSelectClauses(ctx, src, doc, body, inner, columns, params, legacy)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("execute derived table: %w", err)
 		}
@@ -1561,6 +1585,11 @@ func (db *Database) projectVirtualRows(ctx context.Context, src []byte, doc *par
 				rows[0].forEachVisibleVirtualValue(func(key string, _ interface{}) {
 					columns = append(columns, key)
 				})
+				sort.Strings(columns)
+			} else if stmt.FromTable.Kind == parser.NodeKindTableExpr {
+				schemas, _ := ctx.Value(historyColumnsKey{}).(map[string][]string)
+				table := doc.TableExprs[stmt.FromTable.ID]
+				columns = append(columns, schemas[virtualCTEName(sourceSpan(src, table.Start, table.End))]...)
 				sort.Strings(columns)
 			}
 			continue
@@ -3357,7 +3386,7 @@ func (db *Database) virtualExprValue(ctx context.Context, src []byte, doc *parse
 		}
 		queryValue, ok, err := db.virtualExprValue(ctx, src, doc, vf.VectorB, row, params, legacy)
 		if err != nil || !ok || queryValue == nil {
-			return nil, false, err
+			return nil, ok, err
 		}
 		query := vectorOperand(queryValue)
 		if len(stored) == 0 || len(query) == 0 || len(stored) != len(query) {
@@ -3734,44 +3763,25 @@ func virtualLikeMatch(value, pattern string, insensitive bool) bool {
 }
 
 func (db *Database) applyVirtualSelectClauses(ctx context.Context, src []byte, doc *parser.QueryDoc, stmt *parser.SelectStmt, rows []virtualSQLRow, columns []string, params *optimizer.ParameterSet, legacy QueryParams) ([]virtualSQLRow, error) {
-	_ = columns
-	if len(stmt.OrderTerms) == 0 && stmt.OrderBy.Kind != parser.NodeKindUnknown {
-		stmt.OrderTerms = []parser.OrderTerm{{Expr: stmt.OrderBy, IsDesc: stmt.IsDesc}}
+	if stmt.Distinct && len(columns) != 0 {
+		// Compare the projection, including aliases named id, before paging.
+		var err error
+		rows, err = distinctGraphBlockRows(rows, columns)
+		if err != nil {
+			return nil, err
+		}
 	}
-	if len(stmt.OrderTerms) > 0 && !orderByBoundScore(doc, stmt) {
-		term := stmt.OrderTerms[0]
-		type orderedRow struct {
-			row   virtualSQLRow
-			value interface{}
-			valid bool
-		}
-		ordered := make([]orderedRow, 0, len(rows))
-		for _, row := range rows {
-			value, ok, err := db.virtualExprValue(ctx, src, doc, term.Expr, row, params, legacy)
-			if err != nil {
-				return nil, err
-			}
-			ordered = append(ordered, orderedRow{row: row, value: value, valid: ok && value != nil})
-		}
-		sort.SliceStable(ordered, func(i, j int) bool {
-			left, right := ordered[i], ordered[j]
-			if left.valid != right.valid {
-				return !left.valid
-			}
-			if left.valid {
-				cmp := compareVirtualValues(left.value, right.value)
-				if cmp != 0 {
-					if term.IsDesc {
-						return cmp > 0
-					}
-					return cmp < 0
-				}
-			}
-			return left.row.ID < right.row.ID
-		})
-		rows = make([]virtualSQLRow, len(ordered))
-		for i := range ordered {
-			rows[i] = ordered[i].row
+	terms := stmt.OrderTerms
+	if len(terms) == 0 && stmt.OrderBy.Kind != parser.NodeKindUnknown {
+		terms = []parser.OrderTerm{{Expr: stmt.OrderBy, IsDesc: stmt.IsDesc}}
+	}
+	if len(terms) > 0 && !orderByBoundScore(doc, stmt) {
+		// A secondary key can decide which binding survives LIMIT. Use the
+		// same null placement and tie rules as the outer mixed query.
+		var err error
+		rows, err = applyGroupedCypherOrderTerms(ctx, src, doc, terms, rows, params, legacy, db)
+		if err != nil {
+			return nil, err
 		}
 	}
 	offset := virtualClauseInt(doc, src, stmt.Offset, stmt.OffsetExpr, params)
