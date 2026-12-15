@@ -1,6 +1,8 @@
 package singlefile
 
 import (
+	"bytes"
+	"os"
 	"path/filepath"
 	"strconv"
 	"testing"
@@ -8,6 +10,74 @@ import (
 	"github.com/xDarkicex/libravdb/internal/index"
 	"github.com/xDarkicex/libravdb/internal/storage"
 )
+
+func BenchmarkPositionalRead(b *testing.B) {
+	path := filepath.Join(b.TempDir(), "read.db")
+	const size = 16 << 20
+	data := make([]byte, size)
+	for i := 0; i < size; i += 4096 {
+		data[i] = byte(i / 4096)
+	}
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		b.Fatal(err)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer f.Close()
+	for _, n := range []int{4096, 16384} {
+		b.Run(strconv.Itoa(n), func(b *testing.B) {
+			buf := make([]byte, n)
+			pos := 0
+			b.SetBytes(int64(n))
+			for b.Loop() {
+				if _, err := f.ReadAt(buf, int64(pos)); err != nil {
+					b.Fatal(err)
+				}
+				if buf[0] != data[pos] {
+					b.Fatal("wrong offset")
+				}
+				pos = (pos + n) % size
+			}
+		})
+	}
+}
+
+func BenchmarkGraphCompactScan(b *testing.B) {
+	db, err := New(filepath.Join(b.TempDir(), "graph.db"), WithWALSync(false))
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer db.Close()
+	e := db.(*Engine)
+	rows := make([]storage.GraphEdgeOp, 128)
+	for batch := range 256 {
+		for i := range rows {
+			rows[i] = storage.GraphEdgeOp{Collection: "edges", Src: uint64(batch + 1), Tgt: uint64(1000 + i), Kind: 1, Weight: 1}
+		}
+		if _, err := e.AppendGraphEdges(b.Context(), rows, nil, nil, nil); err != nil {
+			b.Fatal(err)
+		}
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	want, err := e.collectCommittedGraphWALLocked()
+	if err != nil || len(want) == 0 {
+		b.Fatalf("graph WAL: %d bytes, %v", len(want), err)
+	}
+	b.SetBytes(int64(len(want)))
+	var got []byte
+	for b.Loop() {
+		got, err = e.collectCommittedGraphWALLocked()
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+	if !bytes.Equal(got, want) {
+		b.Fatal("graph WAL changed")
+	}
+}
 
 func BenchmarkStoreIO(b *testing.B) {
 	db, err := New(filepath.Join(b.TempDir(), "io.libravdb"), WithWALSync(false))
