@@ -91,14 +91,15 @@ type mixedExplainSnapshotKey struct{}
 // A mixed read has one epoch and one work counter. Graph blocks borrow that
 // epoch's graph view and can reuse their lowered traversal for every input row.
 type mixedGraphRead struct {
-	epoch       *EpochTx
-	work        int
-	plans       map[int32]*cypherMultiPathQuery
-	explain     *[]SQLExplainStage
-	stageTotals map[int32][]SQLExplainStage
-	stageOrder  []int32
-	sourceRows  uint64
-	blockDepth  int
+	historyPlans graphHistoryPlans
+	epoch        *EpochTx
+	work         int
+	plans        map[int32]*cypherMultiPathQuery
+	explain      *[]SQLExplainStage
+	stageTotals  map[int32][]SQLExplainStage
+	stageOrder   []int32
+	sourceRows   uint64
+	blockDepth   int
 }
 
 func mixedGraphReadFrom(ctx context.Context) *mixedGraphRead {
@@ -121,10 +122,10 @@ func (r *mixedGraphRead) charge(ctx context.Context, work int) error {
 }
 
 func (db *Database) executeMixedGraphRead(ctx context.Context, src []byte, doc *parser.QueryDoc, stmt *parser.SelectStmt, params *optimizer.ParameterSet, legacy QueryParams, config *SessionConfig) (*SearchResults, error) {
-	return db.executeMixedWithBudget(ctx, src, doc, stmt, params, legacy, config, nil)
+	return db.executeMixedWithBudget(ctx, src, doc, stmt, params, legacy, config, nil, nil)
 }
 
-func (db *Database) executeMixedWithBudget(ctx context.Context, src []byte, doc *parser.QueryDoc, stmt *parser.SelectStmt, params *optimizer.ParameterSet, legacy QueryParams, config *SessionConfig, remaining *int) (*SearchResults, error) {
+func (db *Database) executeMixedWithBudget(ctx context.Context, src []byte, doc *parser.QueryDoc, stmt *parser.SelectStmt, params *optimizer.ParameterSet, legacy QueryParams, config *SessionConfig, remaining *int, historyPlans graphHistoryPlans) (*SearchResults, error) {
 	work := db.config.cypherMultiPathWork
 	if work <= 0 {
 		if isMixedGraphRead(doc, stmt) || !scoredJoin(doc, stmt) {
@@ -147,7 +148,7 @@ func (db *Database) executeMixedWithBudget(ctx context.Context, src []byte, doc 
 	}
 	ctx, jsonRuntime := withSQLJSONRuntime(epoch.Context(ctx))
 	defer jsonRuntime.Free()
-	runtime := &mixedGraphRead{epoch: epoch, work: work, plans: make(map[int32]*cypherMultiPathQuery)}
+	runtime := &mixedGraphRead{historyPlans: historyPlans, epoch: epoch, work: work, plans: make(map[int32]*cypherMultiPathQuery)}
 	if remaining != nil {
 		runtime.work = *remaining
 		defer func() { *remaining = runtime.work }()

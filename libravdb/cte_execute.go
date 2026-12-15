@@ -770,7 +770,7 @@ func (db *Database) evaluateVirtualSelectRows(ctx context.Context, src []byte, d
 		rows, usedIndex, err = db.virtualIndexedSourceRows(ctx, src, doc, stmt, outer, params, legacy)
 	}
 	if !usedIndex {
-		rows, err = db.virtualSourceRows(ctx, src, doc, stmt.FromTable, outer, params, legacy)
+		rows, err = db.virtualSourceRowsForSelect(ctx, src, doc, stmt.FromTable, outer, params, legacy, stmt)
 	}
 	if err != nil {
 		return nil, nil, err
@@ -1002,6 +1002,10 @@ func virtualJSONContainmentPredicate(src []byte, doc *parser.QueryDoc, ref parse
 }
 
 func (db *Database) virtualSourceRows(ctx context.Context, src []byte, doc *parser.QueryDoc, ref parser.NodeRef, outer *virtualSQLRow, params *optimizer.ParameterSet, legacy QueryParams) ([]virtualSQLRow, error) {
+	return db.virtualSourceRowsForSelect(ctx, src, doc, ref, outer, params, legacy, nil)
+}
+
+func (db *Database) virtualSourceRowsForSelect(ctx context.Context, src []byte, doc *parser.QueryDoc, ref parser.NodeRef, outer *virtualSQLRow, params *optimizer.ParameterSet, legacy QueryParams, stmt *parser.SelectStmt) ([]virtualSQLRow, error) {
 	if ref.Kind == parser.NodeKindUnknown {
 		values := make(map[string]interface{})
 		if outer != nil {
@@ -1017,7 +1021,7 @@ func (db *Database) virtualSourceRows(ctx context.Context, src []byte, doc *pars
 	}
 	t := &doc.TableExprs[ref.ID]
 	if t.TemporalRange {
-		return db.temporalRangeRows(ctx, src, doc, t, params)
+		return db.temporalRangeRows(ctx, src, doc, t, params, temporalProjection(src, doc, stmt, params), temporalIDFilter(ctx, src, doc, stmt))
 	}
 	if t.IsFunction {
 		if t.Function.Kind != parser.NodeKindFunctionExpr || t.Function.ID < 0 || int(t.Function.ID) >= len(doc.FunctionExprs) {
@@ -1050,7 +1054,7 @@ func (db *Database) virtualSourceRows(ctx context.Context, src []byte, doc *pars
 			if name == "GRAPH_SEMIJOIN" {
 				rows, err = db.virtualGraphSemijoinRelationRows(ctx, args)
 			} else {
-				rows, err = db.temporalRelation(ctx, name, args)
+				rows, err = db.temporalRelation(ctx, name, args, temporalProjection(src, doc, stmt, params))
 			}
 			if err != nil {
 				return nil, err

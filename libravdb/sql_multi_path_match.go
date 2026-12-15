@@ -375,6 +375,15 @@ func (q *cypherMultiPathQuery) planBuilder() cypherMatchPlanBuilder {
 func (q *cypherMultiPathQuery) plan() (*Collection, error) {
 	cacheKey, cacheable := q.cypherPlanCacheKey()
 	generation := q.db.catalogGeneration.Load()
+	var history graphHistoryPlans
+	if q.mixedRead != nil && len(q.outerScope) == 0 && !q.optionalSQLMatch && q.graphCollectionOverride == "" {
+		history = q.mixedRead.historyPlans
+		if plan, ok := history[q.stmt]; ok && plan.generation == generation {
+			q.stages = cloneCypherStages(plan.stages)
+			q.pathColumns = plan.pathColumns
+			return q.matchCollection(plan.vertices, plan.edges, plan.keys)
+		}
+	}
 	if cacheable {
 		if plan, ok := q.db.sqlPlanCache.findCypher(cacheKey, generation); ok {
 			q.stages = cloneCypherStages(plan.stages)
@@ -458,11 +467,16 @@ func (q *cypherMultiPathQuery) plan() (*Collection, error) {
 	}
 	q.stages = b.stages
 	q.pathColumns = b.pathColumns
-	if cacheable && q.write == nil {
-		q.db.sqlPlanCache.storeCypher(cacheKey, cypherCachedPlan{
+	if (cacheable || history != nil) && q.write == nil {
+		plan := cypherCachedPlan{
 			generation: generation, stages: cloneCypherStages(b.stages), pathColumns: b.pathColumns,
 			vertices: b.vertices, edges: b.edges, keys: b.keys,
-		})
+		}
+		if history != nil {
+			history[q.stmt] = plan
+		} else {
+			q.db.sqlPlanCache.storeCypher(cacheKey, plan)
+		}
 	}
 	return q.matchCollection(b.vertices, b.edges, b.keys)
 }
