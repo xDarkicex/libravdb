@@ -26,6 +26,22 @@ func BenchmarkStoreIO(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
+	b.Run("CommitLock", func(b *testing.B) {
+		for b.Loop() {
+			if err := e.lockFile(); err != nil {
+				b.Fatal(err)
+			}
+			e.unlockFile()
+		}
+	})
+	b.Run("CompactScan", func(b *testing.B) {
+		for b.Loop() {
+			data, err := e.collectCommittedGraphWALLocked()
+			if err != nil || len(data) != 0 {
+				b.Fatalf("unexpected graph WAL: %d bytes, %v", len(data), err)
+			}
+		}
+	})
 	b.Run("Refresh", func(b *testing.B) {
 		for b.Loop() {
 			if err := e.refreshIfBehind(); err != nil {
