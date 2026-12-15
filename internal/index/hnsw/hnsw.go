@@ -1252,6 +1252,28 @@ func (h *Index) Close() error {
 			closeErrs = append(closeErrs, fmt.Errorf("close raw vector store: %w", err))
 		}
 	}
+	// The index owns the mappings. The raw store only releases its copy
+	// pool, and Windows requires unmapping before removing the files.
+	for _, mapping := range []*internalmemory.MemoryMap{h.vecMmap, h.pqMmap} {
+		if mapping == nil {
+			continue
+		}
+		path := mapping.Path()
+		if err := mapping.Close(); err != nil {
+			closeErrs = append(closeErrs, fmt.Errorf("close vector mapping: %w", err))
+		}
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			closeErrs = append(closeErrs, err)
+		}
+	}
+	h.vecMmap, h.pqMmap = nil, nil
+	if h.mmapPath != "" {
+		if err := os.Remove(h.mmapPath); err != nil && !os.IsNotExist(err) {
+			closeErrs = append(closeErrs, err)
+		}
+		h.mmapPath = ""
+	}
+	h.memoryMapped = false
 	if h.reclamation != nil {
 		h.reclamation.close()
 		h.reclamation = nil

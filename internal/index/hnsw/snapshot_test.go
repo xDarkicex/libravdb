@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"hash/crc32"
+	"os"
 	"runtime"
 	"slices"
 	"testing"
@@ -19,7 +20,11 @@ func TestHNSWSnapshotRecovery(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { h.Close() })
+		t.Cleanup(func() {
+			if err := h.Close(); err != nil {
+				t.Error(err)
+			}
+		})
 		return h
 	}
 	source := fresh()
@@ -111,10 +116,20 @@ func TestHNSWSharedVectorLifetime(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { h.Close() })
+		t.Cleanup(func() {
+			if err := h.Close(); err != nil {
+				t.Error(err)
+			}
+		})
 		return h
 	}
 	dir := t.TempDir()
+	t.Cleanup(func() {
+		files, err := os.ReadDir(dir)
+		if err != nil || len(files) != 0 {
+			t.Errorf("mapping files after close: %v, err=%v", files, err)
+		}
+	})
 	src, dst := fresh(), fresh()
 	for i, id := range []string{"same", "different", "missing"} {
 		if err := src.Insert(ctx, &VectorEntry{ID: id, Vector: []float32{float32(i + 1), 2}}); err != nil {
