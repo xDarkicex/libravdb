@@ -45,6 +45,9 @@ func TestReplayReaderWindows(t *testing.T) {
 			t.Fatal("buffer allocated before WAL payload")
 		}
 	}
+	if err := r.read(make([]byte, 16), r.end-8, false); !errors.Is(err, io.EOF) {
+		t.Fatalf("read past captured file end: %v", err)
+	}
 	r = replayReader{file: f, end: int64(len(data))}
 	if err := f.Truncate(32); err != nil {
 		t.Fatal(err)
@@ -53,6 +56,7 @@ func TestReplayReaderWindows(t *testing.T) {
 		t.Fatalf("short read: %v", err)
 	}
 }
+
 func BenchmarkReplaySmallFrames(b *testing.B) {
 	f, err := os.CreateTemp(b.TempDir(), "wal")
 	if err != nil {
@@ -60,6 +64,13 @@ func BenchmarkReplaySmallFrames(b *testing.B) {
 	}
 	defer f.Close()
 	e := &Engine{file: f}
+	defer func() {
+		if e.walWriteArena != nil {
+			if err := e.walWriteArena.Free(); err != nil {
+				b.Error(err)
+			}
+		}
+	}()
 	const n = 4096
 	frames := make([]walRecord, 0, n*2)
 	for i := uint64(1); i <= n; i++ {

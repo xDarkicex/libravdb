@@ -1675,8 +1675,10 @@ func (h *Index) EnableMemoryMapping(basePath string) error {
 		_ = oldStore.Reset()
 		h.rawVectorStore = mmapStore
 		h.refreshNodeVectorViewsFromRawStore(true)
+		h.compressedMu.Lock()
 		h.sharedVectors = nil
 		h.sharedCount = 0
+		h.compressedMu.Unlock()
 	} else if h.quantizer != nil {
 		pqMmapPath := fmt.Sprintf("%s/hnsw_pq_%p.mmap", basePath, h)
 		pqMmap, err := h.createMmapCompressedVectorStore(pqMmapPath)

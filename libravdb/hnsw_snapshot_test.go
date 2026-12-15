@@ -3,6 +3,8 @@ package libravdb
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
+	"hash/crc32"
 	"path/filepath"
 	"testing"
 
@@ -13,7 +15,7 @@ import (
 
 type snapshotProbe struct {
 	*indexPersistenceBridge
-	corrupt            bool
+	corrupt, stale     bool
 	attempted, rebuilt int
 }
 
@@ -23,6 +25,16 @@ func (p *snapshotProbe) DeserializeIndex(name string, data []byte, c *storage.Co
 		// Damage the graph after the storage layer verified the enclosing chunk.
 		data = bytes.Clone(data)
 		data[len(data)-1] ^= 1
+	}
+	if p.stale {
+		// Substitute a live ID without changing the graph size or invalidating its checksum.
+		data = bytes.Clone(data)
+		i := bytes.Index(data, []byte("vec_0"))
+		if i < 0 {
+			panic("fixture missing vec_0")
+		}
+		data[i] = 'x'
+		binary.LittleEndian.PutUint32(data[20:], crc32.ChecksumIEEE(data[24:]))
 	}
 	return p.indexPersistenceBridge.DeserializeIndex(name, data, c)
 }
@@ -36,11 +48,11 @@ func TestHNSWSnapshotFallback(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		rebuilds int
-	}{{"valid", 0}, {"corrupt", 1}} {
+	}{{"valid", 0}, {"corrupt", 1}, {"stale", 1}} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "test.db")
 			createAndCompact(t, context.Background(), path, restartBenchConfig{count: 100, dim: 16, indexType: HNSW})
-			p := &snapshotProbe{indexPersistenceBridge: &indexPersistenceBridge{cache: make(map[string]index.Index)}, corrupt: tc.rebuilds != 0}
+			p := &snapshotProbe{indexPersistenceBridge: &indexPersistenceBridge{cache: make(map[string]index.Index)}, corrupt: tc.name == "corrupt", stale: tc.name == "stale"}
 			defer p.closeCachedIndexes()
 			engine, err := singlefile.New(path, singlefile.WithIndexSnapshotProvider(p))
 			if err != nil {

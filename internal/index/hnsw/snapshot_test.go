@@ -114,6 +114,7 @@ func TestHNSWSharedVectorLifetime(t *testing.T) {
 		t.Cleanup(func() { h.Close() })
 		return h
 	}
+	dir := t.TempDir()
 	src, dst := fresh(), fresh()
 	for i, id := range []string{"same", "different", "missing"} {
 		if err := src.Insert(ctx, &VectorEntry{ID: id, Vector: []float32{float32(i + 1), 2}}); err != nil {
@@ -131,9 +132,24 @@ func TestHNSWSharedVectorLifetime(t *testing.T) {
 	if &dst.nodes.Get(0).Vector[0] != &records["same"][0] || dst.sharedCount != 1 || dst.rawVectorStore.Profile().VectorCount != 2 {
 		t.Fatal("unexpected shared or local vector ownership")
 	}
+	mapped := fresh()
+	if err := mapped.RestoreWithVectors(ctx, data, func(id string) []float32 { return records[id] }); err != nil {
+		t.Fatal(err)
+	}
+	if err := mapped.EnableMemoryMapping(dir); err != nil {
+		t.Fatal(err)
+	}
 	clear(data)
 	clear(records)
 	runtime.GC()
+	if mapped.sharedCount != 0 {
+		t.Fatal("mapped nodes still retain checkpoint arrays")
+	}
+	for i := range 3 {
+		if !slices.Equal(mapped.nodes.Get(uint32(i)).Vector, []float32{float32(i + 1), 2}) {
+			t.Fatalf("wrong mapped vector at ordinal %d", i)
+		}
+	}
 	results, err := dst.Search(ctx, []float32{1, 2}, 3, nil)
 	if err != nil || len(results) != 3 || results[0].ID != "same" {
 		t.Fatalf("search %v %v", results, err)
