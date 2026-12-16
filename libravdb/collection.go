@@ -5330,3 +5330,34 @@ func (c *Collection) LookupNodeID(ctx context.Context, id string) (uint64, error
 	}
 	return c.db.storage.GetNodeID(ctx, c.name, id)
 }
+
+// reuseValidatedJSON transfers the private trees produced while validating
+// the merged row. Fall back to separate validation for ambiguous SQL names.
+func (c *Collection) reuseValidatedJSON(delta, merged, original map[string]interface{}) error {
+	c.mu.RLock()
+	if c.config != nil {
+		for name, typ := range c.config.MetadataSchema {
+			if typ != JSONField && typ != JSONBField {
+				continue
+			}
+			key := ""
+			for k := range merged {
+				if strings.EqualFold(k, name) {
+					if key != "" {
+						c.mu.RUnlock()
+						for key, value := range original {
+							delta[key] = cloneMetadataValue(value)
+						}
+						return c.validateJSONFields(delta)
+					}
+					key = k
+				}
+			}
+			if _, ok := delta[key]; ok && key != "" {
+				delta[key] = merged[key]
+			}
+		}
+	}
+	c.mu.RUnlock()
+	return nil
+}

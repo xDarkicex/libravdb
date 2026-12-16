@@ -86,6 +86,22 @@ class SQLSession:
         _raise_query_error(res_json, "SessionQuery")
         return json.loads(res_json)
 
+    def upsert_rows(self, table: str, rows: List[Dict[str, Any]]) -> None:
+        """Stage uniform rows by string id in an epoch. None means SQL NULL.
+        Supply JSON columns as Python values. Roll back on any error.
+        """
+        if self._closed:
+            raise RuntimeError("SQL session is closed")
+        if not hasattr(_lib, "DatabaseSessionUpsertRows"):
+            raise NotImplementedError("Native library lacks row batches")
+        if not table or "\x00" in table:
+            raise ValueError("Invalid table name")
+        payload = json.dumps(rows, ensure_ascii=False, allow_nan=False)
+        result = _lib.DatabaseSessionUpsertRows(
+            self._session_id, _to_c_string(table), _to_c_string(payload))
+        if result:
+            _raise_query_error(_from_c_string(result), "UpsertRows")
+
     def add_graph_edges(self, source_tables, sources, kinds, target_tables, targets,
                         properties=None) -> None:
         """Stage parallel columns in order. Each property is a dict, JSON string or None."""

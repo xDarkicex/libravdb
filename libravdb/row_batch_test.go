@@ -1,0 +1,121 @@
+package libravdb
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"reflect"
+	"strings"
+	"testing"
+)
+
+func TestUpsertRowsJSONMatchesSQL(t *testing.T) {
+	s := edgeSession(t)
+	ctx := context.Background()
+	for _, table := range []string{"via_sql", "via_batch"} {
+		edgeSQL(t, s, "CREATE GRAPH TABLE "+table+" (id TEXT PRIMARY KEY, title TEXT NOT NULL, keep TEXT, data JSONB)")
+		edgeSQL(t, s, "INSERT INTO "+table+" (id,title,keep) VALUES ('x','old','retained')")
+	}
+	data := []byte(`[{"id":"x","title":"first","data":null},{"id":"y","title":"","data":[1,true,null]},{"data":{"nested":[1,"a\\b"]},"title":"last","id":"x"}]`)
+	if s.UpsertRowsJSON("via_batch", data) == nil {
+		t.Fatal("accepted batch outside epoch")
+	}
+	edgeSQL(t, s, "BEGIN EPOCH TRANSACTION")
+	if err := s.UpsertRowsJSON("via_batch", data); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.QueryWithParams(`INSERT INTO via_sql (id,title,data) VALUES ('x','first',NULL),('y','','[1,true,null]'),('x','last',$obj) ON CONFLICT (id) DO UPDATE SET title = EXCLUDED.title, data = EXCLUDED.data`, QueryParams{"obj": `{"nested":[1,"a\\b"]}`}); err != nil {
+		t.Fatal(err)
+	}
+	edgeSQL(t, s, "COMMIT")
+	a, _ := s.db.GetCollection("via_sql")
+	b, _ := s.db.GetCollection("via_batch")
+	for _, id := range []string{"x", "y"} {
+		expected, err := a.Get(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		actual, err := b.Get(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(expected.Metadata, actual.Metadata) || actual.Version != expected.Version {
+			t.Fatalf("%s got %#v want %#v", id, actual, expected)
+		}
+	}
+	for _, bad := range []string{`[{"id":"x","title":"ok"},{"id":"y","title":null}]`, `[{"id":"x","title":"a","title":"b"}]`, `[{"id":"x","unknown":"a"}]`, `[{"id":"x","title":"a"},{"id":"y"}]`, `[{"id":"x","title":"a"},`} {
+		edgeSQL(t, s, "BEGIN EPOCH TRANSACTION")
+		if err := s.UpsertRowsJSON("via_batch", []byte(bad)); err == nil {
+			t.Fatalf("accepted %s", bad)
+		}
+		edgeSQL(t, s, "ROLLBACK")
+		x, err := b.Get(ctx, "x")
+		if err != nil || x.Metadata["title"] != "last" || x.Metadata["keep"] != "retained" {
+			t.Fatalf("rollback: %#v %v", x, err)
+		}
+	}
+}
+
+func TestUpsertRowsJSONLargeDocument(t *testing.T) {
+	s := edgeSession(t)
+	edgeSQL(t, s, "CREATE GRAPH TABLE objects (id TEXT PRIMARY KEY, data JSONB)")
+	edgeSQL(t, s, "BEGIN EPOCH TRANSACTION")
+	input := fmt.Sprintf(`[{"id":"x","data":[%s1]}]`, strings.Repeat("0,", 5000))
+	if err := s.UpsertRowsJSON("objects", []byte(input)); err != nil {
+		t.Fatal(err)
+	}
+	edgeSQL(t, s, "COMMIT")
+	c, _ := s.db.GetCollection("objects")
+	r, err := c.Get(context.Background(), "x")
+	if err != nil || len(r.Metadata["data"].([]interface{})) != 5001 {
+		t.Fatal("large array lost", err)
+	}
+}
+
+// Copy the live file after the update to exercise recovery without a clean
+// shutdown checkpoint replacing the committed WAL image.
+func TestUpsertRowsJSONWALIdentity(t *testing.T) {
+	ctx := context.Background()
+	path := t.TempDir() + "/live.db"
+	db, err := Open(WithStoragePath(path), WithMetrics(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	s, err := db.NewSQLSession(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	edgeSQL(t, s, "CREATE GRAPH TABLE nodes (id TEXT PRIMARY KEY, title TEXT)")
+	edgeSQL(t, s, "CREATE EDGE TYPE LINKED")
+	for i := 0; i < 2; i++ {
+		edgeSQL(t, s, "BEGIN EPOCH TRANSACTION")
+		input := fmt.Sprintf(`[{"id":"a","title":"first"},{"id":"b","title":"v%d"}]`, i)
+		if err := s.UpsertRowsJSON("nodes", []byte(input)); err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			if err := s.AddOutgoingEdges("nodes", "a", "LINKED", "nodes", []string{"b"}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		edgeSQL(t, s, "COMMIT")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path+".copy", data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	recovered, err := Open(WithStoragePath(path+".copy"), WithMetrics(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer recovered.Close()
+	result, err := recovered.Query(ctx, "MATCH (a:nodes)-[:LINKED]->(b:nodes) RETURN b.title AS title")
+	if err != nil || len(result.Results) != 1 || result.Results[0].Metadata["title"] != "v1" {
+		t.Fatalf("recovered edge: %#v %v", result, err)
+	}
+}

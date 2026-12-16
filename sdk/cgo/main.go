@@ -1154,3 +1154,17 @@ func DatabaseSessionAddOutgoingEdges(sessionID C.int, payload *C.char) *C.char {
 	}
 	return nil
 }
+
+//export DatabaseSessionUpsertRows
+func DatabaseSessionUpsertRows(sessionID C.int, table, payload *C.char) *C.char {
+	mu.RLock()
+	handle, ok := sessions[int(sessionID)]
+	mu.RUnlock()
+	if !ok || handle.session == nil || table == nil || payload == nil {
+		return C.CString(sqlErrorJSON(fmt.Errorf("invalid row batch or session")))
+	}
+	if err := handle.session.UpsertRowsJSON(C.GoString(table), []byte(C.GoString(payload))); err != nil {
+		return C.CString(sqlErrorJSON(err))
+	}
+	return nil
+}

@@ -12,6 +12,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -5826,6 +5827,17 @@ func (e *Engine) deleteRecord(name, id string) error {
 // until commit, but it is intentionally visible to concurrent direct and
 // transactional writers so they cannot receive the same ordinal.
 func (e *Engine) PrepareTx(ctx context.Context, ops []storage.TxOperation) ([]storage.TxOperation, error) {
+	return e.prepareTx(ctx, ops, false)
+}
+
+// PrepareOwnedTx consumes private transaction operations. The caller must
+// keep their vectors and metadata immutable through CommitTx. Publication
+// still takes its own copies after the WAL sync.
+func (e *Engine) PrepareOwnedTx(ctx context.Context, ops []storage.TxOperation) ([]storage.TxOperation, error) {
+	return e.prepareTx(ctx, ops, true)
+}
+
+func (e *Engine) prepareTx(ctx context.Context, ops []storage.TxOperation, owned bool) ([]storage.TxOperation, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -5849,7 +5861,10 @@ func (e *Engine) PrepareTx(ctx context.Context, ops []storage.TxOperation) ([]st
 		return nil, fmt.Errorf("database is closed")
 	}
 
-	prepared := make([]storage.TxOperation, len(ops))
+	prepared := ops
+	if !owned {
+		prepared = make([]storage.TxOperation, len(ops))
+	}
 	frontiers := make(map[string]uint32)
 	for i, op := range ops {
 		if err := ctx.Err(); err != nil {
@@ -5865,24 +5880,31 @@ func (e *Engine) PrepareTx(ctx context.Context, ops []storage.TxOperation) ([]st
 			return nil, fmt.Errorf("collection %s not found", op.Collection)
 		}
 
-		prepared[i] = storage.TxOperation{
-			Type:               op.Type,
-			Collection:         op.Collection,
-			ID:                 op.ID,
-			Ordinal:            op.Ordinal,
-			Vector:             append([]float32(nil), op.Vector...),
-			Metadata:           cloneMetadata(op.Metadata),
-			ExpectedVersion:    op.ExpectedVersion,
-			HasExpectedVersion: op.HasExpectedVersion,
-			GraphNodeID:        op.GraphNodeID,
+		if !owned {
+			prepared[i] = storage.TxOperation{
+				Type:               op.Type,
+				Collection:         op.Collection,
+				ID:                 op.ID,
+				Ordinal:            op.Ordinal,
+				Vector:             append([]float32(nil), op.Vector...),
+				Metadata:           cloneMetadata(op.Metadata),
+				ExpectedVersion:    op.ExpectedVersion,
+				HasExpectedVersion: op.HasExpectedVersion,
+				GraphNodeID:        op.GraphNodeID,
+			}
 		}
-
 		if op.Type != storage.TxOperationPut {
 			continue
 		}
 
 		if current := collection.Records[op.ID]; current != nil {
 			prepared[i].Ordinal = current.Ordinal
+			// Preserve identity before the epoch reserves IDs for new rows.
+			// Otherwise an update can encode a fresh ID in the WAL while
+			// publishing the old ID in memory, orphaning edges on recovery.
+			if !current.Deleted && prepared[i].GraphNodeID == 0 {
+				prepared[i].GraphNodeID = current.GraphNodeID
+			}
 			continue
 		}
 
@@ -5914,6 +5936,47 @@ func (e *Engine) CommitTxDurable(ctx context.Context, ops []storage.TxOperation)
 	var receipt storage.CommitReceipt
 	err := e.commitTx(ctx, ops, &receipt)
 	return receipt, err
+}
+
+type pendingPut struct {
+	frame, op int
+	node      uint64
+}
+
+// Only encode immutable record payloads concurrently. The commit goroutine
+// assigns every LSN and node ID in order and joins all workers before append.
+func encodePutFrames(ctx context.Context, frames []walRecord, ops []storage.TxOperation, puts []pendingPut) error {
+	workers := min(4, runtime.GOMAXPROCS(0), 1+len(puts)/2048)
+	errs := make([]error, workers)
+	var wg sync.WaitGroup
+	for worker := 0; worker < workers; worker++ {
+		batch := puts[worker*len(puts)/workers : (worker+1)*len(puts)/workers]
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for _, p := range batch {
+				if err := ctx.Err(); err != nil {
+					errs[worker] = err
+					return
+				}
+				op := &ops[p.op]
+				payload, err := encodeRecordPutPayloadBinary(recordPutPayload{Collection: op.Collection, ID: op.ID, Ordinal: op.Ordinal, Vector: op.Vector, Metadata: op.Metadata, GraphNodeID: p.node})
+				if err != nil {
+					errs[worker] = err
+					return
+				}
+				h := frames[p.frame].Header
+				frames[p.frame] = newFrame(recordTypeRecordPut, h.LSN, h.TxID, h.PrevLSN, payload)
+			}
+		}()
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
 }
 
 func (e *Engine) commitTx(ctx context.Context, ops []storage.TxOperation, receipt *storage.CommitReceipt) error {
@@ -5962,6 +6025,10 @@ func (e *Engine) commitTx(ctx context.Context, ops []storage.TxOperation, receip
 	nextID := e.state.NextGraphNodeID
 	numAllocated := uint64(0)
 
+	var puts []pendingPut
+	if len(ops) >= 4096 && runtime.GOMAXPROCS(0) > 1 && ops[0].Type == storage.TxOperationPut {
+		puts = make([]pendingPut, 0, len(ops))
+	}
 	var labelNodes map[recordKey]uint64
 	var labelPayloads map[int]graphVertexLabelPayload
 	for _, op := range ops {
@@ -6014,6 +6081,11 @@ func (e *Engine) commitTx(ctx context.Context, ops []storage.TxOperation, receip
 
 			if labelNodes != nil {
 				labelNodes[mapKey] = graphNodeID
+			}
+			if puts != nil {
+				puts = append(puts, pendingPut{frame: len(frames), op: i, node: graphNodeID})
+				frame.Header = walFrameHeader{LSN: lsn, TxID: txID, PrevLSN: prevLSN}
+				break
 			}
 			payload, err := encodeRecordPutPayloadBinary(recordPutPayload{
 				Collection:  op.Collection,
@@ -6072,6 +6144,13 @@ func (e *Engine) commitTx(ctx context.Context, ops []storage.TxOperation, receip
 		}
 		frames = append(frames, frame)
 		prevLSN = lsn
+	}
+
+	if len(puts) > 0 {
+		if err := encodePutFrames(ctx, frames, ops, puts); err != nil {
+			releaseWALFramePayloads(frames)
+			return err
+		}
 	}
 
 	// Pre-admission: reserve reverse directory capacity before any WAL bytes.
@@ -6857,6 +6936,12 @@ func (c *Collection) DurableFrontier() uint64 {
 
 // Get returns a persisted entry by ID.
 func (c *Collection) Get(ctx context.Context, id string) (*index.VectorEntry, error) {
+	return c.GetForMerge(ctx, id, nil)
+}
+
+// GetForMerge copies a current row except for fields the transaction is
+// about to overwrite. Keep the ordinal and version for normal CAS checks.
+func (c *Collection) GetForMerge(ctx context.Context, id string, updates map[string]interface{}) (*index.VectorEntry, error) {
 	_ = ctx
 	c.engine.mu.RLock()
 	defer c.engine.mu.RUnlock()
@@ -6870,6 +6955,19 @@ func (c *Collection) Get(ctx context.Context, id string) (*index.VectorEntry, er
 	record := persisted.Records[id]
 	if record == nil || record.Deleted {
 		return nil, fmt.Errorf("entry %s not found", id)
+	}
+	if updates != nil && record.Metadata != nil {
+		var retained map[string]interface{}
+		for k, v := range record.Metadata {
+			if _, replaced := updates[k]; replaced {
+				continue
+			}
+			if retained == nil {
+				retained = make(map[string]interface{})
+			}
+			retained[k] = cloneMetadataValue(v)
+		}
+		return &index.VectorEntry{ID: id, Ordinal: record.Ordinal, Version: record.Version, GraphNodeID: record.GraphNodeID, Vector: cloneVector(record.Vector), Metadata: retained}, nil
 	}
 	entry := cloneEntry(record)
 	entry.ID = id

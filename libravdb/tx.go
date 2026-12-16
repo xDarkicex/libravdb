@@ -184,8 +184,10 @@ func (c *txBackground) Value(key any) any {
 }
 
 type transaction struct {
-	background txBackground
-	vectorTail []float32
+	overlayOps     map[endpointKey][]int
+	overlayIndexed int
+	background     txBackground
+	vectorTail     []float32
 	// Lazily maintained only for epochs querying graph endpoints.
 	endpoints  map[endpointKey]bool
 	indexedOps int
@@ -458,6 +460,40 @@ func (tx *transaction) overlayRecord(collection, id string, rec Record) Record {
 	// on every point read. No storage calls are made while holding tx.mu.
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
+	return tx.overlayRecordLocked(collection, id, rec)
+}
+
+const overlayIndexThreshold = 64
+
+// Caller holds tx.mu.
+func (tx *transaction) overlayRecordLocked(collection, id string, rec Record) Record {
+	// Point reads during large upserts would otherwise rescan every earlier
+	// mutation. Index the append-only log lazily, preserving per-key order.
+	if len(tx.ops) >= overlayIndexThreshold {
+		if tx.overlayOps == nil {
+			tx.overlayOps = make(map[endpointKey][]int, len(tx.ops))
+		}
+		for i := tx.overlayIndexed; i < len(tx.ops); i++ {
+			op := &tx.ops[i]
+			key := endpointKey{op.collection, op.id}
+			tx.overlayOps[key] = append(tx.overlayOps[key], i)
+			if op.kind == txMutationRename && op.oldID != op.id {
+				old := endpointKey{op.collection, op.oldID}
+				tx.overlayOps[old] = append(tx.overlayOps[old], i)
+			}
+		}
+		tx.overlayIndexed = len(tx.ops)
+		for _, i := range tx.overlayOps[endpointKey{collection, id}] {
+			op := &tx.ops[i]
+			if op.kind == txMutationRename && op.oldID == id {
+				rec = Record{}
+			}
+			if op.id == id {
+				rec = op.applyRecord(rec)
+			}
+		}
+		return rec
+	}
 	for i := range tx.ops {
 		op := &tx.ops[i]
 		if op.collection != collection {
@@ -596,9 +632,14 @@ func (tx *transaction) stageUpdate(ctx context.Context, collection, id string, v
 	if err != nil {
 		return err
 	}
+	// validateNotNullConstraints already canonicalized the effective JSON
+	// values. Keep only supplied keys in the delta, so unrelated concurrent
+	// fields survive the commit-time merge.
 	preparedDelta := cloneMetadata(metadata)
-	if err := coll.validateJSONFields(preparedDelta); err != nil {
-		return err
+	if len(preparedDelta) > 0 {
+		if err := coll.reuseValidatedJSON(preparedDelta, merged, metadata); err != nil {
+			return err
+		}
 	}
 	if err := tx.append(txMutation{
 		kind:               txMutationUpdate,
@@ -898,7 +939,7 @@ func (tx *transaction) ListByMetadata(ctx context.Context, collection, field str
 			if current == nil {
 				continue
 			}
-			updated := cloneIndexEntry(current)
+			updated := cloneUpdateHeader(current, op)
 			if op.vector != nil {
 				updated.Vector = cloneVector(op.vector)
 			}
@@ -1052,6 +1093,8 @@ func (tx *transaction) Rollback(ctx context.Context) error {
 	}
 	tx.closed = true
 	tx.ops = nil
+	tx.overlayOps = nil
+	tx.overlayIndexed = 0
 	tx.vectorTail = nil
 	tx.endpoints = nil
 	tx.indexedOps = 0
@@ -1237,7 +1280,11 @@ func (db *Database) commitTxWithGraphReceipt(ctx context.Context, ops []txMutati
 		return err
 	}
 
-	preparedOps, err := engine.PrepareTx(ctx, state.storageOps())
+	prepare := engine.PrepareTx
+	if native, ok := engine.(*singlefile.Engine); ok {
+		prepare = native.PrepareOwnedTx
+	}
+	preparedOps, err := prepare(ctx, state.storageOps())
 	if err != nil {
 		return err
 	}
@@ -1717,7 +1764,7 @@ func (s *flatTxCollectionState) close() {
 	s.entries = nil
 }
 
-func (s *flatTxCollectionState) entry(ctx context.Context, collection *Collection, id string) (*flatTxEntry, error) {
+func (s *flatTxCollectionState) entry(ctx context.Context, collection *Collection, id string, updates map[string]interface{}) (*flatTxEntry, error) {
 	if slot, ok := s.lookup.GetString(id); ok {
 		return &s.entries[slot.row], nil
 	}
@@ -1727,7 +1774,13 @@ func (s *flatTxCollectionState) entry(ctx context.Context, collection *Collectio
 		store = collection.getShard(id).storage
 	}
 	var base *index.VectorEntry
-	entry, err := store.Get(ctx, id)
+	var entry *index.VectorEntry
+	var err error
+	if native, ok := store.(*singlefile.Collection); ok && len(updates) > 0 {
+		entry, err = native.GetForMerge(ctx, id, updates)
+	} else {
+		entry, err = store.Get(ctx, id)
+	}
 	if err != nil {
 		if !isNotFoundError(err) {
 			return nil, fmt.Errorf("load transaction record %s: %w", id, err)
@@ -1763,14 +1816,14 @@ func (s *flatTxCollectionState) sortEntries() {
 
 func (s *flatTxCollectionState) apply(ctx context.Context, collection *Collection, op txMutation) error {
 	if op.kind == txMutationRename {
-		oldEntry, err := s.entry(ctx, collection, op.oldID)
+		oldEntry, err := s.entry(ctx, collection, op.oldID, nil)
 		if err != nil {
 			return err
 		}
 		if oldEntry.current == nil {
 			return fmt.Errorf("%w: vector with ID %s not found", ErrTxValidation, op.oldID)
 		}
-		newEntry, err := s.entry(ctx, collection, op.id)
+		newEntry, err := s.entry(ctx, collection, op.id, nil)
 		if err != nil {
 			return err
 		}
@@ -1782,7 +1835,11 @@ func (s *flatTxCollectionState) apply(ctx context.Context, collection *Collectio
 		newEntry.current = replacement
 		return nil
 	}
-	entry, err := s.entry(ctx, collection, op.id)
+	var updates map[string]interface{}
+	if op.kind == txMutationUpdate {
+		updates = op.metadata
+	}
+	entry, err := s.entry(ctx, collection, op.id, updates)
 	if err != nil {
 		return err
 	}
@@ -1817,7 +1874,7 @@ func (s *flatTxCollectionState) apply(ctx context.Context, collection *Collectio
 			}
 			return fmt.Errorf("%w: vector with ID %s not found", ErrTxValidation, op.id)
 		}
-		updated := cloneIndexEntry(entry.current)
+		updated := cloneUpdateHeader(entry.current, op)
 		if op.vector != nil {
 			updated.Vector = cloneVector(op.vector)
 		}
@@ -1965,7 +2022,7 @@ func (s *txCommitState) apply(ctx context.Context, ops []txMutation) error {
 				}
 				return fmt.Errorf("%w: vector with ID %s not found", ErrTxValidation, op.id)
 			}
-			updated := cloneIndexEntry(current)
+			updated := cloneUpdateHeader(current, op)
 			if op.vector != nil {
 				updated.Vector = cloneVector(op.vector)
 			}
@@ -1988,7 +2045,15 @@ func (s *txCommitState) apply(ctx context.Context, ops []txMutation) error {
 }
 
 func (s *txCommitState) storageOps() []storage.TxOperation {
-	ops := make([]storage.TxOperation, 0)
+	count := 0
+	for _, state := range s.collections {
+		if state.flat != nil {
+			count += len(state.flat.entries)
+		} else {
+			count += len(state.touched)
+		}
+	}
+	ops := make([]storage.TxOperation, 0, count)
 	for collectionName, state := range s.collections {
 		if state.flat != nil {
 			state.flat.sortEntries()
@@ -2215,6 +2280,15 @@ func closeIndexes(indexes map[string]index.Index) {
 			_ = idx.Close()
 		}
 	}
+}
+
+// The update computes its own merged metadata. Copy only the retained vector.
+func cloneUpdateHeader(current *index.VectorEntry, op txMutation) *index.VectorEntry {
+	out := &index.VectorEntry{ID: current.ID, Ordinal: current.Ordinal, Version: current.Version}
+	if op.vector == nil {
+		out.Vector = cloneVector(current.Vector)
+	}
+	return out
 }
 
 func cloneIndexEntry(entry *index.VectorEntry) *index.VectorEntry {

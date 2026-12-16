@@ -930,7 +930,34 @@ func writeCollection(enc *util.BinaryEncoder, collection *persistedCollection) e
 
 func estimateStateSize(state *persistedState) int {
 	size := 1 + 8 + 8 + 4 + len(state.TombstonedGraphNodeIDs)*8 + 4 + len(state.CommitCatalog)*16 + 8 // version + IDs + tombstones + catalog + collection count
-	size += 12 + len(state.ChangeCommits)*32 + len(state.ChangeRows.Operations)*32
+	// Long record IDs and retained versions otherwise force repeated
+	// growth and copying of the entire snapshot buffer during commit.
+	size += 12 + len(state.ChangeCommits)*32 + len(state.ChangeRows.Operations)*18
+	for _, id := range state.ChangeRows.IDs {
+		size += len(id)
+	}
+	for _, name := range state.ChangeRows.Collections {
+		size += len(name)
+	}
+	for _, src := range state.ChangeRows.Sources {
+		if src != 0 {
+			size += 8
+		}
+	}
+	for _, dst := range state.ChangeRows.Targets {
+		if dst != 0 {
+			size += 8
+		}
+	}
+	for _, kind := range state.ChangeRows.Kinds {
+		if kind != 0 {
+			size++
+		}
+	}
+	for name := range state.EdgeKinds {
+		size += 6 + len(name)
+	}
+	size += len(state.SQLCatalogData) + 128
 	for name, collection := range state.Collections {
 		size += 4 + len(name)
 		size += estimateCollectionSize(collection)
@@ -948,6 +975,13 @@ func estimateCollectionSize(collection *persistedCollection) int {
 		size += 8 + 8 + 8 + 1 + 4 + 8 // version, createdLSN, updatedLSN, deleted, ordinal, graphNodeID
 		size += 4 + len(record.Vector)*4
 		size += util.EstimateMetadataSize(record.Metadata)
+	}
+	size += 4
+	for id, versions := range collection.HistoricalVersions {
+		size += 8 + len(id)
+		for _, v := range versions {
+			size += 24 + 4*len(v.Vector) + util.EstimateMetadataSize(v.Metadata)
+		}
 	}
 	return size
 }

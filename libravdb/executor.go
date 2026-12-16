@@ -3323,6 +3323,12 @@ func (c *Collection) conflictIDs(ctx context.Context, entries []VectorEntry) (ma
 func (tx *transaction) overlayConflictIDs(collection string, rows map[string]Record) {
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
+	if len(tx.ops) >= overlayIndexThreshold && len(rows) < len(tx.ops) {
+		for id, rec := range rows {
+			rows[id] = tx.overlayRecordLocked(collection, id, rec)
+		}
+		return
+	}
 	for i := range tx.ops {
 		op := &tx.ops[i]
 		if op.collection != collection {
@@ -3451,13 +3457,7 @@ func updatedConflictRow(current Record, vector []float32, metadata map[string]in
 	if vector != nil {
 		updated.Vector = cloneVector(vector)
 	}
-	updated.Metadata = cloneMetadata(current.Metadata)
-	if updated.Metadata == nil {
-		updated.Metadata = make(map[string]interface{})
-	}
-	for key, value := range metadata {
-		updated.Metadata[key] = value
-	}
+	updated.Metadata = metadata // applyConflictAssignments already built the full row.
 	return updated
 }
 
@@ -5471,7 +5471,15 @@ func (e *Executor) evaluateUpdateMetadata(plan *optimizer.PhysicalPlan, row *Sea
 }
 
 func mergeMetadata(base, updates map[string]interface{}) map[string]interface{} {
-	out := cloneMetadata(base)
+	var out map[string]interface{}
+	if base != nil {
+		out = make(map[string]interface{}, len(base))
+		for k, v := range base {
+			if _, replaced := updates[k]; !replaced {
+				out[k] = cloneMetadataValue(v)
+			}
+		}
+	}
 	for k, v := range updates {
 		if out == nil {
 			out = make(map[string]interface{})

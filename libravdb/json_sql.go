@@ -182,6 +182,15 @@ func decodeJSONText(data []byte) (interface{}, bool) {
 	if len(data) == 0 {
 		return nil, false
 	}
+	// The pooled decoder has a fixed 4096-node slab. Large documents
+	// can exceed it, so use the growable parser for those inputs.
+	if len(data) >= 4096 {
+		v := apexjson.Get(data)
+		if !v.Exists() {
+			return nil, false
+		}
+		return canonicalJSONValue(v)
+	}
 	decoder, err := getSQLJSONDecoder()
 	if err != nil {
 		return nil, false

@@ -58,6 +58,7 @@ type NamedScalar struct {
 type ParameterSet struct {
 	Positional []ScalarValue
 	Named      []NamedScalar
+	namedIndex map[uint64]int
 }
 
 // NewParameterSet converts the compatibility map used by the public Go API
@@ -88,9 +89,34 @@ func NewParameterSet(params map[string]interface{}) *ParameterSet {
 			p.Positional[ordinal-1] = ScalarFromInterface(value)
 			continue
 		}
-		p.Named = append(p.Named, NamedScalar{Name: append([]byte(nil), key...), Value: ScalarFromInterface(value)})
+		if p.Named == nil {
+			p.Named = make([]NamedScalar, 0, len(params))
+			if len(params) >= 32 {
+				p.namedIndex = make(map[uint64]int, len(params))
+			}
+		}
+		name := []byte(key)
+		if p.namedIndex != nil {
+			h := foldedParameterHash(name)
+			if _, exists := p.namedIndex[h]; !exists {
+				p.namedIndex[h] = len(p.Named)
+			}
+		}
+		p.Named = append(p.Named, NamedScalar{Name: name, Value: ScalarFromInterface(value)})
 	}
 	return p
+}
+
+// Match asciiEqualFold exactly. A hash collision falls back to the ordered scan.
+func foldedParameterHash(name []byte) uint64 {
+	h := uint64(14695981039346656037)
+	for _, b := range name {
+		if b >= 'A' && b <= 'Z' {
+			b += 'a' - 'A'
+		}
+		h = (h ^ uint64(b)) * 1099511628211
+	}
+	return h
 }
 
 // Lookup resolves a parser identifier by its source offsets. It recognizes
@@ -113,6 +139,11 @@ func (p *ParameterSet) Lookup(src []byte, start, end uint32) (ScalarValue, bool)
 	}
 	if marker != '@' && marker != '$' {
 		return ScalarValue{}, false
+	}
+	if p.namedIndex != nil {
+		if i, ok := p.namedIndex[foldedParameterHash(body)]; ok && i < len(p.Named) && asciiEqualFold(p.Named[i].Name, body) {
+			return p.Named[i].Value, true
+		}
 	}
 	for i := range p.Named {
 		if asciiEqualFold(p.Named[i].Name, body) {
