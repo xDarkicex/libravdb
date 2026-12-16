@@ -19,14 +19,18 @@ func denseGraph(n int) *packedGraph {
 func BenchmarkPackedDense(b *testing.B) {
 	g := denseGraph(512)
 	for b.Loop() {
-		g.walk(b.Context(), 0, 64, 0, 8, nil)
+		if _, err := g.walk(b.Context(), 0, 64, 0, 8, nil); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 func BenchmarkPackedDenseCold(b *testing.B) {
 	g := denseGraph(512)
 	for b.Loop() {
 		g.measured = false
-		g.walk(b.Context(), 0, 64, 0, 8, nil)
+		if _, err := g.walk(b.Context(), 0, 64, 0, 8, nil); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 func TestPackedReference(t *testing.T) {

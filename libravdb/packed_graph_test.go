@@ -29,8 +29,11 @@ func BenchmarkPackedJoin(b *testing.B) {
 	db := packedFixture(b)
 	for b.Loop() {
 		res, e := db.Query(b.Context(), packedQuery)
-		if e != nil || len(res.Results) != 2052 {
-			b.Fatal(e, len(res.Results))
+		if e != nil {
+			b.Fatal(e)
+		}
+		if len(res.Results) != 2052 {
+			b.Fatalf("got %d rows, want 2052", len(res.Results))
 		}
 	}
 }
