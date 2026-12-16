@@ -42,8 +42,16 @@ func detachPayload(enc *util.BinaryEncoder) encodedPayload {
 }
 
 func encodeStateBinary(state *persistedState) ([]byte, error) {
-	enc := util.AcquireBinaryEncoder(estimateStateSize(state))
+	return encodeStateSized(state, estimateStateSize(state))
+}
+
+func encodeStateSized(state *persistedState, size int) ([]byte, error) {
+	enc := util.AcquireBinaryEncoder(size)
 	defer util.ReleaseBinaryEncoder(enc)
+	return encodeStateInto(state, enc)
+}
+
+func encodeStateInto(state *persistedState, enc *util.BinaryEncoder) ([]byte, error) {
 	enc.AppendByte(snapshotCodecVersion)
 	enc.WriteUint64(state.NextCollectionID)
 	enc.WriteUint64(state.NextGraphNodeID)

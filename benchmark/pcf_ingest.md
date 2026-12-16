@@ -1,8 +1,47 @@
 # PCF ingestion on Apple Silicon
 
+## Durable epoch commit
+
+[Raw samples](pcf_commit.csv) cover four fresh/replay pairs per engine on the
+same M2 and PCF fixture with 1,024-row batches. After two Neo4j warmup pairs,
+the order was Neo4j, baseline, optimized, optimized, baseline, Neo4j, then
+Neo4j, optimized, baseline, baseline, optimized, Neo4j. Neo4j retained its
+constraints. Process RSS includes both phases and excludes the Neo4j server.
+
+| Median milliseconds | Fresh total | Fresh commit and close | Replay total | Replay commit and close |
+|---|---:|---:|---:|---:|
+| 560a92a | 1,639 | 380 | 1,434 | 344 |
+| Optimized | 1,596 | 338 | 1,225 | 124 |
+| Warm Neo4j | 2,208 | 350 | 1,649 | 10 |
+
+Native replay commit and close fell 64%. Neo4j still finished that phase
+faster. The phases include different amounts of client and server work.
+These measurements cover one workload. Small fresh differences may be noise.
+
+Separate diagnostic timers put baseline replay WAL sync at about 8 ms and
+record application at 193 ms. Skipping empty vector slots reduced application
+to about 11 ms in a diagnostic run. Allocation profiles also showed about
+56 MiB of metadata cloning and 46 MiB of WAL buffer growth. The optimized
+path transfers private epoch metadata for eligible B-tree writes and encodes
+directly into disjoint WAL spans. Sync, checksums and checkpoint policy remain
+in place. Reopening after abrupt process exit reproduced the earlier row and
+edge hashes. This check does not simulate power loss.
+
+Run `python benchmark/pcf_heap.py RUN_DIR --commit-only` with the same probe
+in each checkout. Two separate processes per build gave the following rounded
+Go heap deltas during epoch exit. These exclude mapped memory and Python.
+GC counts are observations for this interval only.
+
+| Phase | Allocated MB | Allocations | GC cycles |
+|---|---:|---:|---:|
+| Fresh baseline | 324.4 | 1,434k | 2 |
+| Fresh optimized | 128.8 | 543k | 1 |
+| Replay baseline | 199.1 | 1,081k | 1 |
+| Replay optimized | 46.6 | 114k | 0 |
+
 ## ApexJSON v2.1.0
 
-The [latest four fresh/replay pairs per engine](pcf_apex21.csv) used the
+The [four fresh/replay pairs per engine](pcf_apex21.csv) used the
 same alternating order, two Neo4j warmup pairs and 1,024-row batches as the
 previous run. Native median time was **26.6% lower on fresh ingestion and
 12.0% lower on replay** than warm Neo4j on this Apple M2. The change in native

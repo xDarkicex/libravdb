@@ -1,10 +1,12 @@
-"""Measure Go allocation counters for three PCF replays on macOS."""
+"""Measure Go allocation counters for PCF materialization or individual commits on macOS."""
 
+import argparse
 import json
 import shutil
 import subprocess
 import sys
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 # Only the temporary benchmark build exports these counters.
@@ -33,7 +35,7 @@ func StopHeapProbe() {
 """
 
 
-def run_probe(tmp, run):
+def run_probe(tmp, run, commit_only):
     repo = Path(__file__).resolve().parents[1]
     sdk = tmp / "libravdb"
     shutil.copytree(repo / "sdk/python/libravdb", sdk)
@@ -56,8 +58,23 @@ def run_probe(tmp, run):
     entries = {e["document_id"]: e for e in load_registry()["entries"]}
     store = Native(tmp / "probe.db")
     try:
-        measure(store, run, entries, 1024, "fresh")
         _lib.StartHeapProbe.restype = _lib.StopHeapProbe.restype = None
+        if commit_only:
+            begin = store.db.begin_epoch
+
+            @contextmanager
+            def instrumented_epoch():
+                with begin() as epoch:
+                    yield epoch
+                    _lib.StartHeapProbe()
+                _lib.StopHeapProbe()
+
+            store.db.begin_epoch = instrumented_epoch
+            for phase in ("fresh", "replay"):
+                measure(store, run, entries, 1024, phase)
+            return
+
+        measure(store, run, entries, 1024, "fresh")
         _lib.StartHeapProbe()
         for _ in range(3):
             measure(store, run, entries, 1024, "replay")
@@ -67,7 +84,12 @@ def run_probe(tmp, run):
 
 
 if __name__ == "__main__":
-    if sys.platform != "darwin" or len(sys.argv) != 2:
-        raise SystemExit("Usage on macOS: python pcf_heap.py RUN_DIRECTORY")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("run", type=Path)
+    parser.add_argument("--commit-only", action="store_true",
+                        help="measure epoch exit for one fresh pass and one replay")
+    args = parser.parse_args()
+    if sys.platform != "darwin":
+        parser.error("This probe builds a macOS shared library")
     with tempfile.TemporaryDirectory() as folder:
-        run_probe(Path(folder), Path(sys.argv[1]))
+        run_probe(Path(folder), args.run, args.commit_only)

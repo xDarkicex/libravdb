@@ -2578,6 +2578,10 @@ func (c *persistedCollection) storeVectorOffHeap(ordinal uint32, vector []float3
 	if len(vector) != c.Config.Dimension {
 		return nil, fmt.Errorf("vector dimension %d != collection dimension %d", len(vector), c.Config.Dimension)
 	}
+	// Metadata-only rows have no vector payload or slot to reclaim.
+	if c.Config.Dimension == 0 {
+		return nil, nil
+	}
 	if err := c.initVectorSFL(); err != nil {
 		return nil, err
 	}
@@ -2635,9 +2639,6 @@ func (c *persistedCollection) storeVectorOffHeap(ordinal uint32, vector []float3
 	}
 	c.vectorSlots[ordinal] = slot
 	c.vectorSlotSegments[ordinal] = uint32(segment)
-	if c.Config.Dimension == 0 {
-		return nil, nil
-	}
 	return unsafe.Slice((*float32)(unsafe.Pointer(&data[0])), c.Config.Dimension), nil
 }
 
@@ -3774,7 +3775,20 @@ func (e *Engine) checkpointLocked() error {
 			total, e.lastLSN.Load(), e.lastTxID.Load(), e.walAppliedOffset)
 	}
 	e.state.SQLCatalogData = e.catalogData
-	snapshot, err := encodeStateBinary(e.state)
+	// The synchronized WAL and its change feed have consumed the write
+	// image. Reuse the arena until the synchronous snapshot append finishes.
+	var snapshot []byte
+	var err error
+	estimated := estimateStateSize(e.state)
+	if e.walWriteArena != nil && estimated <= walWriteArenaSize {
+		var buf []byte
+		buf, _, err = e.allocateWALWriteBufferLocked(walWriteArenaSize)
+		if err == nil {
+			snapshot, err = encodeStateInto(e.state, &util.BinaryEncoder{Buf: buf})
+		}
+	} else {
+		snapshot, err = encodeStateSized(e.state, estimated)
+	}
 	if err != nil {
 		return fmt.Errorf("marshal snapshot: %w", err)
 	}
@@ -4679,7 +4693,13 @@ func (e *Engine) appendChunkHeaderPayloadLocked(kind uint16, headerPart, payload
 	return uint64(offset), nil
 }
 
-func (e *Engine) appendTransactionLocked(records []walRecord) (lsn uint64, retErr error) {
+func (e *Engine) appendTransactionLocked(records []walRecord) (uint64, error) {
+	return e.appendTransactionBufferLocked(records, nil, nil, nil)
+}
+
+// buf, when provided, is a reservation in the engine's write arena. Put
+// workers have already filled their payloads at their final offsets.
+func (e *Engine) appendTransactionBufferLocked(records []walRecord, buf []byte, ops []storage.TxOperation, puts []pendingPut) (lsn uint64, retErr error) {
 	defer releaseWALFramePayloads(records)
 	offset, err := e.file.Seek(0, io.SeekEnd)
 	if err != nil {
@@ -4691,9 +4711,12 @@ func (e *Engine) appendTransactionLocked(records []walRecord) (lsn uint64, retEr
 		totalSize += 16 + 40 + len(record.Payload)
 	}
 
-	buf, temporaryArena, err := e.allocateWALWriteBufferLocked(totalSize)
-	if err != nil {
-		return 0, err
+	var temporaryArena *memory.Arena
+	if totalSize > cap(buf) {
+		buf, temporaryArena, err = e.allocateWALWriteBufferLocked(totalSize)
+		if err != nil {
+			return 0, err
+		}
 	}
 	walWriteComplete := false
 	walWriteBytes := 0
@@ -4765,7 +4788,7 @@ func (e *Engine) appendTransactionLocked(records []walRecord) (lsn uint64, retEr
 	}
 	walWriteComplete = true
 	walWriteBytes = n
-	if err := e.stageChanges(records); err != nil {
+	if err := e.stageChanges(records, ops, puts); err != nil {
 		e.disableWrites()
 		return written, err
 	}
@@ -5923,7 +5946,7 @@ func (e *Engine) prepareTx(ctx context.Context, ops []storage.TxOperation, owned
 // It preserves the legacy error-only API; callers that need the exact durable
 // boundary should use CommitTxDurable.
 func (e *Engine) CommitTx(ctx context.Context, ops []storage.TxOperation) error {
-	return e.commitTx(ctx, ops, nil)
+	return e.commitTx(ctx, ops, nil, false)
 }
 
 // CommitTxDurable durably appends a single atomic transaction and returns the
@@ -5931,20 +5954,78 @@ func (e *Engine) CommitTx(ctx context.Context, ops []storage.TxOperation) error 
 // reached stable storage.
 func (e *Engine) CommitTxDurable(ctx context.Context, ops []storage.TxOperation) (storage.CommitReceipt, error) {
 	var receipt storage.CommitReceipt
-	err := e.commitTx(ctx, ops, &receipt)
+	err := e.commitTx(ctx, ops, &receipt, false)
+	return receipt, err
+}
+
+// CommitOwnedTxDurable takes exclusive ownership of all put metadata,
+// including nested values. Callers must never mutate it, even on error.
+// Vectors still move to storage-owned off-heap memory.
+func (e *Engine) CommitOwnedTxDurable(ctx context.Context, ops []storage.TxOperation) (storage.CommitReceipt, error) {
+	var receipt storage.CommitReceipt
+	err := e.commitTx(ctx, ops, &receipt, true)
 	return receipt, err
 }
 
 type pendingPut struct {
 	metadata  map[string]interface{}
 	frame, op int
+	size      int
 	node      uint64
 }
 
-// Workers encode records and copy metadata privately. The commit goroutine
-// assigns every LSN and node ID in order and joins all workers before append.
-func encodePutFrames(ctx context.Context, frames []walRecord, ops []storage.TxOperation, puts []pendingPut) error {
-	workers := min(4, runtime.GOMAXPROCS(0), 1+len(puts)/2048)
+// reservePutSpans lays out disjoint, capacity-limited payloads in the
+// existing WAL arena. Larger transactions retain the temporary arena path.
+// The caller holds e.mu through encoding, write and change-feed staging.
+func (e *Engine) reservePutSpans(frames []walRecord, ops []storage.TxOperation, puts []pendingPut) ([]byte, error) {
+	buf, _, err := e.allocateWALWriteBufferLocked(walWriteArenaSize)
+	if err != nil {
+		return nil, err
+	}
+	// Estimate nested values in parallel, then assign offsets in log order.
+	workers := putWorkers(len(puts))
+	var wg sync.WaitGroup
+	for i := range workers {
+		batch := puts[i*len(puts)/workers : (i+1)*len(puts)/workers]
+		wg.Go(func() {
+			for j := range batch {
+				p := &batch[j]
+				op := &ops[p.op]
+				p.size = estimateRecordPutPayloadSize(recordPutPayload{Collection: op.Collection, ID: op.ID, Vector: op.Vector, Metadata: op.Metadata})
+			}
+		})
+	}
+	wg.Wait()
+	offset, next := 0, 0
+	for i := range frames {
+		if next == len(puts) {
+			break
+		}
+		offset += 56 // chunk and frame headers
+		if i != puts[next].frame {
+			offset += len(frames[i].Payload)
+			continue
+		}
+		n := puts[next].size
+		if n <= 0 || offset > cap(buf)-n {
+			for _, p := range puts[:next] {
+				frames[p.frame].Payload = nil
+			}
+			return nil, nil
+		}
+		frames[i].Payload = buf[offset : offset : offset+n]
+		offset += n
+		next++
+	}
+	return buf, nil
+}
+
+func putWorkers(count int) int { return min(4, runtime.GOMAXPROCS(0), 1+count/2048) }
+
+// Workers encode into disjoint spans. The commit goroutine assigns every
+// LSN and node ID in order and joins all workers before append.
+func encodePutFrames(ctx context.Context, frames []walRecord, ops []storage.TxOperation, puts []pendingPut, owned bool) error {
+	workers := putWorkers(len(puts))
 	errs := make([]error, workers)
 	var wg sync.WaitGroup
 	for worker := 0; worker < workers; worker++ {
@@ -5952,8 +6033,8 @@ func encodePutFrames(ctx context.Context, frames []walRecord, ops []storage.TxOp
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			// Frames retain disjoint spans of worker-local blocks until WAL append.
-			// Never return these shared buffers to the per-record encoder pool.
+			// If the batch exceeds the write arena, use worker-local blocks.
+			// Neither kind of shared buffer belongs in the per-record pool.
 			var enc util.BinaryEncoder
 			for j := range batch {
 				p := &batch[j]
@@ -5962,7 +6043,9 @@ func encodePutFrames(ctx context.Context, frames []walRecord, ops []storage.TxOp
 					return
 				}
 				op := &ops[p.op]
-				if cap(enc.Buf) < 256 {
+				if span := frames[p.frame].Payload; span != nil {
+					enc.Buf = span
+				} else if cap(enc.Buf) < 256 {
 					enc.Buf = make([]byte, 0, 64<<10)
 				}
 				err := writeRecordPut(&enc, recordPutPayload{Collection: op.Collection, ID: op.ID, Ordinal: op.Ordinal, Vector: op.Vector, Metadata: op.Metadata, GraphNodeID: p.node})
@@ -5971,7 +6054,9 @@ func encodePutFrames(ctx context.Context, frames []walRecord, ops []storage.TxOp
 					return
 				}
 				// Prepare an isolated copy for publication after durable sync.
-				p.metadata = cloneMetadata(op.Metadata)
+				if !owned {
+					p.metadata = cloneMetadata(op.Metadata)
+				}
 				n := len(enc.Buf)
 				payload := encodedPayload{bytes: enc.Buf[:n:n]}
 				enc.Buf = enc.Buf[n:n]
@@ -5989,7 +6074,7 @@ func encodePutFrames(ctx context.Context, frames []walRecord, ops []storage.TxOp
 	return ctx.Err()
 }
 
-func (e *Engine) commitTx(ctx context.Context, ops []storage.TxOperation, receipt *storage.CommitReceipt) error {
+func (e *Engine) commitTx(ctx context.Context, ops []storage.TxOperation, receipt *storage.CommitReceipt, owned bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -6156,8 +6241,14 @@ func (e *Engine) commitTx(ctx context.Context, ops []storage.TxOperation, receip
 		prevLSN = lsn
 	}
 
+	var reserved []byte
 	if len(puts) > 0 {
-		if err := encodePutFrames(ctx, frames, ops, puts); err != nil {
+		reserved, err = e.reservePutSpans(frames, ops, puts)
+		if err != nil {
+			releaseWALFramePayloads(frames)
+			return err
+		}
+		if err := encodePutFrames(ctx, frames, ops, puts, owned); err != nil {
 			releaseWALFramePayloads(frames)
 			return err
 		}
@@ -6169,6 +6260,7 @@ func (e *Engine) commitTx(ctx context.Context, ops []storage.TxOperation, receip
 		var rerr error
 		reservedPtrs, rerr = e.reverseDir.reserve(int(numAllocated))
 		if rerr != nil {
+			releaseWALFramePayloads(frames)
 			return rerr
 		}
 	}
@@ -6179,10 +6271,28 @@ func (e *Engine) commitTx(ctx context.Context, ops []storage.TxOperation, receip
 	// Test-only failpoint: if set, return an error after building frames
 	// but before writing the commit marker. Used by epoch atomicity tests.
 	if testCommitFailpoint != nil {
+		releaseWALFramePayloads(frames)
 		return testCommitFailpoint()
 	}
 
-	written, err := e.appendTransactionLocked(frames)
+	// The estimator can overcount truncated strings. If any offset
+	// changed, detach all put payloads before reusing the write arena.
+	if reserved != nil {
+		for _, p := range puts {
+			if len(frames[p.frame].Payload) != p.size {
+				for _, p := range puts {
+					frames[p.frame].Payload = bytes.Clone(frames[p.frame].Payload)
+				}
+				reserved = nil
+				break
+			}
+		}
+	}
+	var feedPuts []pendingPut
+	if owned {
+		feedPuts = puts
+	}
+	written, err := e.appendTransactionBufferLocked(frames, reserved, ops, feedPuts)
 	if err != nil {
 		if isAmbiguousWriteError(err) {
 			e.disableWrites()
@@ -6240,7 +6350,9 @@ func (e *Engine) commitTx(ctx context.Context, ops []storage.TxOperation, receip
 		switch op.Type {
 		case storage.TxOperationPut:
 			var metadata map[string]interface{}
-			if puts != nil {
+			if owned {
+				metadata = op.Metadata
+			} else if puts != nil {
 				// Pending puts follow the same order as put operations in the log.
 				metadata = puts[putIndex].metadata
 				putIndex++

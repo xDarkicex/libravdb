@@ -167,6 +167,15 @@ func (op txMutation) updatedMetadata(base map[string]interface{}) map[string]int
 	return mergeMetadata(base, op.metadata)
 }
 
+// Overlay records can escape through reads. Copy the staged fields here
+// so a retained result can never mutate a later committed version.
+func (op txMutation) readMetadata(base map[string]interface{}) map[string]interface{} {
+	if !op.replaceMetadata {
+		op.metadata = cloneMetadata(op.metadata)
+	}
+	return op.updatedMetadata(base)
+}
+
 type endpointKey struct{ collection, id string }
 
 // A transaction can reuse its own immutable Background wrapper. Contexts
@@ -553,7 +562,7 @@ func (op *txMutation) applyRecord(rec Record) Record {
 		if op.vector != nil {
 			rec.Vector = cloneVector(op.vector)
 		}
-		rec.Metadata = op.updatedMetadata(rec.Metadata)
+		rec.Metadata = op.readMetadata(rec.Metadata)
 	}
 	return rec
 }
@@ -602,7 +611,7 @@ func (tx *transaction) visibleRecords(ctx context.Context, collection string) ([
 			if op.vector != nil {
 				current.Vector = cloneVector(op.vector)
 			}
-			current.Metadata = op.updatedMetadata(current.Metadata)
+			current.Metadata = op.readMetadata(current.Metadata)
 			byID[op.id] = current
 		case txMutationRename:
 			delete(byID, op.oldID)
@@ -992,8 +1001,8 @@ func (tx *transaction) ListByMetadata(ctx context.Context, collection, field str
 		entry := working[id]
 		records = append(records, Record{
 			ID:       entry.ID,
-			Vector:   entry.Vector,   // Iterate/cloneEntry already cloned
-			Metadata: entry.Metadata, // Iterate/cloneEntry already cloned
+			Vector:   entry.Vector,                  // Iterate/cloneEntry already cloned
+			Metadata: cloneMetadata(entry.Metadata), // Working entries can also reference staged writes.
 			Version:  entry.Version,
 		})
 	}
@@ -1158,7 +1167,7 @@ func (tx *transaction) StagedOps() []storage.TxOperation {
 				Collection:         op.collection,
 				ID:                 op.id,
 				Vector:             op.vector,
-				Metadata:           op.metadata,
+				Metadata:           cloneMetadata(op.metadata),
 				HasExpectedVersion: op.hasExpectedVersion,
 				ExpectedVersion:    op.expectedVersion,
 			})
@@ -1171,7 +1180,7 @@ func (tx *transaction) StagedOps() []storage.TxOperation {
 		case txMutationRename:
 			out = append(out,
 				storage.TxOperation{Type: storage.TxOperationDelete, Collection: op.collection, ID: op.oldID},
-				storage.TxOperation{Type: storage.TxOperationPut, Collection: op.collection, ID: op.id, Vector: op.vector, Metadata: op.metadata, GraphNodeID: op.graphNodeID},
+				storage.TxOperation{Type: storage.TxOperationPut, Collection: op.collection, ID: op.id, Vector: op.vector, Metadata: cloneMetadata(op.metadata), GraphNodeID: op.graphNodeID},
 			)
 		}
 	}
@@ -1383,7 +1392,22 @@ func (db *Database) commitTxWithGraphReceipt(ctx context.Context, ops []txMutati
 	var commitLSN uint64
 	needExactLSN := receipt != nil || innerGraphApplyFn != nil || graphApplyFn != nil
 	if durableEngine, ok := engine.(storage.DurableTransactionalEngine); ok && needExactLSN {
-		durableReceipt, err := durableEngine.CommitTxDurable(ctx, combinedOps)
+		commit := durableEngine.CommitTxDurable
+		// Epoch writes own their staged metadata. The native B-tree consumes
+		// only IDs and fixed-width values. Other indexes may retain entries.
+		if native, ok := engine.(*singlefile.Engine); ok && reserveGraphOps != nil && len(initialGraphOps) == 0 {
+			transfer := true
+			for _, name := range names {
+				if collections[name].config.IndexType != BTree || !deltaCollections[name] {
+					transfer = false
+					break
+				}
+			}
+			if transfer {
+				commit = native.CommitOwnedTxDurable
+			}
+		}
+		durableReceipt, err := commit(ctx, combinedOps)
 		if err != nil {
 			if receipt != nil && durableReceipt.CommitLSN != 0 {
 				receipt.CommitLSN = durableReceipt.CommitLSN
@@ -1529,7 +1553,8 @@ func (c *Collection) unlockForTransaction() {
 // owning physical shard before constructing transaction state. Public
 // callers continue to stage operations against the logical collection.
 func (db *Database) routeTxMutations(ops []txMutation) ([]txMutation, error) {
-	routed := append([]txMutation(nil), ops...)
+	routed := ops
+	copied := false
 	for i := range routed {
 		collection, err := db.GetCollection(routed[i].collection)
 		if err != nil {
@@ -1548,6 +1573,10 @@ func (db *Database) routeTxMutations(ops []txMutation) ([]txMutation, error) {
 		shardIndex := shardForID(routed[i].id)
 		if shardIndex < 0 || shardIndex >= len(collection.shards) {
 			return nil, fmt.Errorf("%w: shard %d unavailable for collection %s", ErrTxValidation, shardIndex, routed[i].collection)
+		}
+		if !copied {
+			routed = append([]txMutation(nil), ops...)
+			copied = true
 		}
 		routed[i].collection = collection.shards[shardIndex].name
 	}
@@ -1601,7 +1630,7 @@ func (state *txCollectionState) indexDeltaEntries() ([]*index.VectorEntry, []str
 	}
 	state.flat.sortEntries()
 	puts := make([]*index.VectorEntry, 0, len(state.flat.entries))
-	deletes := make([]string, 0, len(state.flat.entries))
+	var deletes []string
 	for i := range state.flat.entries {
 		entry := &state.flat.entries[i]
 		switch {
@@ -1634,7 +1663,7 @@ func (state *txCollectionState) workingIndexDeltaEntries() ([]*index.VectorEntry
 }
 
 func (db *Database) txCollections(ops []txMutation) (map[string]*Collection, []string, error) {
-	namesSet := make(map[string]struct{}, len(ops))
+	namesSet := make(map[string]struct{})
 	for _, op := range ops {
 		namesSet[op.collection] = struct{}{}
 	}
@@ -1908,7 +1937,13 @@ func (s *flatTxCollectionState) apply(ctx context.Context, collection *Collectio
 		if op.vector != nil {
 			updated.Vector = cloneVector(op.vector)
 		}
-		updated.Metadata = op.updatedMetadata(entry.current.Metadata)
+		// GetForMerge omits all replaced fields. A full-row update can
+		// use the private staged delta directly, without another map.
+		if len(entry.current.Metadata) == 0 && len(op.metadata) > 0 {
+			updated.Metadata = op.metadata
+		} else {
+			updated.Metadata = op.updatedMetadata(entry.current.Metadata)
+		}
 		entry.current = updated
 	case txMutationDelete:
 		if entry.current == nil {

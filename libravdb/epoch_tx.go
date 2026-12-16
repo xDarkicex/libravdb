@@ -853,7 +853,7 @@ func (e *EpochTx) listRecords(ctx context.Context, collection string, charge fun
 				if op.vector != nil {
 					current.Vector = cloneVector(op.vector)
 				}
-				current.Metadata = op.updatedMetadata(current.Metadata)
+				current.Metadata = op.readMetadata(current.Metadata)
 				byID[op.id] = current
 			}
 		case txMutationInsert, txMutationUpsert:
