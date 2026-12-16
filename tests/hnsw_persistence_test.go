@@ -57,6 +57,7 @@ func TestHNSWPersistence(t *testing.T) {
 	metadataBefore := index.GetPersistenceMetadata()
 	if metadataBefore == nil {
 		t.Fatal("Expected metadata before saving")
+		return
 	}
 
 	t.Logf("Index before save: %d nodes, dimension %d", metadataBefore.NodeCount, metadataBefore.Dimension)
@@ -92,6 +93,7 @@ func TestHNSWPersistence(t *testing.T) {
 		}
 		t.Logf("Search returned %d results", len(testResults))
 		t.Fatal("Expected metadata after loading")
+		return
 	}
 
 	t.Logf("Index after load: %d nodes, dimension %d", metadataAfter.NodeCount, metadataAfter.Dimension)
