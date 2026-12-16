@@ -41,7 +41,8 @@ func decodeChangeRecord(frame walRecord) (changeMutation, error) {
 	if err != nil {
 		return m, err
 	}
-	if version < 1 || version > codecVersion {
+	repeat := version == repeatPutVersion && frame.Header.RecordType == recordTypeRecordPut
+	if !repeat && (version < 1 || version > codecVersion) {
 		return m, fmt.Errorf("unsupported change payload %d", version)
 	}
 	collection, err := readOwnedString(dec)

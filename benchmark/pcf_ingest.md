@@ -1,5 +1,47 @@
 # PCF ingestion on Apple Silicon
 
+## Compact WAL for repeated metadata
+
+[Raw timings](pcf_repeat.csv) cover four fresh/replay pairs per build on
+the same M2 and PCF fixture, with 1,024-row batches, alternating order
+and two Neo4j warmup pairs. Values are medians in milliseconds. Rows plus
+close is computed per run before taking the median.
+
+| Build | Fresh total | Fresh close | Replay rows | Replay close | Replay rows plus close | Replay total |
+|---|---:|---:|---:|---:|---:|---:|
+| 5f93ec3 | 1,539.1 | 324.4 | 466.2 | 104.1 | 573.6 | 1,194.9 |
+| Compact WAL | 1,522.1 | 324.8 | 461.2 | 78.5 | 549.0 | 1,178.0 |
+| Warm Neo4j | 2,155.7 | 331.9 | 910.1 | 8.5 | 920.3 | 1,601.6 |
+
+Replay commit and close fell 24.6%. Neo4j consumes MERGE results
+before commit and still leads on close. The replay transaction wrote
+7,420,695 WAL bytes versus 29,006,885 at 5f93ec3 (74.4% less), measured
+at the append boundary with separate diagnostic builds. This excludes
+checkpoints and schema work. In one instrumented compact commit, frame
+construction, comparison and layout took 15.2 ms together, encoding
+0.6 ms, append 2.2 ms and sync 8.4 ms. These are single observations.
+
+### Recovery and compatibility
+
+Single-file B-tree epochs can encode an unchanged metadata row as a v4
+record put. The reference identifies its collection, ID, ordinal, graph
+node, base version and base update LSN. Each update still has a separate
+frame and LSN. Readers apply the usual history, version, index and feed
+operations. A wrong or missing base fails recovery. Older readers cannot
+replay these frames. Upgrade all processes sharing a database before
+using the new writer. Full puts and snapshots keep their existing formats.
+
+Workers compare exact values while the commit thread assigns LSNs and
+builds frames under the same refreshed write lock. Changed rows, vector
+rows, unsupported values and batches with ambiguous key ordering use
+full puts. No sync or checksum is skipped.
+
+Two separate commit-only probes measured 46.8 MB of Go heap allocation
+on replay, up from 46.2 MB. Both builds allocated about 38.7k objects
+and ran zero GC cycles in that interval. Compact commit samples ranged
+from 74 to 108 ms. Abrupt process exit and reopen reproduced the earlier
+row and relationship hashes. This check does not simulate power loss.
+
 ## Replay commit profile
 
 [Four fresh/replay pairs per engine](pcf_replay.csv) used the same M2,

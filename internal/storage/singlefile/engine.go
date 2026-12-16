@@ -2299,7 +2299,7 @@ func (e *Engine) applyCommittedFrames(
 			}
 			e.applyEdgeKindCreate(payload.Name, payload.Kind, payload.Undirected)
 		case recordTypeRecordPut:
-			payload, err := decodeRecordPutPayloadBinary(record.Payload)
+			payload, err := e.replayPut(record.Payload)
 			if err != nil {
 				return err
 			}
@@ -5968,6 +5968,7 @@ func (e *Engine) CommitOwnedTxDurable(ctx context.Context, ops []storage.TxOpera
 }
 
 type pendingPut struct {
+	repeat    *recordValue
 	metadata  map[string]interface{}
 	frame, op int
 	size      int
@@ -5991,6 +5992,10 @@ func (e *Engine) reservePutSpans(frames []walRecord, ops []storage.TxOperation, 
 			for j := range batch {
 				p := &batch[j]
 				op := &ops[p.op]
+				if p.repeat != nil {
+					p.size = repeatPutSize(op)
+					continue
+				}
 				p.size = estimateRecordPutPayloadSize(recordPutPayload{Collection: op.Collection, ID: op.ID, Vector: op.Vector, Metadata: op.Metadata})
 			}
 		})
@@ -6048,10 +6053,14 @@ func encodePutFrames(ctx context.Context, frames []walRecord, ops []storage.TxOp
 				} else if cap(enc.Buf) < 256 {
 					enc.Buf = make([]byte, 0, 64<<10)
 				}
-				err := writeRecordPut(&enc, recordPutPayload{Collection: op.Collection, ID: op.ID, Ordinal: op.Ordinal, Vector: op.Vector, Metadata: op.Metadata, GraphNodeID: p.node})
-				if err != nil {
-					errs[worker] = err
-					return
+				if p.repeat != nil {
+					writeRepeatPut(&enc, op, p.repeat)
+				} else {
+					err := writeRecordPut(&enc, recordPutPayload{Collection: op.Collection, ID: op.ID, Ordinal: op.Ordinal, Vector: op.Vector, Metadata: op.Metadata, GraphNodeID: p.node})
+					if err != nil {
+						errs[worker] = err
+						return
+					}
 				}
 				// Prepare an isolated copy for publication after durable sync.
 				if !owned {
@@ -6124,6 +6133,15 @@ func (e *Engine) commitTx(ctx context.Context, ops []storage.TxOperation, receip
 	if len(ops) >= 4096 && runtime.GOMAXPROCS(0) > 1 && ops[0].Type == storage.TxOperationPut {
 		puts = make([]pendingPut, 0, len(ops))
 	}
+	var compare sync.WaitGroup
+	var refs []*recordValue
+	serialPrefix := 0
+	if owned && puts == nil {
+		serialPrefix = sortedPutPrefix(ops)
+	} else if owned {
+		refs = e.comparePuts(ops, &compare)
+		defer compare.Wait()
+	}
 	var labelNodes map[recordKey]uint64
 	var labelPayloads map[int]graphVertexLabelPayload
 	for _, op := range ops {
@@ -6180,6 +6198,14 @@ func (e *Engine) commitTx(ctx context.Context, ops []storage.TxOperation, receip
 				puts = append(puts, pendingPut{frame: len(frames), op: i, node: graphNodeID})
 				frame.Header = walFrameHeader{LSN: lsn, TxID: txID, PrevLSN: prevLSN}
 				break
+			}
+			if i < serialPrefix {
+				if base := e.repeatBase(&op); base != nil {
+					enc := util.AcquireBinaryEncoder(repeatPutSize(&op))
+					writeRepeatPut(enc, &op, base)
+					frame = newFrame(recordTypeRecordPut, lsn, txID, prevLSN, detachPayload(enc))
+					break
+				}
 			}
 			payload, err := encodeRecordPutPayloadBinary(recordPutPayload{
 				Collection:  op.Collection,
@@ -6242,6 +6268,10 @@ func (e *Engine) commitTx(ctx context.Context, ops []storage.TxOperation, receip
 
 	var reserved []byte
 	if len(puts) > 0 {
+		compare.Wait()
+		for i, ref := range refs {
+			puts[i].repeat = ref
+		}
 		reserved, err = e.reservePutSpans(frames, ops, puts)
 		if err != nil {
 			releaseWALFramePayloads(frames)
