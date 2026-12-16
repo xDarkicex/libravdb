@@ -72,6 +72,7 @@ func TestSQLExecutionE2E(t *testing.T) {
 
 	if results == nil {
 		t.Fatalf("Expected results, got nil")
+		return
 	}
 
 	if len(results.Results) != 1 {

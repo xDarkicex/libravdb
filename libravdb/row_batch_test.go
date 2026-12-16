@@ -210,6 +210,7 @@ func TestUpsertRowsJSONPartialReplayAcrossBlocks(t *testing.T) {
 	flat := bulkMetadataUpdates(col, "items", ops)
 	if flat == nil {
 		t.Fatal("unique update batch missed bulk path")
+		return
 	}
 	state := txCommitState{collections: map[string]*txCollectionState{"items": {collection: col, flat: flat}}}
 	if err := state.validateCAS(); err != nil {

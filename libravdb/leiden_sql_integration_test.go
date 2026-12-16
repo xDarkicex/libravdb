@@ -76,6 +76,7 @@ func TestComputeLeiden_SQL_BasicExecution(t *testing.T) {
 
 	if results == nil {
 		t.Fatal("results must not be nil")
+		return
 	}
 	if len(results.Results) == 0 {
 		t.Fatal("expected at least one result row")
