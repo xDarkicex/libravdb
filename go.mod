@@ -7,7 +7,7 @@ require (
 	github.com/leanovate/gopter v0.2.11
 	github.com/mmcloughlin/avo v0.6.0
 	github.com/prometheus/client_golang v1.17.0
-	github.com/xDarkicex/apexJSON/v2 v2.0.4
+	github.com/xDarkicex/apexJSON/v2 v2.1.0
 	github.com/xDarkicex/lexer v0.1.17
 	github.com/xDarkicex/memory v1.2.9
 	go.uber.org/goleak v1.3.0
