@@ -321,7 +321,8 @@ func (db *Database) collectCypherMatchBindingsFromRows(ctx context.Context, src 
 			if traverseErr != nil {
 				return nil, traverseErr
 			}
-			for _, state := range states {
+			for _, terminal := range states {
+				state := terminal.unpack()
 				binding := cypherMatchBinding{base: input, vertices: map[string]Record{}, nodes: map[string]uint64{}, edges: map[string]cypherEdgeBinding{}}
 				db.addCypherVertexBinding(src, doc, &binding, first, source, sourceNode)
 				for vertexIndex := 1; vertexIndex < len(vertices); vertexIndex++ {

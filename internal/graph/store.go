@@ -8,6 +8,7 @@ import (
 	"math/rand"
 	"runtime"
 	"slices"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -493,54 +494,7 @@ func (g *graphStore) InboundNeighborsAtLSN(nodeID uint64, snapshotLSN uint64) ([
 }
 
 func (g *graphStore) InboundNeighborsAtLSNWithProperties(nodeID uint64, snapshotLSN uint64) ([]EdgeView, error) {
-	if g == nil {
-		return nil, ErrGraphClosed
-	}
-	g.lifecycleMu.RLock()
-	defer g.lifecycleMu.RUnlock()
-	if !g.graphAvailableUnlocked() {
-		return nil, ErrGraphClosed
-	}
-	liveEdges, err := g.liveOrientedNeighbors(nodeID, true)
-	if err != nil {
-		return nil, err
-	}
-	g.temporalMu.Lock()
-	defer g.temporalMu.Unlock()
-	seen := make(map[edgeTemporalKey]bool)
-	var result []EdgeView
-	for _, oriented := range liveEdges {
-		key := oriented.key
-		state, ok := g.temporalEdges[key]
-		if !ok {
-			result = append(result, oriented.view)
-			seen[key] = true
-			continue
-		}
-		if version, visible := visibleEdgeVersion(state, snapshotLSN); visible {
-			view := oriented.view
-			view.Edge.Weight = version.Weight
-			view.Properties = append([]byte(nil), version.Properties...)
-			result = append(result, view)
-			seen[key] = true
-		}
-	}
-	for key, state := range g.temporalEdges {
-		if seen[key] || (key.Tgt != nodeID && (!g.isUndirectedKind(key.Kind) || key.Src != nodeID)) {
-			continue
-		}
-		v, visible := visibleEdgeVersion(state, snapshotLSN)
-		if !visible {
-			continue
-		}
-		target := key.Src
-		if key.Tgt != nodeID {
-			target = key.Tgt
-		}
-		e := Edge{Target: target, Weight: v.Weight, Stamp: uint32(key.Kind) << 24}
-		result = append(result, EdgeView{Edge: e, Properties: append([]byte(nil), v.Properties...)})
-	}
-	return result, nil
+	return g.orientedAtLSN(nodeID, snapshotLSN, true)
 }
 
 // InboundNeighborsOverlay is the inbound counterpart of NeighborsOverlay.
@@ -705,6 +659,10 @@ type graphStore struct {
 	// and graph queries.
 	temporalMu    sync.Mutex
 	temporalEdges map[edgeTemporalKey]*edgeTemporalState
+	temporalHeads temporalAdjacency
+	temporalHubs  map[uint64]*temporalHub
+	centrality    temporalCentrality
+	degreeLayout  degreeShape
 
 	// collectionName is the owning collection for WAL frame identity.
 	collectionName string
@@ -730,7 +688,9 @@ type edgeTemporalVersion struct {
 
 // edgeTemporalState holds the ordered version chain for one edge identity.
 type edgeTemporalState struct {
-	Versions []edgeTemporalVersion // ascending BeginLSN, non-overlapping
+	key              edgeTemporalKey
+	nextSrc, nextTgt *edgeTemporalState
+	Versions         []edgeTemporalVersion // ascending BeginLSN, non-overlapping
 }
 
 func normalizeScratchPoolSizes(cfg GraphConfig) GraphConfig {
@@ -1356,6 +1316,107 @@ func (g *graphStore) hasUndirectedKinds() bool {
 
 // ── Temporal edge visibility ──────────────────────────────────────────
 
+// Registry IDs normally increase sequentially. Grow by one page only for
+// adjacent IDs; a sparse or very large ID must never size the page directory.
+const temporalPageSize = 64
+
+type temporalAdjacency struct {
+	pages  []*[temporalPageSize]*edgeTemporalState
+	sparse map[uint64]*edgeTemporalState
+}
+
+func (a *temporalAdjacency) head(id uint64) *edgeTemporalState {
+	page := id / temporalPageSize
+	if page < uint64(len(a.pages)) {
+		return a.pages[page][id%temporalPageSize]
+	}
+	return a.sparse[id]
+}
+func (a *temporalAdjacency) push(id uint64, state *edgeTemporalState) *edgeTemporalState {
+	page := id / temporalPageSize
+	if page == uint64(len(a.pages)) {
+		p := new([temporalPageSize]*edgeTemporalState)
+		// Earlier out-of-order inserts may already point into this page.
+		if len(a.sparse) > 0 {
+			for i := range p {
+				node := page*temporalPageSize + uint64(i)
+				if head := a.sparse[node]; head != nil {
+					p[i] = head
+					delete(a.sparse, node)
+				}
+			}
+		}
+		a.pages = append(a.pages, p)
+	}
+	if page < uint64(len(a.pages)) {
+		slot := &a.pages[page][id%temporalPageSize]
+		prev := *slot
+		*slot = state
+		return prev
+	}
+	if a.sparse == nil {
+		a.sparse = make(map[uint64]*edgeTemporalState)
+	}
+	prev := a.sparse[id]
+	a.sparse[id] = state
+	return prev
+}
+
+// Each historical key belongs to both endpoint lists, once for a self-loop.
+// Keep closed edges linked for older snapshots. Direction is evaluated at
+// read time because kind definitions may be restored separately from the WAL.
+func (s *edgeTemporalState) nextAt(node uint64) *edgeTemporalState {
+	if s.key.Src == node {
+		return s.nextSrc
+	}
+	return s.nextTgt
+}
+
+// Caller holds temporalMu. Both commit and WAL replay use this insertion path.
+func (g *graphStore) temporalStateLocked(key edgeTemporalKey) *edgeTemporalState {
+	if state := g.temporalEdges[key]; state != nil {
+		return state
+	}
+	state := &edgeTemporalState{key: key}
+	state.nextSrc = g.temporalHeads.push(key.Src, state)
+	if key.Src != key.Tgt {
+		state.nextTgt = g.temporalHeads.push(key.Tgt, state)
+	}
+	g.temporalEdges[key] = state
+	return state
+}
+
+// Only an actual change in visibility affects inbound degree. Replacing
+// a live version closes its interval without changing the degree.
+func (g *graphStore) transitionEdge(s *edgeTemporalState, lsn uint64, adding bool) {
+	i := len(s.Versions) - 1
+	live := i >= 0 && s.Versions[i].EndLSN == 0
+	if live {
+		s.Versions[i].EndLSN = lsn
+	}
+	if g.degreeLayout.n >= 0 {
+		g.degreeLayout.observe(s.key.Tgt, lsn)
+	}
+	if live == adding {
+		return
+	}
+	c := &g.centrality
+	c.valid = false
+	if t := c.timeline; t != nil {
+		if lsn < t.last {
+			// Replay can supply older commits for a different key. Rebuild from
+			// ordered per-key intervals on the next historical lookup.
+			c.timeline = nil
+			return
+		}
+		delta := -1
+		if adding {
+			delta = 1
+		}
+		t.apply(degreeEvent{lsn, s.key.Tgt, delta})
+	}
+}
+
 // recordEdgeCommitLSN stamps one committed graph transaction. The operation
 // lists are deliberately transaction-local: a storage flush can coalesce
 // independently submitted graph transactions, so a graph-wide pending queue
@@ -1369,41 +1430,22 @@ func (g *graphStore) recordEdgeCommitLSN(lsn uint64, adds, removes []storage.Gra
 	for _, remove := range removes {
 		key := edgeTemporalKey{Src: remove.Src, Tgt: remove.Tgt, Kind: remove.Kind}
 		if state, ok := g.temporalEdges[key]; ok {
-			for i := range state.Versions {
-				if state.Versions[i].EndLSN == 0 {
-					state.Versions[i].EndLSN = lsn
-				}
-			}
+			g.transitionEdge(state, lsn, false)
 		}
 	}
 	for _, add := range adds {
 		key := edgeTemporalKey{Src: add.Src, Tgt: add.Tgt, Kind: add.Kind}
-		state, ok := g.temporalEdges[key]
-		if !ok {
-			state = &edgeTemporalState{}
-			g.temporalEdges[key] = state
-		}
+		state := g.temporalStateLocked(key)
 		// Close any currently live version at this LSN, then append a new one.
-		for i := range state.Versions {
-			if state.Versions[i].EndLSN == 0 {
-				state.Versions[i].EndLSN = lsn
-			}
-		}
+		g.transitionEdge(state, lsn, true)
 		state.Versions = append(state.Versions, edgeTemporalVersion{
 			BeginLSN: lsn, EndLSN: 0, Weight: add.Weight, Properties: append([]byte(nil), add.Properties...),
 		})
 	}
 	for _, drop := range nodeDrops {
 		nid := drop.NodeID
-		for key, state := range g.temporalEdges {
-			if key.Src != nid && key.Tgt != nid {
-				continue
-			}
-			for i := range state.Versions {
-				if state.Versions[i].EndLSN == 0 {
-					state.Versions[i].EndLSN = lsn
-				}
-			}
+		for state := g.temporalHeads.head(nid); state != nil; state = state.nextAt(nid) {
+			g.transitionEdge(state, lsn, false)
 		}
 	}
 }
@@ -1417,17 +1459,9 @@ func (g *graphStore) RecordEdgeAddLSN(src, tgt uint64, weight float32, kind uint
 		g.temporalEdges = make(map[edgeTemporalKey]*edgeTemporalState)
 	}
 	key := edgeTemporalKey{Src: src, Tgt: tgt, Kind: kind}
-	state, ok := g.temporalEdges[key]
-	if !ok {
-		state = &edgeTemporalState{}
-		g.temporalEdges[key] = state
-	}
+	state := g.temporalStateLocked(key)
 	// Close any live version, append new one.
-	for i := range state.Versions {
-		if state.Versions[i].EndLSN == 0 {
-			state.Versions[i].EndLSN = lsn
-		}
-	}
+	g.transitionEdge(state, lsn, true)
 	state.Versions = append(state.Versions, edgeTemporalVersion{
 		BeginLSN: lsn, EndLSN: 0, Weight: weight, Properties: append([]byte(nil), properties...),
 	})
@@ -1442,11 +1476,7 @@ func (g *graphStore) RecordEdgeRemoveLSN(src, tgt uint64, kind uint8, lsn uint64
 	}
 	key := edgeTemporalKey{Src: src, Tgt: tgt, Kind: kind}
 	if state, ok := g.temporalEdges[key]; ok {
-		for i := range state.Versions {
-			if state.Versions[i].EndLSN == 0 {
-				state.Versions[i].EndLSN = lsn
-			}
-		}
+		g.transitionEdge(state, lsn, false)
 	}
 }
 
@@ -1476,13 +1506,20 @@ type orientedEdgeView struct {
 // index stores a view of every edge, but it is only a logical outbound view
 // for an undirected kind.
 func (g *graphStore) liveOrientedNeighbors(nodeID uint64, inbound bool) ([]orientedEdgeView, error) {
-	outbound, err := g.neighborsWithPropertiesFromTable(nodeID, g.index, g.pagePools[0], g.cfg.PageShards)
-	if err != nil {
-		return nil, err
+	var outbound, reverse []EdgeView
+	var err error
+	both := g.hasUndirectedKinds()
+	if !inbound || both {
+		outbound, err = g.neighborsWithPropertiesFromTable(nodeID, g.index, g.pagePools[0], g.cfg.PageShards)
+		if err != nil {
+			return nil, err
+		}
 	}
-	reverse, err := g.neighborsWithPropertiesFromTable(nodeID, g.reverse.locator, g.reverse.pool, g.cfg.PageShards)
-	if err != nil {
-		return nil, err
+	if inbound || both {
+		reverse, err = g.neighborsWithPropertiesFromTable(nodeID, g.reverse.locator, g.reverse.pool, g.cfg.PageShards)
+		if err != nil {
+			return nil, err
+		}
 	}
 	result := make([]orientedEdgeView, 0, len(outbound)+len(reverse))
 	if inbound {
@@ -1520,17 +1557,117 @@ func (g *graphStore) liveOrientedNeighbors(nodeID uint64, inbound bool) ([]orien
 	return result, nil
 }
 
-func visibleEdgeVersion(state *edgeTemporalState, snapshotLSN uint64) (edgeTemporalVersion, bool) {
-	for i := len(state.Versions) - 1; i >= 0; i-- {
-		version := state.Versions[i]
-		if version.BeginLSN <= snapshotLSN && (version.EndLSN == 0 || snapshotLSN < version.EndLSN) {
-			return version, true
-		}
+// A new edge key changes the list head. Version updates reuse the same
+// states, so only the head and direction metadata determine membership.
+type temporalHub struct {
+	head    *edgeTemporalState
+	kinds   KindSet
+	out, in []*edgeTemporalState
+}
+
+func (g *graphStore) appendHistoricalNeighbors(result []EdgeView, seen map[edgeTemporalKey]bool, node, lsn uint64, inbound bool) []EdgeView {
+	head := g.temporalHeads.head(node)
+	if head == nil {
+		return result
 	}
-	return edgeTemporalVersion{}, false
+	g.directionMu.RLock()
+	kinds := g.undirectedKinds
+	g.directionMu.RUnlock()
+	hub := g.temporalHubs[node]
+	if hub == nil || hub.head != head || hub.kinds != kinds {
+		// Small lists need no additional persistent storage.
+		n := 0
+		for s := head; s != nil; s = s.nextAt(node) {
+			n++
+			if n > 64 {
+				break
+			}
+		}
+		if n <= 64 {
+			for s := head; s != nil; s = s.nextAt(node) {
+				k := s.key
+				if (inbound && k.Tgt == node) || (!inbound && k.Src == node) || kinds.Has(k.Kind) {
+					result = appendHistoricalEdge(result, seen, s, node, lsn)
+				}
+			}
+			return result
+		}
+		hub = &temporalHub{head: head, kinds: kinds}
+		for s := head; s != nil; s = s.nextAt(node) {
+			k := s.key
+			if k.Src == node || kinds.Has(k.Kind) {
+				hub.out = append(hub.out, s)
+			}
+			if k.Tgt == node || kinds.Has(k.Kind) {
+				hub.in = append(hub.in, s)
+			}
+		}
+		if g.temporalHubs == nil {
+			g.temporalHubs = make(map[uint64]*temporalHub)
+		}
+		g.temporalHubs[node] = hub
+	}
+	states := hub.out
+	if inbound {
+		states = hub.in
+	}
+	// Count visible rows before reserving space so sparse snapshots stay small.
+	if len(states) > 64 {
+		count := 0
+		for _, s := range states {
+			if !seen[s.key] {
+				if _, ok := visibleEdgeVersion(s, lsn); ok {
+					count++
+				}
+			}
+		}
+		if count == 0 {
+			return result
+		}
+		result = slices.Grow(result, count)
+	}
+	for _, s := range states {
+		result = appendHistoricalEdge(result, seen, s, node, lsn)
+	}
+	return result
+}
+
+func appendHistoricalEdge(result []EdgeView, seen map[edgeTemporalKey]bool, s *edgeTemporalState, node, lsn uint64) []EdgeView {
+	if seen[s.key] {
+		return result
+	}
+	v, ok := visibleEdgeVersion(s, lsn)
+	if !ok {
+		return result
+	}
+	target := s.key.Tgt
+	if s.key.Src != node {
+		target = s.key.Src
+	}
+	edge := Edge{Target: target, Weight: v.Weight}
+	edge.SetKind(s.key.Kind)
+	return append(result, EdgeView{Edge: edge, Properties: append([]byte(nil), v.Properties...)})
+}
+
+func visibleEdgeVersion(state *edgeTemporalState, snapshotLSN uint64) (edgeTemporalVersion, bool) {
+	versions := state.Versions
+	i := len(versions) - 1
+	// Keep current reads constant time. An upper bound selects the final
+	// write among multiple versions starting at the same LSN.
+	if i >= 0 && versions[i].BeginLSN > snapshotLSN {
+		i = sort.Search(i, func(j int) bool { return versions[j].BeginLSN > snapshotLSN }) - 1
+	}
+	if i < 0 || versions[i].EndLSN != 0 && snapshotLSN >= versions[i].EndLSN {
+		return edgeTemporalVersion{}, false
+	}
+	return versions[i], true
 }
 
 func (g *graphStore) NeighborsAtLSNWithProperties(nodeID uint64, snapshotLSN uint64) ([]EdgeView, error) {
+	return g.orientedAtLSN(nodeID, snapshotLSN, false)
+}
+
+func (g *graphStore) orientedAtLSN(nodeID, snapshotLSN uint64, inbound bool) ([]EdgeView, error) {
 	if g == nil {
 		return nil, ErrGraphClosed
 	}
@@ -1539,7 +1676,7 @@ func (g *graphStore) NeighborsAtLSNWithProperties(nodeID uint64, snapshotLSN uin
 	if !g.graphAvailableUnlocked() {
 		return nil, ErrGraphClosed
 	}
-	liveEdges, err := g.liveOrientedNeighbors(nodeID, false)
+	liveEdges, err := g.liveOrientedNeighbors(nodeID, inbound)
 	g.temporalMu.Lock()
 	defer g.temporalMu.Unlock()
 	if err != nil {
@@ -1548,47 +1685,26 @@ func (g *graphStore) NeighborsAtLSNWithProperties(nodeID uint64, snapshotLSN uin
 
 	// Build result set: start with live edges, remove those not visible
 	// at snapshot, add temporal-only edges that were visible.
-	seen := make(map[edgeTemporalKey]bool)
 	var result []EdgeView
-
-	// Pass 1: include live edges visible at snapshot.
+	var seen map[edgeTemporalKey]bool
 	for _, oriented := range liveEdges {
-		key := oriented.key
-		state, ok := g.temporalEdges[key]
-		if !ok {
-			result = append(result, oriented.view)
-			seen[key] = true
-			continue
-		}
-		if version, visible := visibleEdgeVersion(state, snapshotLSN); visible {
-			view := oriented.view
-			view.Edge.Weight = version.Weight
-			view.Properties = append([]byte(nil), version.Properties...)
-			result = append(result, view)
-			seen[key] = true
-		}
-	}
-
-	// Pass 2: add temporal-only edges (no longer live but visible at snapshot).
-	if g.temporalEdges != nil {
-		for key, state := range g.temporalEdges {
-			if seen[key] || (key.Src != nodeID && (!g.isUndirectedKind(key.Kind) || key.Tgt != nodeID)) {
-				continue
-			}
-			v, visible := visibleEdgeVersion(state, snapshotLSN)
+		key, view := oriented.key, oriented.view
+		if state := g.temporalEdges[key]; state != nil {
+			version, visible := visibleEdgeVersion(state, snapshotLSN)
 			if !visible {
 				continue
 			}
-			target := key.Tgt
-			if key.Src != nodeID {
-				target = key.Src
-			}
-			e := Edge{Target: target, Weight: v.Weight}
-			e.SetKind(key.Kind)
-			result = append(result, EdgeView{Edge: e, Properties: append([]byte(nil), v.Properties...)})
+			view.Edge.Weight = version.Weight
+			view.Properties = append([]byte(nil), version.Properties...)
 		}
+		if seen == nil {
+			seen = make(map[edgeTemporalKey]bool, len(liveEdges))
+			result = make([]EdgeView, 0, len(liveEdges))
+		}
+		result = append(result, view)
+		seen[key] = true
 	}
-	return result, nil
+	return g.appendHistoricalNeighbors(result, seen, nodeID, snapshotLSN, inbound), nil
 }
 
 func (g *graphStore) retirePageChain(nodeID uint64, index *EdgeTableIndex, pool *memory.ShardedFreeList) error {
@@ -2079,44 +2195,89 @@ func (g *graphStore) GraphCentrality(nodeID uint64) float64 {
 	return float64(deg) / float64(maxDeg)
 }
 
-// CentralityAtLSN returns normalized inbound degree centrality for nodeID at
-// the given snapshot LSN, using only edges visible at that LSN. Scans the
-// temporal edge index to count inbound edges and find the maximum.
+// Cache one snapshot until a different LSN justifies building the timeline.
+type temporalCentrality struct {
+	timeline *degreeTimeline
+	single   bool
+	counts   [8]int
+	valid    bool
+	lsn      uint64
+	inbound  map[uint64]int
+	maximum  int
+}
+
+// CentralityAtLSN divides visible stored edges targeting nodeID by the
+// largest such count. Parallel kinds count separately, as in the full scan.
 func (g *graphStore) CentralityAtLSN(nodeID uint64, snapshotLSN uint64) float64 {
 	g.temporalMu.Lock()
 	defer g.temporalMu.Unlock()
-
-	if g.temporalEdges == nil {
-		return 0.0
+	c := &g.centrality
+	if c.single && c.lsn != snapshotLSN {
+		c.timeline = g.buildDegreeTimeline()
+		c.inbound = nil
+		c.single = false
+		c.valid = false
 	}
-	inbound := 0
-	inboundByNode := make(map[uint64]int)
-	for key, state := range g.temporalEdges {
-		visible := false
-		for i := len(state.Versions) - 1; i >= 0; i-- {
-			v := state.Versions[i]
-			if v.BeginLSN <= snapshotLSN && (v.EndLSN == 0 || snapshotLSN < v.EndLSN) {
-				visible = true
-				break
+	if t := c.timeline; t != nil {
+		if t.dense != nil && snapshotLSN < t.denseEnd {
+			return t.dense.score(nodeID, snapshotLSN)
+		}
+		if !c.valid || c.lsn != snapshotLSN {
+			c.maximum = t.maximum.at(snapshotLSN)
+			c.lsn = snapshotLSN
+			c.valid = true
+		}
+		if c.maximum == 0 {
+			return 0
+		}
+		return float64(t.targets[nodeID].at(snapshotLSN)) / float64(c.maximum)
+	}
+	// The layout tracks every distinct target until its fixed array fills.
+	// IDs are append-only. A new key invalidates the counts before reuse.
+	c.single = true
+	if p := &g.degreeLayout; p.n >= 0 {
+		ids := p.ids[:p.n]
+		if !c.valid {
+			c.maximum = 0
+			for i, id := range ids {
+				count := 0
+				for s := g.temporalHeads.head(id); s != nil; s = s.nextAt(id) {
+					if s.key.Tgt == id {
+						if _, ok := visibleEdgeVersion(s, snapshotLSN); ok {
+							count++
+						}
+					}
+				}
+				c.counts[i] = count
+				c.maximum = max(c.maximum, count)
+			}
+			c.lsn, c.valid = snapshotLSN, true
+		}
+		if i := slices.Index(ids, nodeID); i >= 0 && c.maximum != 0 {
+			return float64(c.counts[i]) / float64(c.maximum)
+		}
+		return 0
+	}
+	if !c.valid {
+		if c.inbound == nil {
+			c.inbound = make(map[uint64]int)
+		} else {
+			clear(c.inbound)
+		}
+		c.maximum = 0
+		for key, s := range g.temporalEdges {
+			if _, ok := visibleEdgeVersion(s, snapshotLSN); ok {
+				n := c.inbound[key.Tgt] + 1
+				c.inbound[key.Tgt] = n
+				c.maximum = max(c.maximum, n)
 			}
 		}
-		if visible {
-			inboundByNode[key.Tgt]++
-			if key.Tgt == nodeID {
-				inbound++
-			}
-		}
+		c.lsn, c.valid = snapshotLSN, true
 	}
-	maxInbound := 0
-	for _, c := range inboundByNode {
-		if c > maxInbound {
-			maxInbound = c
-		}
+	if c.maximum == 0 {
+		return 0
 	}
-	if maxInbound == 0 {
-		return 0.0
-	}
-	return float64(inbound) / float64(maxInbound)
+	return float64(c.inbound[nodeID]) / float64(c.maximum)
 }
 
 func (g *graphStore) ForEachEdge(fn func(src, tgt uint64, edge Edge) bool) {

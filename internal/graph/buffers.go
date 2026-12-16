@@ -110,20 +110,20 @@ func newHeapFrontierBuf() *FrontierBuf {
 
 // Push adds an item to the frontier queue.
 func (f *FrontierBuf) Push(nodeID uint64, band, step int) bool {
-	if f.tail == len(f.data) {
-		// Shift items to the front if we have space
-		if f.head > 0 {
-			n := copy(f.data, f.data[f.head:f.tail])
-			f.tail = n
-			f.head = 0
-		}
-		if f.tail == len(f.data) {
-			return false // Queue full
-		}
+	if f.tail-f.head == len(f.data) {
+		return false
 	}
-	f.data[f.tail] = NodeDepth{NodeID: nodeID, Band: int32(band), Step: int32(step)}
+	f.data[f.slotIndex(f.tail)] = NodeDepth{NodeID: nodeID, Band: int32(band), Step: int32(step)}
 	f.tail++
 	return true
+}
+
+// Keep logical offsets stable across pushes so BFS can undo a whole page.
+func (f *FrontierBuf) slotIndex(i int) int {
+	if i >= len(f.data) {
+		return i - len(f.data)
+	}
+	return i
 }
 
 // Pop removes and returns the first item in the frontier queue.
@@ -133,6 +133,10 @@ func (f *FrontierBuf) Pop() (uint64, int, int) {
 	}
 	item := f.data[f.head]
 	f.head++
+	if f.head == len(f.data) {
+		f.head = 0
+		f.tail -= len(f.data)
+	}
 	return item.NodeID, int(item.Band), int(item.Step)
 }
 

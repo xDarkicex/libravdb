@@ -115,7 +115,7 @@ func TestHotGraphConvergence(t *testing.T) {
 		return nil, nil
 	}
 	paths, err := collectGraphJoinPaths(1, []EdgePlan{{Min: 1, Max: 2}, {Min: 1, Max: 1}}, 3, neighbors)
-	if err != nil || len(paths) != 2 || !slices.Equal(paths[4].nodes, []uint64{1, 3, 4}) || !slices.Equal(paths[1].nodes, []uint64{1, 3, 4, 1}) {
+	if err != nil || len(paths) != 2 || !slices.Equal(paths[4].unpack().nodes, []uint64{1, 3, 4}) || !slices.Equal(paths[1].unpack().nodes, []uint64{1, 3, 4, 1}) {
 		t.Fatalf("paths=%v err=%v", paths, err)
 	}
 }

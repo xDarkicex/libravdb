@@ -107,7 +107,7 @@ func (g *graphStore) BFS(start uint64, maxDepth int, visit VisitAction, bitset *
 					return err
 				}
 				for i := oldTail; i < frontier.tail; i++ {
-					bitset.ClearBit(frontier.data[i].NodeID)
+					bitset.ClearBit(frontier.data[frontier.slotIndex(i)].NodeID)
 				}
 				frontier.tail = oldTail
 				goto retry
@@ -133,7 +133,7 @@ func (g *graphStore) BFS(start uint64, maxDepth int, visit VisitAction, bitset *
 					return err
 				}
 				for i := oldTail; i < frontier.tail; i++ {
-					bitset.ClearBit(frontier.data[i].NodeID)
+					bitset.ClearBit(frontier.data[frontier.slotIndex(i)].NodeID)
 				}
 				frontier.tail = oldTail
 				goto retry
@@ -231,7 +231,7 @@ func (g *graphStore) BFSPattern(start uint64, edges []EdgePlan, maxDepth int, vi
 					gen := g.enumerateTargets(page, band, step, bitset, frontier, ks, edges[band].Weight, predicate, propertyDecoder, numBands, dir < 0)
 					if atomic.LoadUint32(&page.Header.Generation) != gen {
 						for i := oldTail; i < frontier.tail; i++ {
-							nd := frontier.data[i]
+							nd := frontier.data[frontier.slotIndex(i)]
 							bitset.ClearBit(VisitedKey(nd.NodeID, int(nd.Band), numBands))
 						}
 						frontier.tail = oldTail
@@ -254,7 +254,7 @@ func (g *graphStore) BFSPattern(start uint64, edges []EdgePlan, maxDepth int, vi
 					gen := g.enumerateTargets(page, band, step, bitset, frontier, ks, edges[band].Weight, predicate, propertyDecoder, numBands, dir > 0)
 					if atomic.LoadUint32(&page.Header.Generation) != gen {
 						for i := oldTail; i < frontier.tail; i++ {
-							nd := frontier.data[i]
+							nd := frontier.data[frontier.slotIndex(i)]
 							bitset.ClearBit(VisitedKey(nd.NodeID, int(nd.Band), numBands))
 						}
 						frontier.tail = oldTail
