@@ -397,8 +397,8 @@ func (e *Executor) materializePathRowAtLSN(
 	resultID := source.ID + "|" + terminal.ID
 	metadata := graphJoinProjectionMetadata(source, &terminal, resultID, join, plan)
 	var lastEdge *graph.Edge
-	if len(state.edges) > 0 {
-		last := state.edges[len(state.edges)-1].Edge
+	if state.entry().depth > 0 {
+		last := state.entry().edge.Edge
 		lastEdge = &last
 	}
 	applyGraphProjectionMetadata(metadata, plan.GraphProjections, &source, &terminal, lastEdge, "")

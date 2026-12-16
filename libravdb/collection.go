@@ -2393,7 +2393,9 @@ func (c *Collection) iterateProjected(ctx context.Context, columns []string, fn 
 
 // ListAll returns all persisted records in the collection.
 func (c *Collection) ListAll(ctx context.Context) ([]Record, error) {
-	records := make([]Record, 0)
+	// Count is only a capacity hint. Iteration determines visibility and errors.
+	n, _ := c.Count(ctx)
+	records := make([]Record, 0, min(max(n, 0), 65536))
 	if err := c.Iterate(ctx, func(record Record) error {
 		records = append(records, record)
 		return nil

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -6460,9 +6461,9 @@ func (e *Executor) executeGraphJoin(ctx context.Context, plan *optimizer.Physica
 	if len(leftRecords) == 0 || len(plan.GraphJoins) == 0 {
 		return &SearchResults{Columns: plan.Projections, ColumnTypes: graphProjectionColumnTypes(plan)}, nil
 	}
-	recordsByID := make(map[string]Record, len(leftRecords))
+	recordsByID := make(map[string]*Record, len(leftRecords))
 	for i := range leftRecords {
-		recordsByID[leftRecords[i].ID] = leftRecords[i]
+		recordsByID[leftRecords[i].ID] = &leftRecords[i]
 	}
 
 	// Acquire pooled off-heap buffers only after loading visible rows and
@@ -6564,10 +6565,11 @@ func (e *Executor) executeGraphJoin(ctx context.Context, plan *optimizer.Physica
 				if err != nil {
 					continue
 				}
-				terminal, terminalOK := recordsByID[recID]
+				record, terminalOK := recordsByID[recID]
 				if !terminalOK {
 					continue
 				}
+				terminal := *record
 				if len(gjp.TerminalPredicates) > 0 && !recordMatchesPredicatesTracked(ctx, terminal, gjp.TerminalPredicates) {
 					continue
 				}
@@ -6684,8 +6686,8 @@ func (e *Executor) executeShortestGraphJoin(ctx context.Context, plan *optimizer
 			resultID := source.ID + "|" + terminal.ID
 			metadata := graphJoinProjectionMetadata(source, &terminal, resultID, join, plan)
 			var lastEdge *graph.Edge
-			if len(state.edges) > 0 {
-				last := state.edges[len(state.edges)-1].Edge
+			if state.entry().depth > 0 {
+				last := state.entry().edge.Edge
 				lastEdge = &last
 			}
 			applyGraphProjectionMetadata(metadata, plan.GraphProjections, &source, &terminal, lastEdge, "")
@@ -6808,13 +6810,14 @@ func (e *Executor) executeGraphPatternComprehension(ctx context.Context, plan *o
 func (e *Executor) graphPatternValue(ctx context.Context, pattern optimizer.GraphPatternProjection, source, terminal Record, state graphPathTraversalState) interface{} {
 	if pattern.ProjectionName == "" {
 		names := e.graphEdgeKindNames()
-		path := GraphPath{Nodes: make([]string, 0, len(state.nodes)), EdgeTypes: make([]string, 0, len(state.edges)), EdgeWeights: make([]float32, 0, len(state.edges))}
-		for _, node := range state.nodes {
+		history := state.unpack()
+		path := GraphPath{Nodes: make([]string, 0, len(history.nodes)), EdgeTypes: make([]string, 0, len(history.edges)), EdgeWeights: make([]float32, 0, len(history.edges))}
+		for _, node := range history.nodes {
 			if _, id, err := e.db.ResolveNodeID(ctx, node); err == nil {
 				path.Nodes = append(path.Nodes, id)
 			}
 		}
-		for _, edge := range state.edges {
+		for _, edge := range history.edges {
 			path.EdgeTypes = append(path.EdgeTypes, graphPathEdgeName(names, edge.Edge.GetKind()))
 			path.EdgeWeights = append(path.EdgeWeights, edge.Edge.Weight)
 		}
@@ -7141,7 +7144,8 @@ func collectGraphJoinTerminalsAtLSN(ctx context.Context, g temporalGraphNeighbor
 		node       uint64
 		band, step int
 	}
-	queue := []state{{node: start, band: 0, step: 0}}
+	queue := make([]state, 1, 8)
+	queue[0].node = start
 	visited := make(map[[3]uint64]struct{})
 	terminals := make([]uint64, 0)
 	seenTerminals := make(map[uint64]struct{})
@@ -7151,7 +7155,12 @@ func collectGraphJoinTerminalsAtLSN(ctx context.Context, g temporalGraphNeighbor
 			return nil, err
 		}
 		current := queue[0]
-		queue = queue[1:]
+		// Reuse the backing array on chains and after draining a wave.
+		if len(queue) == 1 {
+			queue = queue[:0]
+		} else {
+			queue = queue[1:]
+		}
 		if current.band < 0 || current.band >= len(edges) {
 			continue
 		}
@@ -7964,10 +7973,11 @@ func materializeChainedGraphJoinRows(rows []chainedGraphJoinRow, plan *optimizer
 }
 
 func graphJoinTerminalPredicates(predicates []optimizer.RelationalPredicate, join optimizer.GraphJoinPlan) []optimizer.RelationalPredicate {
+	// Inline vertex properties live on the join, even for anonymous endpoints.
 	if join.TerminalAlias == "" {
-		return nil
+		return join.TerminalPredicates
 	}
-	result := make([]optimizer.RelationalPredicate, 0)
+	result := slices.Clone(join.TerminalPredicates)
 	for _, predicate := range predicates {
 		if predicate.Alias != "" && strings.EqualFold(predicate.Alias, join.TerminalAlias) {
 			result = append(result, predicate)
@@ -8168,11 +8178,36 @@ func graphPatternNeighbors(g Graph, nodeID uint64, direction int8) ([]graph.Edge
 }
 
 type graphPathTraversalState struct {
-	node  uint64
-	band  int
-	step  int
+	arena *[]pathEntry
+	idx   int
+}
+
+func (s graphPathTraversalState) entry() *pathEntry { return &(*s.arena)[s.idx] }
+
+type materializedGraphPath struct {
 	nodes []uint64
 	edges []graph.EdgeView
+}
+
+type pathEntry struct {
+	node                      uint64
+	band, step, depth, parent int
+	edge                      graph.EdgeView
+}
+
+func (state graphPathTraversalState) unpack() materializedGraphPath {
+	arena, idx := *state.arena, state.idx
+	p := arena[idx]
+	s := materializedGraphPath{nodes: make([]uint64, p.depth+1), edges: make([]graph.EdgeView, p.depth)}
+	for {
+		s.nodes[p.depth] = p.node
+		if p.depth == 0 {
+			break
+		}
+		s.edges[p.depth-1] = p.edge
+		p = arena[p.parent]
+	}
+	return s
 }
 
 type graphPathNeighborFunc func(nodeID uint64, direction int8) ([]graph.EdgeView, error)
@@ -8207,14 +8242,38 @@ func collectGraphJoinPaths(start uint64, edges []EdgePlan, maxHops int, neighbor
 	if maxHops <= 0 {
 		maxHops = 1 << 20
 	}
-	queue := []graphPathTraversalState{{node: start, nodes: []uint64{start}}}
+	arena := make([]pathEntry, 1, 16)
+	arena[0].node = start
 	// BFS keeps the first path per (node, band, step). Mark it when
 	// queued so converging paths never allocate duplicate histories.
-	visited := map[[3]uint64]struct{}{{start, 0, 0}: {}}
+	type visitKey struct {
+		node       uint64
+		band, step uint32
+	}
+	visited := map[visitKey]struct{}{{start, 0, 0}: {}}
+	var large map[[3]uint64]struct{}
+	mark := func(node uint64, band, step int) bool {
+		if uint64(band)|uint64(step) > 0xffffffff {
+			if large == nil {
+				large = make(map[[3]uint64]struct{})
+			}
+			key := [3]uint64{node, uint64(band), uint64(step)}
+			if _, seen := large[key]; seen {
+				return false
+			}
+			large[key] = struct{}{}
+			return true
+		}
+		key := visitKey{node, uint32(band), uint32(step)}
+		if _, seen := visited[key]; seen {
+			return false
+		}
+		visited[key] = struct{}{}
+		return true
+	}
 	lastBand := len(edges) - 1
-	for len(queue) > 0 {
-		current := queue[0]
-		queue = queue[1:]
+	for idx := 0; idx < len(arena); idx++ {
+		current := arena[idx]
 		if current.band < 0 || current.band >= len(edges) {
 			continue
 		}
@@ -8223,75 +8282,88 @@ func collectGraphJoinPaths(start uint64, edges []EdgePlan, maxHops int, neighbor
 		if current.band == lastBand && current.step >= band.Min &&
 			(current.node != start || current.band != 0 || current.step != 0 || band.Min <= 0) {
 			if _, exists := paths[current.node]; !exists {
-				paths[current.node] = current
+				paths[current.node] = graphPathTraversalState{arena: &arena, idx: idx}
 			}
 		}
 
-		if current.step < band.Max && len(current.edges) < maxHops {
+		if current.step < band.Max && current.depth < maxHops {
 			neighborViews, err := neighbors(current.node, band.Dir)
 			if err != nil {
 				return nil, err
 			}
-			for _, view := range neighborViews {
+			// Publish the accepted neighbors together in traversal order.
+			batch := arena
+			for offset, view := range neighborViews {
 				if !band.MatchesWithProperties(view.Edge, view.Properties) {
 					continue
 				}
-				key := [3]uint64{view.Edge.Target, uint64(current.band), uint64(current.step + 1)}
-				if _, seen := visited[key]; seen {
+				if !mark(view.Edge.Target, current.band, current.step+1) {
 					continue
 				}
-				visited[key] = struct{}{}
-				nodes := make([]uint64, len(current.nodes)+1)
-				copy(nodes, current.nodes)
-				nodes[len(current.nodes)] = view.Edge.Target
-				pathEdges := make([]graph.EdgeView, len(current.edges)+1)
-				copy(pathEdges, current.edges)
-				pathEdges[len(current.edges)] = view
-				next := graphPathTraversalState{
-					node:  view.Edge.Target,
-					band:  current.band,
-					step:  current.step + 1,
-					nodes: nodes,
-					edges: pathEdges,
+				// Grow only after accepting a neighbor. Bound speculative space for
+				// high fan-out pages with selective filters or repeated targets.
+				if len(batch) == cap(batch) && len(neighborViews)-offset >= 64 {
+					batch = slices.Grow(batch, min(1024, len(neighborViews)-offset))
 				}
-				queue = append(queue, next)
+				batch = append(batch, pathEntry{node: view.Edge.Target, band: current.band, step: current.step + 1, depth: current.depth + 1, parent: idx, edge: view})
 			}
+			arena = batch
 		}
 
 		// A path band may transition without consuming another edge once its
 		// minimum has been satisfied. This mirrors graph.BFSPattern and is
 		// required for patterns such as [*1..3]-[:NEXT]->(end).
 		if current.band < lastBand && current.step >= band.Min {
-			nextKey := [3]uint64{current.node, uint64(current.band + 1), 0}
-			if _, seen := visited[nextKey]; !seen {
-				visited[nextKey] = struct{}{}
+			if mark(current.node, current.band+1, 0) {
 				next := current
 				next.band++
 				next.step = 0
-				queue = append(queue, next)
+				// A band transition shares the incoming edge and parent.
+				arena = append(arena, next)
 			}
 		}
 	}
 	return paths, nil
 }
 
+// Reuse resolved names across the overlapping prefixes of a query's paths.
+type graphPathRenderer struct {
+	names map[uint8][]string
+	ids   map[uint64]string
+}
+
 func graphPathToPublic(ctx context.Context, db *Database, state graphPathTraversalState) (GraphPath, error) {
-	names := (&Executor{db: db}).graphEdgeKindNames()
-	path := GraphPath{
-		Nodes:       make([]string, 0, len(state.nodes)),
-		EdgeTypes:   make([]string, 0, len(state.edges)),
-		EdgeWeights: make([]float32, 0, len(state.edges)),
+	var renderer graphPathRenderer
+	return renderer.render(ctx, db, state)
+}
+
+func (r *graphPathRenderer) render(ctx context.Context, db *Database, state graphPathTraversalState) (GraphPath, error) {
+	if r.names == nil {
+		r.names = (&Executor{db: db}).graphEdgeKindNames()
+	} else if r.ids == nil {
+		r.ids = make(map[uint64]string)
 	}
-	for _, nodeID := range state.nodes {
-		_, recordID, err := db.ResolveNodeID(ctx, nodeID)
-		if err != nil {
-			return GraphPath{}, err
+	p := state.entry()
+	path := GraphPath{Nodes: make([]string, p.depth+1), EdgeTypes: make([]string, p.depth), EdgeWeights: make([]float32, p.depth)}
+	for {
+		id, ok := r.ids[p.node]
+		if !ok {
+			_, resolved, err := db.ResolveNodeID(ctx, p.node)
+			if err != nil {
+				return GraphPath{}, err
+			}
+			id = resolved
+			if r.ids != nil {
+				r.ids[p.node] = id
+			}
 		}
-		path.Nodes = append(path.Nodes, recordID)
-	}
-	for _, view := range state.edges {
-		path.EdgeTypes = append(path.EdgeTypes, graphPathEdgeName(names, view.Edge.GetKind()))
-		path.EdgeWeights = append(path.EdgeWeights, view.Edge.Weight)
+		path.Nodes[p.depth] = id
+		if p.depth == 0 {
+			break
+		}
+		path.EdgeTypes[p.depth-1] = graphPathEdgeName(r.names, p.edge.Edge.GetKind())
+		path.EdgeWeights[p.depth-1] = p.edge.Edge.Weight
+		p = &(*state.arena)[p.parent]
 	}
 	return path, nil
 }
@@ -8330,13 +8402,14 @@ func (e *Executor) executePathGraphJoin(ctx context.Context, plan *optimizer.Phy
 	if err != nil {
 		return nil, err
 	}
-	recordsByID := make(map[string]Record, len(records))
-	for _, record := range records {
-		recordsByID[record.ID] = record
+	recordsByID := make(map[string]*Record, len(records))
+	for i := range records {
+		recordsByID[records[i].ID] = &records[i]
 	}
 	allowedLabels := graphJoinTerminalLabelSet(g, join)
 	sourcePredicates := graphJoinSourcePredicates(plan.Predicates, join, plan.CollectionName)
 	terminalPredicates := graphJoinTerminalPredicates(plan.Predicates, join)
+	var renderer graphPathRenderer
 	results := make([]*SearchResult, 0)
 	for _, source := range records {
 		if len(sourcePredicates) > 0 && !recordMatchesPredicatesTracked(ctx, source, sourcePredicates) {
@@ -8364,8 +8437,12 @@ func (e *Executor) executePathGraphJoin(ctx context.Context, plan *optimizer.Phy
 			if resolveErr != nil || collection != plan.CollectionName {
 				continue
 			}
-			terminal, ok := recordsByID[terminalID]
-			if !ok || !hasGraphLabel(allowedLabels, terminalNode) ||
+			record, ok := recordsByID[terminalID]
+			if !ok {
+				continue
+			}
+			terminal := *record
+			if !hasGraphLabel(allowedLabels, terminalNode) ||
 				(len(terminalPredicates) > 0 && !recordMatchesPredicatesTracked(ctx, terminal, terminalPredicates)) {
 				continue
 			}
@@ -8373,15 +8450,15 @@ func (e *Executor) executePathGraphJoin(ctx context.Context, plan *optimizer.Phy
 			if len(plan.PredicateAlternatives) > 0 && !graphJoinMatchesAlternativesTracked(ctx, plan, aliases, join.LeftAlias) {
 				continue
 			}
-			publicPath, err := graphPathToPublic(ctx, e.db, state)
+			publicPath, err := renderer.render(ctx, e.db, state)
 			if err != nil {
 				return nil, err
 			}
 			resultID := source.ID + "|" + terminal.ID
 			metadata := graphJoinProjectionMetadata(source, &terminal, resultID, join, plan)
 			var lastEdge *graph.Edge
-			if len(state.edges) > 0 {
-				last := state.edges[len(state.edges)-1].Edge
+			if state.entry().depth > 0 {
+				last := state.entry().edge.Edge
 				lastEdge = &last
 			}
 			applyGraphProjectionMetadata(metadata, plan.GraphProjections, &source, &terminal, lastEdge, "")
@@ -8491,8 +8568,9 @@ func (e *Executor) executePathGraphJoinEpoch(ctx context.Context, plan *optimize
 			if len(plan.PredicateAlternatives) > 0 && !graphJoinMatchesAlternativesTracked(ctx, plan, aliases, join.LeftAlias) {
 				continue
 			}
-			publicPath := GraphPath{Nodes: make([]string, 0, len(state.nodes)), EdgeTypes: make([]string, 0, len(state.edges)), EdgeWeights: make([]float32, 0, len(state.edges))}
-			for _, nodeID := range state.nodes {
+			history := state.unpack()
+			publicPath := GraphPath{Nodes: make([]string, 0, len(history.nodes)), EdgeTypes: make([]string, 0, len(history.edges)), EdgeWeights: make([]float32, 0, len(history.edges))}
+			for _, nodeID := range history.nodes {
 				_, recordID, resolveErr := e.resolveNodeIDInContext(ctx, nodeID)
 				if resolveErr != nil {
 					return nil, resolveErr
@@ -8500,7 +8578,7 @@ func (e *Executor) executePathGraphJoinEpoch(ctx context.Context, plan *optimize
 				publicPath.Nodes = append(publicPath.Nodes, recordID)
 			}
 			names := e.graphEdgeKindNames()
-			for _, view := range state.edges {
+			for _, view := range history.edges {
 				publicPath.EdgeTypes = append(publicPath.EdgeTypes, graphPathEdgeName(names, view.Edge.GetKind()))
 				publicPath.EdgeWeights = append(publicPath.EdgeWeights, view.Edge.Weight)
 			}

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/xDarkicex/lexer/parser"
@@ -27,6 +28,8 @@ WHERE EXISTS {
  WHERE x.tenant = d.tenant AND x.kind = 'invoice'
 }
 ORDER BY pk`
+
+var mixedExistsAtLSN = strings.Replace(mixedExistsQuery, "AS OF TIMESTAMP $ts", "AS OF LSN $lsn", 1)
 
 func requireGraphSubqueryLexer(t testing.TB) {
 	t.Helper()
@@ -79,10 +82,19 @@ func TestSQLGraphParityMixedSnapshot(t *testing.T) {
 	for _, sql := range []string{
 		"UPDATE docs SET vec = '[0,1]', kind = 'updated' WHERE pk = 'b'",
 		"MATCH (a {id:'b'})-[r:STAGE5_LINK]->(b {id:'d'}) DELETE r",
-		"INSERT INTO GRAPH_EDGES VALUES ('d','STAGE5_LINK','b')",
 	} {
 		mustExecSQL(t, db, sql)
 	}
+	deletedLSN, err := db.LatestCommitLSN(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deleted, err := db.SnapshotAtLSN(ctx, deletedLSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer deleted.Close()
+	mustExecSQL(t, db, "INSERT INTO GRAPH_EDGES VALUES ('d','STAGE5_LINK','b')")
 	params := QueryParams{"lsn": snapshot.LSN, "ts": snapshot.Timestamp, "t": "local"}
 	got, err := db.QueryWithParams(ctx, mixedCTEQuery, params)
 	if err != nil {
@@ -97,18 +109,29 @@ func TestSQLGraphParityMixedSnapshot(t *testing.T) {
 	if want := map[string]int{"a->b": 1, "a->d": 1, "b->d": 1}; !reflect.DeepEqual(pairs, want) {
 		t.Fatalf("historical CTE + vector + graph: %v, want %v", pairs, want)
 	}
-	got, err = db.QueryWithParams(ctx, mixedExistsQuery, params)
-	if err != nil {
-		t.Fatal(err)
+	checkExists := func(query string, params QueryParams, want []string) {
+		t.Helper()
+		result, err := db.QueryWithParams(ctx, query, params)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ids []string
+		for _, row := range result.Results {
+			ids = append(ids, row.Metadata["pk"].(string))
+		}
+		if !reflect.DeepEqual(ids, want) {
+			t.Fatalf("historical correlated EXISTS: %v, want %v, params %v", ids, want, params)
+		}
 	}
-	var ids []string
-	for _, row := range got.Results {
-		id, _ := row.Metadata["pk"].(string)
-		ids = append(ids, id)
+	// The original LSN always sees b -> d. Timestamp reads include all
+	// commits on the same tick, including the deletion if it tied.
+	want := []string{"a", "b"}
+	checkExists(mixedExistsAtLSN, params, want)
+	if deleted.Timestamp.Equal(snapshot.Timestamp) {
+		want = nil
 	}
-	if want := []string{"a", "b"}; !reflect.DeepEqual(ids, want) {
-		t.Fatalf("historical correlated EXISTS: %v, want %v", ids, want)
-	}
+	checkExists(mixedExistsQuery, params, want)
+	checkExists(mixedExistsQuery, QueryParams{"ts": deleted.Timestamp}, nil)
 	got, err = db.QueryWithParams(ctx, `SELECT d.pk, COUNT {
  MATCH (d)-[:STAGE5_LINK*1..2]->(x) WHERE x.tenant = d.tenant
 } AS matches FROM docs d AS OF LSN $lsn ORDER BY pk`, params)
