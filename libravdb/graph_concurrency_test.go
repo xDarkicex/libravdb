@@ -87,6 +87,21 @@ func TestSQL_GraphJoinHighConcurrencyAndConfigPlumbing(t *testing.T) {
 						errCh <- fmt.Errorf("worker %d iter %d: %w", id, i, qerr)
 						return
 					}
+					// A stale second Put can clear another query's leased buffers.
+					// Check the actual endpoints as well as cardinality.
+					expected := map[string]string{"p1|p2": "beta"}
+					if wantRows == 3 {
+						expected["p1|p3"] = "gamma"
+						expected["p1|p4"] = "delta"
+					}
+					for _, row := range res.Results {
+						slug, ok := expected[row.ID]
+						if !ok || row.Metadata["slug"] != slug {
+							errCh <- fmt.Errorf("worker %d iter %d: unexpected endpoint %q (%v)", id, i, row.ID, row.Metadata)
+							return
+						}
+						delete(expected, row.ID)
+					}
 					if len(res.Results) != wantRows {
 						errCh <- fmt.Errorf("worker %d iter %d: rows=%d, want %d", id, i, len(res.Results), wantRows)
 						return

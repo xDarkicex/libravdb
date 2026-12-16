@@ -158,7 +158,7 @@ func TestScratchPool_SegmentedGrowthAndReuse(t *testing.T) {
 	}
 }
 
-func TestScratchPool_HeapFallbackOnSegmentCreateFailure(t *testing.T) {
+func TestScratchPool_PropagatesSegmentCreateFailure(t *testing.T) {
 	cfg := testConfig()
 	cfg.BitsetPoolSize = 1
 	cfg.FrontierPoolSize = 1
@@ -195,40 +195,22 @@ func TestScratchPool_HeapFallbackOnSegmentCreateFailure(t *testing.T) {
 	gs.bitsetPool.newSegment = func() (*memory.ShardedFreeList, error) { return nil, simErr }
 	gs.frontierPool.newSegment = func() (*memory.ShardedFreeList, error) { return nil, simErr }
 
-	bsFallback, err := store.GetBitset()
-	if err != nil {
-		t.Fatalf("fallback GetBitset returned error: %v", err)
+	if b, err := store.GetBitset(); b != nil || !errors.Is(err, simErr) {
+		t.Fatal(b, err)
 	}
-	if bsFallback == nil || bsFallback.slot != nil || bsFallback.pool != nil {
-		t.Fatalf("expected heap fallback bitset (slot=nil, pool=nil), got %+v", bsFallback)
+	if f, err := store.GetFrontierBuf(); f != nil || !errors.Is(err, simErr) {
+		t.Fatal(f, err)
 	}
-
-	fbFallback, err := store.GetFrontierBuf()
-	if err != nil {
-		t.Fatalf("fallback GetFrontierBuf returned error: %v", err)
+	for i := range fbHeld.data {
+		if !fbHeld.Push(uint64(i), 0, 0) {
+			t.Fatal(i)
+		}
 	}
-	if fbFallback == nil || fbFallback.slot != nil || fbFallback.pool != nil {
-		t.Fatalf("expected heap fallback frontier (slot=nil, pool=nil), got %+v", fbFallback)
+	if fbHeld.Push(99, 0, 0) || !errors.Is(fbHeld.Err(), simErr) {
+		t.Fatal("missing spill error", fbHeld.Err())
 	}
-
-	visited := 0
-	if err := store.BFS(1, 10, func(uint64, int, int) bool {
-		visited++
-		return true
-	}, bsFallback, fbFallback); err != nil {
-		t.Fatalf("BFS with fallback buffers: %v", err)
-	}
-	if visited != 3 {
-		t.Fatalf("BFS visited = %d, want 3", visited)
-	}
-
-	// Put on heap fallback buffers must cleanly no-op.
-	store.PutBitset(bsFallback)
-	store.PutFrontierBuf(fbFallback)
-
-	stats := store.Stats()
-	if stats.BitsetFallbacks != 1 || stats.FrontierFallbacks != 1 {
-		t.Fatalf("fallback counters = (bitset:%d, frontier:%d), want (1, 1)", stats.BitsetFallbacks, stats.FrontierFallbacks)
+	if s := store.Stats(); s.BitsetFallbacks != 0 || s.FrontierFallbacks != 0 {
+		t.Fatal("unexpected heap fallback")
 	}
 }
 
