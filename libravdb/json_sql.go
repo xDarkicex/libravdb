@@ -22,9 +22,10 @@ import (
 // Keeping this wrapper private is intentional: callers must not retain a
 // query-local borrowed JSON value after the SQL result has been materialized.
 type sqlLazyJSONValue struct {
-	raw     []byte
-	decoder *apexjson.Decoder
-	value   apexjson.Value
+	decoderRoot bool // Decoder.Get always starts at the document root, even for nested views.
+	raw         []byte
+	decoder     *apexjson.Decoder
+	value       apexjson.Value
 }
 
 func lazyJSONDocument(raw []byte) (sqlLazyJSONValue, bool) {
@@ -795,17 +796,29 @@ func jsonPathSegments(path interface{}) ([]string, bool) {
 	return segments, true
 }
 
+// membershipDecoder borrows an active root tape, including any adaptive
+// lookup index. Nested views need a separate root for decoded key lookup.
+func membershipDecoder(document any, raw []byte) (*apexjson.Decoder, apexjson.Value, bool, error) {
+	if v, ok := document.(sqlLazyJSONValue); ok && v.decoderRoot && v.decoder != nil && v.value.Exists() {
+		return v.decoder, v.value, true, nil
+	}
+	dec, root, err := parseSQLLazyJSON(raw)
+	return dec, root, false, err
+}
+
 func jsonExists(document, key interface{}) (bool, error) {
 	if raw, rawOK := jsonDocumentRaw(document); rawOK {
 		keyText, keyOK := jsonKeyValue(key)
 		if !keyOK {
 			return false, fmt.Errorf("JSON existence key must be text")
 		}
-		decoder, root, err := parseSQLLazyJSON(raw)
+		decoder, root, borrowed, err := membershipDecoder(document, raw)
 		if err != nil {
 			return false, fmt.Errorf("invalid JSON document: %w", err)
 		}
-		defer putSQLJSONDecoder(decoder)
+		if !borrowed {
+			defer putSQLJSONDecoder(decoder)
+		}
 		if root.Type() != apexjson.TypeObject {
 			return false, nil
 		}
@@ -839,7 +852,8 @@ func jsonExists(document, key interface{}) (bool, error) {
 // same path-segment tokenizer used by #>/#>>.
 func jsonKeyList(value interface{}) ([]string, bool) {
 	if list, ok := value.([]string); ok {
-		return append([]string(nil), list...), true
+		// Membership probes only read the keys during this call.
+		return list, true
 	}
 	if list, ok := value.([]interface{}); ok {
 		out := make([]string, 0, len(list))
@@ -904,11 +918,13 @@ func jsonAnyOrAll(document, keys interface{}, requireAll bool) (bool, error) {
 		if !keyOK || len(keyList) == 0 {
 			return false, fmt.Errorf("JSON key-set operand must be a non-empty text array")
 		}
-		decoder, root, err := parseSQLLazyJSON(raw)
+		decoder, root, borrowed, err := membershipDecoder(document, raw)
 		if err != nil {
 			return false, fmt.Errorf("invalid JSON document: %w", err)
 		}
-		defer putSQLJSONDecoder(decoder)
+		if !borrowed {
+			defer putSQLJSONDecoder(decoder)
+		}
 		for _, key := range keyList {
 			exists := false
 			if root.Type() == apexjson.TypeObject {

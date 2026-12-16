@@ -7154,6 +7154,17 @@ func (c *Collection) Iterate(ctx context.Context, fn func(*index.VectorEntry) er
 // IterateProjected copies only the requested metadata fields and omits vectors.
 // A nil projection preserves full Iterate semantics. Callbacks run unlocked.
 func (c *Collection) IterateProjected(ctx context.Context, columns []string, fn func(*index.VectorEntry) error) error {
+	return c.iterateEntries(ctx, columns, nil, fn)
+}
+
+// IterateOwned copies selected metadata under the read lock and transfers
+// the result to the callback. Keep original spelling and vectors for SQL.
+// A nil field set selects every field.
+func (c *Collection) IterateOwned(ctx context.Context, fields map[string]struct{}, fn func(*index.VectorEntry) error) error {
+	return c.iterateEntries(ctx, nil, fields, fn)
+}
+
+func (c *Collection) iterateEntries(ctx context.Context, columns []string, fields map[string]struct{}, fn func(*index.VectorEntry) error) error {
 	if fn == nil {
 		return fmt.Errorf("iterate callback cannot be nil")
 	}
@@ -7206,7 +7217,17 @@ func (c *Collection) IterateProjected(ctx context.Context, columns []string, fn 
 			if record == nil || record.Deleted || record.Ordinal != ordinal {
 				continue
 			}
-			entry := cloneProjectedEntry(record, columns)
+			var entry *index.VectorEntry
+			if fields == nil {
+				entry = cloneProjectedEntry(record, columns)
+			} else {
+				entry = &index.VectorEntry{Ordinal: record.Ordinal, Version: record.Version, GraphNodeID: record.GraphNodeID, Vector: cloneVector(record.Vector), Metadata: make(map[string]any, len(fields)+1)}
+				for k, v := range record.Metadata {
+					if _, ok := fields[strings.ToLower(k)]; ok {
+						entry.Metadata[k] = cloneMetadataValue(v)
+					}
+				}
+			}
 			entry.ID = id
 			chunk = append(chunk, entry)
 		}

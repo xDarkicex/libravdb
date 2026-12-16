@@ -4,29 +4,25 @@ import (
 	"bytes"
 	"fmt"
 	"math"
+	"runtime"
 	"strconv"
 	"sync"
 
 	apexjson "github.com/xDarkicex/apexJSON/v2"
 )
 
-var graphDecoderPool = sync.Pool{
-	New: func() interface{} {
-		decoder, err := apexjson.NewDecoder()
-		if err != nil {
-			return nil
-		}
-		return decoder
-	},
-}
+var graphDecoderPool sync.Pool
 
 func getGraphDecoder() (*apexjson.Decoder, error) {
-	if pooled := graphDecoderPool.Get(); pooled != nil {
-		if dec, ok := pooled.(*apexjson.Decoder); ok && dec != nil {
-			return dec, nil
-		}
+	if dec, ok := graphDecoderPool.Get().(*apexjson.Decoder); ok {
+		return dec, nil
 	}
-	return apexjson.NewDecoder()
+	dec, err := apexjson.NewDecoder()
+	if err == nil {
+		// sync.Pool can evict a decoder at any GC. Its off-heap tape needs explicit release.
+		runtime.SetFinalizer(dec, (*apexjson.Decoder).Free)
+	}
+	return dec, err
 }
 
 func putGraphDecoder(dec *apexjson.Decoder) {
@@ -90,13 +86,12 @@ func NormalizeEdgeProperties(raw []byte) ([]byte, error) {
 	if !ok {
 		return nil, fmt.Errorf("edge properties contain an unsupported value")
 	}
-	canonical, err := apexjson.Marshal(object)
+	out := make([]byte, 1, len(raw)+1)
+	out[0] = EdgePropertyEncodingVersion
+	out, err = apexjson.AppendMarshal(out, object)
 	if err != nil {
 		return nil, fmt.Errorf("encode edge properties: %w", err)
 	}
-	out := make([]byte, 1+len(canonical))
-	out[0] = EdgePropertyEncodingVersion
-	copy(out[1:], canonical)
 	return out, nil
 }
 

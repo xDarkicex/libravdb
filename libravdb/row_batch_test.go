@@ -119,3 +119,53 @@ func TestUpsertRowsJSONWALIdentity(t *testing.T) {
 		t.Fatalf("recovered edge: %#v %v", result, err)
 	}
 }
+
+func TestUpsertRowsJSONBorrowedBuffer(t *testing.T) {
+	s := edgeSession(t)
+	edgeSQL(t, s, "CREATE GRAPH TABLE borrowed (id TEXT PRIMARY KEY, title TEXT, data JSONB)")
+	edgeSQL(t, s, "BEGIN EPOCH TRANSACTION")
+	data := []byte(`[{"id":"first","title":"a\nb","data":{"nested":["saved",null]}}]`)
+	if err := s.UpsertRowsJSON("borrowed", data); err != nil {
+		t.Fatal(err)
+	}
+	clear(data)
+	if err := s.UpsertRowsJSON("borrowed", []byte(`[{"id":"second","title":"clean","data":{"new":[]}}]`)); err != nil {
+		t.Fatal(err)
+	}
+	edgeSQL(t, s, "COMMIT")
+	c, err := s.db.GetCollection("borrowed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	row, err := c.Get(context.Background(), "first")
+	if err != nil || row.Metadata["title"] != "a\nb" || row.Metadata["data"].(map[string]any)["nested"].([]any)[0] != "saved" {
+		t.Fatalf("%#v %v", row, err)
+	}
+}
+
+func TestSQLJSONOwnedProjection(t *testing.T) {
+	s := edgeSession(t)
+	edgeSQL(t, s, "CREATE TABLE isolated (id TEXT PRIMARY KEY, payload JSONB, unused JSONB)")
+	edgeSQL(t, s, `INSERT INTO isolated (id,payload,unused) VALUES ('x','{"items":["original"]}','{"other":1}')`)
+	c, err := s.db.GetCollection("isolated")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, owned, err := c.liveVirtualRecords(context.Background(), map[string]struct{}{"payload": {}})
+	if err != nil || !owned || len(rows) != 1 || len(rows[0].Metadata) != 1 {
+		t.Fatalf("projection: %#v %v %v", rows, owned, err)
+	}
+	items := rows[0].Metadata["payload"].(map[string]any)["items"].([]any)
+	items[0] = "caller"
+	check := func() any {
+		result := edgeSQL(t, s, `SELECT payload FROM isolated WHERE payload ? 'items'`)
+		return result.Results[0].Metadata["payload"].(map[string]any)["items"].([]any)[0]
+	}
+	if check() != "original" {
+		t.Fatal("mutation escaped into storage")
+	}
+	edgeSQL(t, s, `UPDATE isolated SET payload = '{"items":["changed"]}' WHERE id='x'`)
+	if check() != "changed" || items[0] != "caller" {
+		t.Fatal("retained projection changed")
+	}
+}

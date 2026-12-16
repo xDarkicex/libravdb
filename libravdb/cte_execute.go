@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -406,15 +407,7 @@ type virtualCTEContextKey struct{}
 
 type sqlJSONRuntimeContextKey struct{}
 
-var sqlJSONDecoderPool = sync.Pool{
-	New: func() interface{} {
-		decoder, err := apexjson.NewDecoder()
-		if err != nil {
-			return nil
-		}
-		return decoder
-	},
-}
+var sqlJSONDecoderPool sync.Pool
 
 type sqlJSONRuntime struct {
 	decoders []*apexjson.Decoder
@@ -434,12 +427,15 @@ func sqlJSONRuntimeFromContext(ctx context.Context) *sqlJSONRuntime {
 }
 
 func getSQLJSONDecoder() (*apexjson.Decoder, error) {
-	if pooled := sqlJSONDecoderPool.Get(); pooled != nil {
-		if dec, ok := pooled.(*apexjson.Decoder); ok && dec != nil {
-			return dec, nil
-		}
+	if dec, ok := sqlJSONDecoderPool.Get().(*apexjson.Decoder); ok {
+		return dec, nil
 	}
-	return apexjson.NewDecoder()
+	dec, err := apexjson.NewDecoder()
+	if err == nil {
+		// sync.Pool can evict a decoder at any GC. Its off-heap tape needs explicit release.
+		runtime.SetFinalizer(dec, (*apexjson.Decoder).Free)
+	}
+	return dec, err
 }
 
 func putSQLJSONDecoder(dec *apexjson.Decoder) {
@@ -463,7 +459,7 @@ func (runtime *sqlJSONRuntime) parse(raw []byte) (sqlLazyJSONValue, bool) {
 	}
 	root := decoder.Root()
 	runtime.decoders = append(runtime.decoders, decoder)
-	return sqlLazyJSONValue{raw: raw, decoder: decoder, value: root}, true
+	return sqlLazyJSONValue{raw: raw, decoder: decoder, value: root, decoderRoot: true}, true
 }
 
 func (runtime *sqlJSONRuntime) Free() {
@@ -1170,7 +1166,13 @@ func (db *Database) virtualSourceRowsForSelect(ctx context.Context, src []byte, 
 	if runtime == nil && (t.Temporal || t.TemporalLSN) {
 		return db.virtualTemporalSourceRows(ctx, src, t, col, params, outer)
 	}
+	alias := sourceSpan(src, t.Alias, t.AliasEnd)
+	if alias == "" {
+		alias = table
+	}
+	required := virtualRequiredColumns(ctx, alias, table)
 	var records []Record
+	owned := false
 	if runtime != nil {
 		records, err = runtime.epoch.listRecords(ctx, table, func() error { return runtime.charge(ctx, 1) })
 		if err == nil {
@@ -1178,19 +1180,22 @@ func (db *Database) virtualSourceRowsForSelect(ctx context.Context, src []byte, 
 			trackSQLRowsExamined(ctx, len(records))
 		}
 	} else {
-		records, err = recordsVisibleInContext(ctx, col)
+		if epochFromContext(ctx) == nil && transactionFromContext(ctx) == nil {
+			records, owned, err = col.liveVirtualRecords(ctx, required)
+		}
+		if !owned {
+			records, err = recordsVisibleInContext(ctx, col)
+		}
 	}
 	if err != nil {
 		return nil, err
 	}
-	alias := sourceSpan(src, t.Alias, t.AliasEnd)
-	if alias == "" {
-		alias = table
-	}
-	required := virtualRequiredColumns(ctx, alias, table)
 	rows := make([]virtualSQLRow, 0, len(records))
 	for _, record := range records {
-		values := cloneMetadataForVirtualColumns(record.Metadata, required)
+		values := record.Metadata
+		if !owned {
+			values = cloneMetadataForVirtualColumns(values, required)
+		}
 		if values == nil {
 			values = make(map[string]interface{})
 		}

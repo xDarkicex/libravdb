@@ -129,3 +129,35 @@ func TestJSONBWriteOwnershipAndEpochSavepoint(t *testing.T) {
 		t.Fatalf("rolled-back JSON containment result: %#v err=%v", containmentBase, err)
 	}
 }
+
+func TestSQLJSONMembershipUsesCorrectRoot(t *testing.T) {
+	rt := new(sqlJSONRuntime)
+	defer rt.Free()
+	root, ok := rt.parse([]byte(`{"parent":1,"child":{"n\u0061me":null,"dup":1,"dup":2}}`))
+	if !ok {
+		t.Fatal("parse")
+	}
+	child, ok, err := sqlLazyJSONValueFromApexWithDecoder(root.decoder.Get("child"), false, root.decoder)
+	if err != nil || !ok {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		doc  any
+		key  string
+		want bool
+	}{
+		{root, "parent", true}, {child, "parent", false}, {child, "name", true}, {child, "dup", true}, {root, "name", false},
+	} {
+		got, err := jsonAnyOrAll(tc.doc, []string{tc.key}, true)
+		if err != nil || got != tc.want {
+			t.Fatalf("membership %s = %v, %v", tc.key, got, err)
+		}
+		got, err = jsonExists(tc.doc, tc.key)
+		if err != nil || got != tc.want {
+			t.Fatalf("exists %s = %v, %v", tc.key, got, err)
+		}
+	}
+	if !root.value.Exists() {
+		t.Fatal("borrowed decoder returned early")
+	}
+}

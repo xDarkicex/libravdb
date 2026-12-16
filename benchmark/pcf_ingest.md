@@ -1,6 +1,63 @@
 # PCF ingestion on Apple Silicon
 
-## Follow-up on allocation costs
+## ApexJSON v2.1.0
+
+The [latest four fresh/replay pairs per engine](pcf_apex21.csv) used the
+same alternating order, two Neo4j warmup pairs and 1,024-row batches as the
+previous run. Native median time was **26.6% lower on fresh ingestion and
+12.0% lower on replay** than warm Neo4j on this Apple M2. The change in native
+replay time from 1.438 s to 1.436 s is within run-to-run variation.
+
+| Median milliseconds | Native fresh | Neo4j fresh | Native replay | Neo4j replay |
+|---|---:|---:|---:|---:|
+| Check schema | 89.7 | 7.2 | 0.4 | 5.7 |
+| Look up existing edges | 0.1 | 1.1 | 0.1 | 0.9 |
+| Load graph | 469.9 | 415.1 | 405.7 | 455.9 |
+| Upsert graph rows | 366.4 | 979.1 | 467.2 | 930.1 |
+| Add outgoing edges | 29.2 | 171.2 | skipped | skipped |
+| Commit and close | 381.8 | 323.5 | 344.1 | 8.1 |
+| **Total including preprocessing** | **1,583.5** | **2,156.7** | **1,435.8** | **1,631.0** |
+
+With one decoder per SQL session, the CGo adapter borrows input for the
+duration of each batch. The executor owns retained strings before the
+decoder resets. The heap probe below measured 1,725 MB, 12.20 million
+allocations and seven collections across three replays in each of two
+processes. Compared with 9098084, allocated bytes fell 5.6% and object
+count fell 3.6%. Median peak RSS of the four native PCF Python processes
+was 997 MB including the embedded engine. Neo4j runs in a separate JVM.
+
+### Isolating the module upgrade
+
+[Five samples per benchmark](apex21_consumer.csv) use the
+[ApexJSON consumer overlay](https://github.com/xDarkicex/apexJSON/blob/v2.1.0/v2/testdata/libravdb/apex_consumer_test.go)
+on each build with its own pinned go.mod. Times are medians in microseconds.
+The last column shows allocations per operation before and after migration.
+
+| Operation | v2.0.4 at 9098084 | v2.1.0 at c32067d | Migrated | Allocations |
+|---|---:|---:|---:|---:|
+| Encode graph statistics | 39.73 | 10.69 | 10.77 | 528 → 6 |
+| Decode graph statistics | 17.16 | 9.14 | 8.94 | 270 → 14 |
+| Raw membership, 64 keys | 65.37 | 16.27 | 15.82 | 1 → 0 |
+| SQL membership, 1 key | 515.19 | 525.99 | 270.19 | 760 → 564 |
+| SQL membership, 64 keys | 628.32 | 607.37 | 368.87 | 892 → 696 |
+
+The 64-key SQL query allocated 1,332,568, 1,332,565 and 728,774 bytes
+per operation respectively. Live single-file reads now project before copying
+and transfer owned fields into SQL rows. Epoch, sharded and temporal reads
+retain their previous isolation paths. The raw 64-key case still averaged
+2 bytes per operation despite rounding to zero allocations. Peak RSS of
+the benchmark processes was 47.7, 35.2 and 38.9 MB respectively. Other
+tests ran on the machine during parts of the series, so timings are
+indicative and allocation counts are the more stable comparison.
+
+To reproduce, follow the [upgrade guide](https://github.com/xDarkicex/apexJSON/blob/v2.1.0/v2/LIBRAVDB_HANDOFF.md)
+and omit the local replacement from its overlay script. Use the same overlay
+for all three checkouts, with Go 1.25.7, eight logical CPUs, 350 ms per
+benchmark and five samples. The PCF pairs preceded the final nested-key
+guard and SQL allocation refinements. The heap and recovery probes were
+repeated after those changes.
+
+## Follow-up on allocation costs at 9098084
 
 Across [four pairs per engine](pcf_after.csv), native batches took **23.6%
 less time on fresh ingestion and 10.5% less on replay** than warm Neo4j.

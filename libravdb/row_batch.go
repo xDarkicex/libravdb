@@ -1,6 +1,7 @@
 package libravdb
 
 import (
+	"bytes"
 	"fmt"
 	"strings"
 
@@ -31,14 +32,29 @@ func (s *SQLSession) UpsertRowsJSON(table string, data []byte) error {
 	if col.Dimension() != 0 || !physicalIDTarget(exec.compositePrimaryKeyColumns(table, []string{"id"})) || autoIncrementID(col) || isSystemTableName(table) {
 		return fmt.Errorf("row batch requires a metadata table with an explicit id primary key")
 	}
-	root := apexjson.Get(data)
+	// s.mu gives this tape a single owner. The insert executor consumes all
+	// borrowed spans synchronously and converts retained fields to owned values.
+	if s.rowDecoder == nil {
+		s.rowDecoder, err = apexjson.NewDecoder()
+		if err != nil {
+			return err
+		}
+	}
+	defer s.rowDecoder.Reset()
+	if err := s.rowDecoder.Parse(data); err != nil {
+		return fmt.Errorf("expected row array: %w", err)
+	}
+	root := s.rowDecoder.Root()
 	if root.Type() != apexjson.TypeArray {
 		return fmt.Errorf("expected row array")
 	}
 	plan := &optimizer.PhysicalPlan{CollectionName: table, InsertConflictAction: 2, InsertConflictColumns: []string{"id"}}
 	positions := make(map[string]int)
-	rows := root.Array()
-	for i, row := range rows {
+	// Count via subtree skips to size the flat insert plan without a []Value.
+	n := countApexJSONArray(root)
+	rows := root.ArrayIter()
+	for rows.Next() {
+		i, row := rows.Index(), rows.Value()
 		if row.Type() != apexjson.TypeObject {
 			return fmt.Errorf("expected object at row %d", i)
 		}
@@ -63,10 +79,10 @@ func (s *SQLSession) UpsertRowsJSON(table string, data []byte) error {
 				return fmt.Errorf("expected id and at least one data column")
 			}
 			// Bound allocation even for a wide first row followed by empty objects.
-			if len(positions) > len(data)/len(rows) {
+			if len(positions) > len(data)/n {
 				return fmt.Errorf("missing fields")
 			}
-			plan.InsertValues = make([][]byte, len(rows)*len(positions))
+			plan.InsertValues = make([][]byte, n*len(positions))
 			plan.InsertValueNull = make([]bool, len(plan.InsertValues))
 		}
 		fields := row.ObjectIter()
@@ -80,7 +96,7 @@ func (s *SQLSession) UpsertRowsJSON(table string, data []byte) error {
 			}
 			count++
 			v := fields.Value()
-			if key == "id" && (v.Type() != apexjson.TypeString || v.Str() == "") {
+			if key == "id" && (v.Type() != apexjson.TypeString || len(v.Bytes()) == 0) {
 				return fmt.Errorf("invalid id at row %d", i)
 			}
 			typ := cfg.MetadataSchema[key]
@@ -90,7 +106,11 @@ func (s *SQLSession) UpsertRowsJSON(table string, data []byte) error {
 			case typ == JSONField || typ == JSONBField:
 				plan.InsertValues[idx] = v.RawJSON()
 			case v.Type() == apexjson.TypeString:
-				plan.InsertValues[idx] = []byte(v.Str())
+				raw := v.Bytes()
+				if bytes.IndexByte(raw, '\\') >= 0 {
+					raw = v.AppendString(make([]byte, 0, len(raw)))
+				}
+				plan.InsertValues[idx] = raw
 			case v.Type() == apexjson.TypeNumber || v.Type() == apexjson.TypeBool:
 				plan.InsertValues[idx] = v.Bytes()
 			default:
@@ -101,7 +121,7 @@ func (s *SQLSession) UpsertRowsJSON(table string, data []byte) error {
 			return fmt.Errorf("missing field in row %d", i)
 		}
 	}
-	if len(rows) == 0 {
+	if n == 0 {
 		return nil
 	}
 	_, err = exec.executeInsert(ctx, plan)

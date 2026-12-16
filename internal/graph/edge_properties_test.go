@@ -63,3 +63,25 @@ func TestEdgePropertiesFollowNodeOwnedPagesAndTraversal(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestEdgePropertiesEnvelopeOwnership(t *testing.T) {
+	input := []byte(` {"z":[1,null],"a":"first","a":"last"} `)
+	envelope, err := NormalizeEdgeProperties(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clear(input)
+	for _, raw := range []string{`{"a":1}`, `{"b":[]}`, `{"new":"changed"}`} {
+		if _, err := NormalizeEdgeProperties([]byte(raw)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(envelope) == 0 || envelope[0] != EdgePropertyEncodingVersion || string(envelope[1:]) != `{"a":"last","z":[1,null]}` {
+		t.Fatalf("unexpected envelope %q", envelope)
+	}
+	for _, invalid := range []string{`{"unfinished":`, `["array"]`, `false`} {
+		if got, err := NormalizeEdgeProperties([]byte(invalid)); err == nil || got != nil {
+			t.Fatalf("accepted %q: %q, %v", invalid, got, err)
+		}
+	}
+}

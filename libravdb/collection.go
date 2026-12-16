@@ -2391,6 +2391,32 @@ func (c *Collection) iterateProjected(ctx context.Context, columns []string, fn 
 	return nil
 }
 
+// liveVirtualRecords transfers isolated storage copies to one SQL consumer.
+// Storage without an explicit ownership contract uses the normal clone path.
+func (c *Collection) liveVirtualRecords(ctx context.Context, fields map[string]struct{}) ([]Record, bool, error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.closed {
+		return nil, true, ErrCollectionClosed
+	}
+	store, ok := c.storage.(interface {
+		IterateOwned(context.Context, map[string]struct{}, func(*index.VectorEntry) error) error
+	})
+	if !ok || c.shards != nil {
+		return nil, false, nil
+	}
+	n, _ := c.storage.Count(ctx)
+	records := make([]Record, 0, min(max(n, 0), 65536))
+	err := store.IterateOwned(ctx, fields, func(entry *index.VectorEntry) error {
+		records = append(records, recordFromIndexEntry(entry))
+		return nil
+	})
+	if err == nil {
+		trackSQLRowsExamined(ctx, len(records))
+	}
+	return records, true, err
+}
+
 // ListAll returns all persisted records in the collection.
 func (c *Collection) ListAll(ctx context.Context) ([]Record, error) {
 	// Count is only a capacity hint. Iteration determines visibility and errors.
