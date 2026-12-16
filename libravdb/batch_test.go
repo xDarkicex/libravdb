@@ -1134,6 +1134,7 @@ func TestShardedBatchInsertParallelizesAcrossShards(t *testing.T) {
 	for batchIdx, result := range results {
 		if result == nil {
 			t.Fatalf("Batch %d result is nil", batchIdx)
+			return
 		}
 		if result.Successful != entryCount {
 			t.Errorf("Batch %d: expected %d successful inserts, got %d", batchIdx, entryCount, result.Successful)

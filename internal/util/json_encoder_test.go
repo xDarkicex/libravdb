@@ -10,6 +10,7 @@ func TestJSONEncoder_PoolAndCapacity(t *testing.T) {
 	enc1 := AcquireJSONEncoder(0)
 	if enc1 == nil {
 		t.Fatal("expected non-nil encoder")
+		return
 	}
 	if cap(enc1.Buf) < minPooledEncoderCapacity {
 		t.Fatalf("expected cap >= %d, got %d", minPooledEncoderCapacity, cap(enc1.Buf))
