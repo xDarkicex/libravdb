@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 
+	apexjson "github.com/xDarkicex/apexJSON/v2"
 	"github.com/xDarkicex/lexer"
 	"github.com/xDarkicex/lexer/parser"
 	"github.com/xDarkicex/libravdb/internal/graph"
@@ -33,6 +34,7 @@ func (c *sessionEpochContext) Value(key any) any {
 }
 
 type SQLSession struct {
+	rowDecoder  *apexjson.Decoder
 	db          *Database
 	mu          sync.Mutex
 	epoch       *EpochTx
@@ -272,6 +274,10 @@ func (s *SQLSession) Close() error {
 		return nil
 	}
 	s.closed = true
+	if s.rowDecoder != nil {
+		s.rowDecoder.Free()
+		s.rowDecoder = nil
+	}
 	if s.epoch != nil {
 		_ = s.epoch.Rollback(context.Background())
 		s.epoch = nil

@@ -272,6 +272,7 @@ func TestShardedCollectionStatsAggregation(t *testing.T) {
 	stats := collection.Stats(context.Background())
 	if stats == nil {
 		t.Fatal("Stats() returned nil")
+		return
 	}
 	if stats.VectorCount != 3 {
 		t.Fatalf("expected VectorCount 3, got %d", stats.VectorCount)
@@ -317,6 +318,7 @@ func TestShardedCollectionGetMemoryUsage(t *testing.T) {
 	}
 	if usage == nil {
 		t.Fatal("GetMemoryUsage() returned nil")
+		return
 	}
 	if usage.Total == 0 {
 		t.Log("Warning: Total memory usage is 0 (may be expected for small collections)")

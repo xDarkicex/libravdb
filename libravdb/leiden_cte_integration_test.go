@@ -78,6 +78,7 @@ JOIN local_clusters c ON d.node_id = c.node_id`
 
 	if results == nil {
 		t.Fatal("results must not be nil")
+		return
 	}
 	t.Logf("CTE JOIN returned %d rows", len(results.Results))
 

@@ -67,6 +67,7 @@ func TestExecutor_LiveGraphResultResolution(t *testing.T) {
 
 	if results == nil {
 		t.Fatal("expected non-nil results")
+		return
 	}
 	if len(results.Results) == 0 {
 		t.Fatal("expected at least one result row from GRAPH_TABLE MATCH")

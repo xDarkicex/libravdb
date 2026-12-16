@@ -1,0 +1,227 @@
+package libravdb
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"reflect"
+	"strings"
+	"testing"
+)
+
+func TestUpsertRowsJSONMatchesSQL(t *testing.T) {
+	s := edgeSession(t)
+	ctx := context.Background()
+	for _, table := range []string{"via_sql", "via_batch"} {
+		edgeSQL(t, s, "CREATE GRAPH TABLE "+table+" (id TEXT PRIMARY KEY, title TEXT NOT NULL, keep TEXT, data JSONB)")
+		edgeSQL(t, s, "INSERT INTO "+table+" (id,title,keep) VALUES ('x','old','retained')")
+	}
+	data := []byte(`[{"id":"x","title":"first","data":null},{"id":"y","title":"","data":[1,true,null]},{"data":{"nested":[1,"a\\b"]},"title":"last","id":"x"}]`)
+	if s.UpsertRowsJSON("via_batch", data) == nil {
+		t.Fatal("accepted batch outside epoch")
+	}
+	edgeSQL(t, s, "BEGIN EPOCH TRANSACTION")
+	if err := s.UpsertRowsJSON("via_batch", data); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.QueryWithParams(`INSERT INTO via_sql (id,title,data) VALUES ('x','first',NULL),('y','','[1,true,null]'),('x','last',$obj) ON CONFLICT (id) DO UPDATE SET title = EXCLUDED.title, data = EXCLUDED.data`, QueryParams{"obj": `{"nested":[1,"a\\b"]}`}); err != nil {
+		t.Fatal(err)
+	}
+	edgeSQL(t, s, "COMMIT")
+	a, _ := s.db.GetCollection("via_sql")
+	b, _ := s.db.GetCollection("via_batch")
+	for _, id := range []string{"x", "y"} {
+		expected, err := a.Get(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		actual, err := b.Get(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(expected.Metadata, actual.Metadata) || actual.Version != expected.Version {
+			t.Fatalf("%s got %#v want %#v", id, actual, expected)
+		}
+	}
+	for _, bad := range []string{`[{"id":"x","title":"ok"},{"id":"y","title":null}]`, `[{"id":"x","title":"a","title":"b"}]`, `[{"id":"x","unknown":"a"}]`, `[{"id":"x","title":"a"},{"id":"y"}]`, `[{"id":"x","title":"a"},`} {
+		edgeSQL(t, s, "BEGIN EPOCH TRANSACTION")
+		if err := s.UpsertRowsJSON("via_batch", []byte(bad)); err == nil {
+			t.Fatalf("accepted %s", bad)
+		}
+		edgeSQL(t, s, "ROLLBACK")
+		x, err := b.Get(ctx, "x")
+		if err != nil || x.Metadata["title"] != "last" || x.Metadata["keep"] != "retained" {
+			t.Fatalf("rollback: %#v %v", x, err)
+		}
+	}
+}
+
+func TestUpsertRowsJSONLargeDocument(t *testing.T) {
+	s := edgeSession(t)
+	edgeSQL(t, s, "CREATE GRAPH TABLE objects (id TEXT PRIMARY KEY, data JSONB)")
+	edgeSQL(t, s, "BEGIN EPOCH TRANSACTION")
+	input := fmt.Sprintf(`[{"id":"x","data":[%s1]}]`, strings.Repeat("0,", 5000))
+	if err := s.UpsertRowsJSON("objects", []byte(input)); err != nil {
+		t.Fatal(err)
+	}
+	edgeSQL(t, s, "COMMIT")
+	c, _ := s.db.GetCollection("objects")
+	r, err := c.Get(context.Background(), "x")
+	if err != nil || len(r.Metadata["data"].([]interface{})) != 5001 {
+		t.Fatal("large array lost", err)
+	}
+}
+
+// Copy the live file after the update to exercise recovery without a clean
+// shutdown checkpoint replacing the committed WAL image.
+func TestUpsertRowsJSONWALIdentity(t *testing.T) {
+	ctx := context.Background()
+	path := t.TempDir() + "/live.db"
+	db, err := Open(WithStoragePath(path), WithMetrics(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	s, err := db.NewSQLSession(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	edgeSQL(t, s, "CREATE GRAPH TABLE nodes (id TEXT PRIMARY KEY, title TEXT)")
+	edgeSQL(t, s, "CREATE EDGE TYPE LINKED")
+	for i := 0; i < 2; i++ {
+		edgeSQL(t, s, "BEGIN EPOCH TRANSACTION")
+		input := fmt.Sprintf(`[{"id":"a","title":"first"},{"id":"b","title":"v%d"}]`, i)
+		if err := s.UpsertRowsJSON("nodes", []byte(input)); err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			if err := s.AddOutgoingEdges("nodes", "a", "LINKED", "nodes", []string{"b"}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		edgeSQL(t, s, "COMMIT")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path+".copy", data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	recovered, err := Open(WithStoragePath(path+".copy"), WithMetrics(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer recovered.Close()
+	result, err := recovered.Query(ctx, "MATCH (a:nodes)-[:LINKED]->(b:nodes) RETURN b.title AS title")
+	if err != nil || len(result.Results) != 1 || result.Results[0].Metadata["title"] != "v1" {
+		t.Fatalf("recovered edge: %#v %v", result, err)
+	}
+}
+
+func TestUpsertRowsJSONBorrowedBuffer(t *testing.T) {
+	s := edgeSession(t)
+	edgeSQL(t, s, "CREATE GRAPH TABLE borrowed (id TEXT PRIMARY KEY, title TEXT, data JSONB)")
+	edgeSQL(t, s, "BEGIN EPOCH TRANSACTION")
+	data := []byte(`[{"id":"first","title":"a\nb","data":{"nested":["saved",null]}}]`)
+	if err := s.UpsertRowsJSON("borrowed", data); err != nil {
+		t.Fatal(err)
+	}
+	clear(data)
+	if err := s.UpsertRowsJSON("borrowed", []byte(`[{"id":"second","title":"clean","data":{"new":[]}}]`)); err != nil {
+		t.Fatal(err)
+	}
+	edgeSQL(t, s, "COMMIT")
+	c, err := s.db.GetCollection("borrowed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	row, err := c.Get(context.Background(), "first")
+	if err != nil || row.Metadata["title"] != "a\nb" || row.Metadata["data"].(map[string]any)["nested"].([]any)[0] != "saved" {
+		t.Fatalf("%#v %v", row, err)
+	}
+}
+
+func TestSQLJSONOwnedProjection(t *testing.T) {
+	s := edgeSession(t)
+	edgeSQL(t, s, "CREATE TABLE isolated (id TEXT PRIMARY KEY, payload JSONB, unused JSONB)")
+	edgeSQL(t, s, `INSERT INTO isolated (id,payload,unused) VALUES ('x','{"items":["original"]}','{"other":1}')`)
+	c, err := s.db.GetCollection("isolated")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, owned, err := c.liveVirtualRecords(context.Background(), map[string]struct{}{"payload": {}})
+	if err != nil || !owned || len(rows) != 1 || len(rows[0].Metadata) != 1 {
+		t.Fatalf("projection: %#v %v %v", rows, owned, err)
+	}
+	items := rows[0].Metadata["payload"].(map[string]any)["items"].([]any)
+	items[0] = "caller"
+	check := func() any {
+		result := edgeSQL(t, s, `SELECT payload FROM isolated WHERE payload ? 'items'`)
+		return result.Results[0].Metadata["payload"].(map[string]any)["items"].([]any)[0]
+	}
+	if check() != "original" {
+		t.Fatal("mutation escaped into storage")
+	}
+	edgeSQL(t, s, `UPDATE isolated SET payload = '{"items":["changed"]}' WHERE id='x'`)
+	if check() != "changed" || items[0] != "caller" {
+		t.Fatal("retained projection changed")
+	}
+}
+
+func TestUpsertRowsJSONPartialReplayAcrossBlocks(t *testing.T) {
+	s := edgeSession(t)
+	edgeSQL(t, s, "CREATE GRAPH TABLE items (id TEXT PRIMARY KEY, title TEXT, keep TEXT)")
+	const count = 4100
+	for pass := range 2 {
+		rows := make([]string, count)
+		for i := range rows {
+			if pass == 0 {
+				rows[i] = fmt.Sprintf(`{"id":"r%d","title":"old","keep":"k%d"}`, i, i)
+			} else {
+				rows[i] = fmt.Sprintf(`{"id":"r%d","title":"new%d"}`, i, i)
+			}
+		}
+		edgeSQL(t, s, "BEGIN EPOCH TRANSACTION")
+		if err := s.UpsertRowsJSON("items", []byte("["+strings.Join(rows, ",")+"]")); err != nil {
+			t.Fatal(err)
+		}
+		edgeSQL(t, s, "COMMIT")
+	}
+	col, err := s.db.GetCollection("items")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range count {
+		row, err := col.Get(context.Background(), fmt.Sprintf("r%d", i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if row.Version != 2 || row.Metadata["keep"] != fmt.Sprintf("k%d", i) || row.Metadata["title"] != fmt.Sprintf("new%d", i) {
+			t.Fatalf("bad replay at %d: %#v", i, row)
+		}
+	}
+
+	ops := make([]txMutation, 1024)
+	for i := range ops {
+		ops[i] = txMutation{collection: "items", id: fmt.Sprintf("r%d", i), kind: txMutationUpdate, metadata: map[string]any{"title": "pending"}, expectedVersion: 2, hasExpectedVersion: true}
+	}
+	flat := bulkMetadataUpdates(col, "items", ops)
+	if flat == nil {
+		t.Fatal("unique update batch missed bulk path")
+		return
+	}
+	state := txCommitState{collections: map[string]*txCollectionState{"items": {collection: col, flat: flat}}}
+	if err := state.validateCAS(); err != nil {
+		t.Fatal(err)
+	}
+	flat.entries[400].expectedVersion = 1
+	if state.validateCAS() == nil {
+		t.Fatal("bulk update accepted stale version")
+	}
+	ops[400].id = ops[401].id
+	if bulkMetadataUpdates(col, "items", ops) != nil {
+		t.Fatal("duplicate ID lost mutation order")
+	}
+}

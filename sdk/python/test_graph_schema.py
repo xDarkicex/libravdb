@@ -190,3 +190,31 @@ def test_packed_edge_ownership(tmp_path):
         assert [(r["metadata"]["dst"], r["metadata"]["note"]) for r in rows] == [("a", "second")]
     finally:
         db.close()
+
+
+def test_native_upsert_rows(tmp_path):
+    db = LibraVDB(str(tmp_path / "rows.db"))
+    try:
+        db.query("CREATE GRAPH TABLE pages (id TEXT PRIMARY KEY, title TEXT, attrs JSONB)")
+        with db.begin_epoch() as ep:
+            ep.upsert_rows("pages", [
+                {"id": "1", "title": "first", "attrs": {"nested": [1, True, None]}},
+                {"title": "second", "id": "2", "attrs": {"text": "λ"}},
+            ])
+        with db.begin_epoch() as ep:
+            ep.upsert_rows("pages", [{"id": "1", "title": "revised"}])
+        try:
+            with db.begin_epoch() as ep:
+                ep.upsert_rows("pages", [{"id": "1", "title": "rolled back"}])
+                ep.upsert_rows("pages", [{"id": "3", "unknown": "bad"}])
+        except RuntimeError as exc:
+            assert "unsupported column" in str(exc)
+        else:
+            raise AssertionError("unknown column accepted")
+        rows = db.query("SELECT * FROM pages")["results"]
+        by_id = {r["id"]: r["metadata"] for r in rows}
+        assert by_id["1"]["title"] == "revised"
+        assert by_id["1"]["attrs"] == {"nested": [1, True, None]}
+        assert by_id["2"]["attrs"] == {"text": "λ"}
+    finally:
+        db.close()

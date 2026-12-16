@@ -124,3 +124,38 @@ func TestPersist_SaveLoadDisk(t *testing.T) {
 		t.Fatalf("Len() = %d, want 100", tree2.Len())
 	}
 }
+
+func TestPersistPageMatchesLegacyFields(t *testing.T) {
+	tree, err := New(DefaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tree.Close()
+	for i := range 500 {
+		if err := tree.Insert(context.Background(), []byte(fmt.Sprintf("k%06d", i)), []byte("value")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, id := range tree.pageReg.snapshotIDs() {
+		page := tree.pageReg.get(id)
+		h := &page.Header
+		var old, got bytes.Buffer
+		if err := writeFields(&old, id, h.Flags, h.Count, h.RightSibling, h.LeftSibling, h.FirstChild, h.Lower, h.Upper, h.Generation); err != nil {
+			t.Fatal(err)
+		}
+		for i := range int(h.Count) {
+			n := page.NodeAt(i)
+			if err := writeFields(&old, n.KeyLen, n.ValLen, n.Child); err != nil {
+				t.Fatal(err)
+			}
+			old.Write(n.Key())
+			old.Write(n.Value())
+		}
+		if err := serializePage(&got, page, id); err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(old.Bytes(), got.Bytes()) {
+			t.Fatalf("page %d wire format changed", id)
+		}
+	}
+}

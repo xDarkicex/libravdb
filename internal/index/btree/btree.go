@@ -30,17 +30,18 @@ func DefaultConfig() Config {
 // a modestly-sized ShardedFreeList. When one segment is exhausted, a new one is
 // created and appended. This avoids pre-allocating large pools for small tables.
 type BTree struct {
-	cfg          Config
-	pageReg      *pageRegistry
-	pagePools    []*memory.ShardedFreeList
-	pageSegments map[uint32]uint8 // slot ID → pool segment index
-	pageOwners   map[*BTreePage]*memory.ShardedFreeList
-	poolsMu      sync.RWMutex
-	rootID       atomic.Uint32
-	gen          atomic.Uint32
-	mu           sync.Mutex
-	closed       bool
-	nodeCount    atomic.Int64
+	cfg            Config
+	pageReg        *pageRegistry
+	pagePools      []*memory.ShardedFreeList
+	pageSegments   map[uint32]uint8 // slot ID → pool segment index
+	pageOwners     map[*BTreePage]*memory.ShardedFreeList
+	poolsMu        sync.RWMutex
+	allocationHint int
+	rootID         atomic.Uint32
+	gen            atomic.Uint32
+	mu             sync.Mutex
+	closed         bool
+	nodeCount      atomic.Int64
 }
 
 const segmentPages = 1024 // 4MB per segment (1024 × 4096)
@@ -95,10 +96,13 @@ func (t *BTree) allocateSlot() (*memory.ShardedFreeList, int, []byte, error) {
 	t.poolsMu.Lock()
 	defer t.poolsMu.Unlock()
 
-	// Try newest segment first for locality
-	for i := len(t.pagePools) - 1; i >= 0; i-- {
+	// Exhaustion triggers a full reclamation pass in each pool. Keep
+	// allocating from the last successful segment until it runs out.
+	for probe := 0; probe < len(t.pagePools); probe++ {
+		i := (t.allocationHint + probe) % len(t.pagePools)
 		slot, err := t.pagePools[i].Allocate()
 		if err == nil {
+			t.allocationHint = i
 			return t.pagePools[i], i, slot, nil
 		}
 		if err != memory.ErrFreelistExhausted {
@@ -116,6 +120,7 @@ func (t *BTree) allocateSlot() (*memory.ShardedFreeList, int, []byte, error) {
 	if err != nil {
 		return nil, 0, nil, err
 	}
+	t.allocationHint = idx
 	return pool, idx, slot, nil
 }
 

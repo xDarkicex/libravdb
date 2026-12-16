@@ -26,6 +26,26 @@ switching tags so the loaded library matches the checkout. Release builds
 use the tag for the package version and test each native library before
 assembling the wheel.
 
+## Upsert metadata rows in an epoch
+
+Rebuild the native library before using `SQLSession.upsert_rows`. Each
+batch uses one table with a physical string `id` primary key, no vector
+column, and the same field names in every row. Pass JSON columns as Python
+values. A top-level `None` writes SQL NULL. On conflict, supplied fields
+replace their previous values and omitted columns retain theirs.
+
+```python
+db.query("CREATE GRAPH TABLE IF NOT EXISTS pages (id TEXT PRIMARY KEY, title TEXT, attrs JSONB)")
+with db.begin_epoch() as ep:
+    ep.upsert_rows("pages", [
+        {"id": "p1", "title": "Introduction", "attrs": {"page": 1}},
+        {"id": "p2", "title": "Methods", "attrs": {"page": 2}},
+    ])
+```
+
+Keep related batches and graph writes inside the same epoch. Let errors
+propagate out of the context manager so it rolls back all staged rows.
+
 ## Cross-table edges
 
 Once both graph tables, their rows and the edge type exist, bind the properties

@@ -10,6 +10,7 @@ import (
 	"sort"
 
 	"github.com/xDarkicex/libravdb/internal/storage"
+	"github.com/xDarkicex/libravdb/internal/util"
 )
 
 type changeMutation struct {
@@ -43,8 +44,28 @@ type stagedChangeCommit struct {
 // prepareChanges runs before append releases pooled WAL payloads. Only small
 // identifiers are retained; vectors and metadata never enter the feed.
 func prepareChanges(frames []walRecord) (stagedChangeCommit, error) {
+	return prepareLiveChanges(frames, nil, nil)
+}
+
+// prepareLiveChanges can reuse immutable identifiers already owned by the
+// committing epoch. Recovery and callers with borrowed inputs decode the
+// identifiers from the WAL and retain independent copies.
+func prepareLiveChanges(frames []walRecord, ops []storage.TxOperation, puts []pendingPut) (stagedChangeCommit, error) {
 	var result stagedChangeCommit
-	for _, frame := range frames {
+	if len(puts) > 0 {
+		// One change per operation, even when an edge block uses one frame.
+		result.Rows = make([]changeMutation, 0, len(ops))
+	}
+	for i, frame := range frames {
+		if len(puts) > 0 && i == puts[0].frame {
+			op := &ops[puts[0].op]
+			puts = puts[1:]
+			// Preserve codec truncation semantics for overlong identifiers.
+			if len(op.Collection) <= util.MaxStringLen && len(op.ID) <= util.MaxStringLen {
+				result.Rows = append(result.Rows, changeMutation{LSN: frame.Header.LSN, Collection: op.Collection, ID: op.ID, Operation: "record_put"})
+				continue
+			}
+		}
 		if frame.Header.RecordType == recordTypeTxCommit {
 			result.LSN = frame.Header.LSN
 			payload, ok := decodeTxCommitPayload(frame.Payload)
@@ -81,8 +102,8 @@ func prepareChanges(frames []walRecord) (stagedChangeCommit, error) {
 	return result, nil
 }
 
-func (e *Engine) stageChanges(frames []walRecord) error {
-	commit, err := prepareChanges(frames)
+func (e *Engine) stageChanges(frames []walRecord, ops []storage.TxOperation, puts []pendingPut) error {
+	commit, err := prepareLiveChanges(frames, ops, puts)
 	if err != nil {
 		return err
 	}

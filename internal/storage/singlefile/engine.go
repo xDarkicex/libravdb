@@ -10,8 +10,10 @@ import (
 	"io"
 	"log"
 	"math"
+	"math/bits"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -257,6 +259,7 @@ type persistedCollection struct {
 	// endLSN == 0 is the live one (mirrored in Records). Older versions are
 	// retained for temporal queries and never mutated in place.
 	HistoricalVersions map[string][]recordVersion `json:"historical_versions,omitempty"`
+	historyFree        [4][]recordVersion
 	// vectorSFLs is an append-only chain of bounded fixed-capacity allocators.
 	// ShardedFreeList intentionally precomputes capacity-proportional metadata;
 	// a single database-sized instance therefore should not be used as a
@@ -410,6 +413,9 @@ type Engine struct {
 		flushSignalPending int32
 		pendingWaiters     int32
 	}
+	checkpointDone       chan struct{}
+	checkpointCapturedFn func() // test hook after freezing a background image
+	changeGeneration     uint64
 	dirtyOps             int
 	compactionErrors     uint64
 	lastTxID             atomic.Uint64
@@ -524,6 +530,7 @@ func (e *Engine) CompactTemporalHistory(retainLSN uint64) (uint64, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
+	e.changeGeneration++
 	prunedRecords := 0
 	prunedEdges := 0
 
@@ -542,6 +549,7 @@ func (e *Engine) CompactTemporalHistory(retainLSN uint64) (uint64, error) {
 					kept = append(kept, v)
 				}
 			}
+			clear(versions[len(kept):])
 			if len(kept) == 0 {
 				delete(col.HistoricalVersions, id)
 				prunedRecords += len(versions)
@@ -2212,6 +2220,9 @@ func (e *Engine) applyCommittedFrames(
 	deltaProvider IncrementalIndexRecoveryProvider,
 ) error {
 	commitLSN := frames[len(frames)-1].Header.LSN
+	if err := expandRepeatPrefixes(frames); err != nil {
+		return err
+	}
 	if err := e.replayChanges(frames); err != nil {
 		return err
 	}
@@ -2298,7 +2309,7 @@ func (e *Engine) applyCommittedFrames(
 			}
 			e.applyEdgeKindCreate(payload.Name, payload.Kind, payload.Undirected)
 		case recordTypeRecordPut:
-			payload, err := decodeRecordPutPayloadBinary(record.Payload)
+			payload, err := e.replayPut(record.Payload)
 			if err != nil {
 				return err
 			}
@@ -2496,7 +2507,7 @@ func (e *Engine) rememberTombstonedGraphNodeID(id uint64) {
 }
 
 func (e *Engine) applyRecordPut(payload recordPutPayload, lsn uint64) error {
-	return e.applyRecordPutFields(payload.Collection, payload.ID, payload.Ordinal, payload.GraphNodeID, payload.Vector, payload.Metadata, lsn, false)
+	return e.applyRecordPutFields(payload.Collection, payload.ID, payload.Ordinal, payload.GraphNodeID, payload.Vector, cloneMetadata(payload.Metadata), lsn, false)
 }
 
 // sflMetadataOverhead is the minimum reserved bytes at the start of each
@@ -2577,6 +2588,10 @@ func (c *persistedCollection) storeVectorOffHeap(ordinal uint32, vector []float3
 	if len(vector) != c.Config.Dimension {
 		return nil, fmt.Errorf("vector dimension %d != collection dimension %d", len(vector), c.Config.Dimension)
 	}
+	// Metadata-only rows have no vector payload or slot to reclaim.
+	if c.Config.Dimension == 0 {
+		return nil, nil
+	}
 	if err := c.initVectorSFL(); err != nil {
 		return nil, err
 	}
@@ -2634,9 +2649,6 @@ func (c *persistedCollection) storeVectorOffHeap(ordinal uint32, vector []float3
 	}
 	c.vectorSlots[ordinal] = slot
 	c.vectorSlotSegments[ordinal] = uint32(segment)
-	if c.Config.Dimension == 0 {
-		return nil, nil
-	}
 	return unsafe.Slice((*float32)(unsafe.Pointer(&data[0])), c.Config.Dimension), nil
 }
 
@@ -2666,7 +2678,40 @@ func (c *persistedCollection) freeVectorSFLs() {
 	c.vectorSlotSegments = nil
 }
 
-func (e *Engine) applyRecordPutFields(collectionName, id string, ordinal uint32, graphNodeID uint64, vector []float32, metadata map[string]interface{}, lsn uint64, adopt bool) error {
+// Allocate short histories from bounded blocks of 1, 2, 4 or 8 slots.
+// Cap every slice at its own boundary. Clearing retired slots releases
+// payloads even while adjacent histories keep the block live.
+func (c *persistedCollection) archive(id string, v recordVersion) {
+	if c.HistoricalVersions == nil {
+		c.HistoricalVersions = make(map[string][]recordVersion)
+	}
+	old := c.HistoricalVersions[id]
+	if len(old) == cap(old) && len(old) < 8 && c.Config.Dimension == 0 && len(c.HistoricalVersions) >= 128 {
+		class := bits.Len(uint(len(old)))
+		width := 1 << class
+		block := c.historyFree[class]
+		if len(block) == 0 {
+			block = make([]recordVersion, 256)
+		}
+		next := block[: len(old)+1 : width]
+		copy(next, old)
+		next[len(old)] = v
+		c.HistoricalVersions[id] = next
+		c.historyFree[class] = block[width:]
+		if len(c.historyFree[class]) == 0 {
+			c.historyFree[class] = nil
+		}
+		clear(old)
+		return
+	}
+	c.HistoricalVersions[id] = append(old, v)
+	if len(old) == cap(old) && len(old) <= 8 {
+		clear(old)
+	}
+}
+
+// applyRecordPutFields takes ownership of metadata. Callers must isolate it from user input.
+func (e *Engine) applyRecordPutFields(collectionName, id string, ordinal uint32, graphNodeID uint64, vector []float32, metadata map[string]interface{}, lsn uint64, reversePublished bool) error {
 	collection := e.state.Collections[collectionName]
 	if collection == nil || collection.Deleted {
 		return fmt.Errorf("collection %s not found during replay", collectionName)
@@ -2700,10 +2745,7 @@ func (e *Engine) applyRecordPutFields(collectionName, id string, ordinal uint32,
 			EndLSN:   lsn,
 			Ordinal:  current.Ordinal,
 		}
-		if collection.HistoricalVersions == nil {
-			collection.HistoricalVersions = make(map[string][]recordVersion)
-		}
-		collection.HistoricalVersions[id] = append(collection.HistoricalVersions[id], archived)
+		collection.archive(id, archived)
 		current.CreatedLSN = lsn
 		current.Version++
 	}
@@ -2718,19 +2760,15 @@ func (e *Engine) applyRecordPutFields(collectionName, id string, ordinal uint32,
 		return fmt.Errorf("store vector off-heap: %w", err)
 	}
 	current.Vector = owned
-	if adopt {
-		current.Metadata = metadata
-	} else {
-		current.Metadata = cloneMetadata(metadata)
-	}
+	current.Metadata = metadata
 	current.GraphNodeID = graphNodeID
 	current.UpdatedLSN = lsn
 	collection.UpdatedLSN = lsn
-	// During WAL replay (adopt=false), reserve the replayed ID in the
+	// During WAL replay, reserve the replayed ID in the
 	// allocator and populate the reverse directory so subsequent delete
 	// operations can tombstone the correct ID. Replayed GraphNodeIDs must
 	// never be reused: the durable WAL is authoritative for allocation.
-	if !adopt && graphNodeID != 0 {
+	if !reversePublished && graphNodeID != 0 {
 		if graphNodeID >= e.state.NextGraphNodeID {
 			e.state.NextGraphNodeID = graphNodeID + 1
 		}
@@ -3085,10 +3123,7 @@ func (e *Engine) applyRecordDelete(collectionName, id string, lsn uint64) {
 		EndLSN:   lsn,
 		Ordinal:  current.Ordinal,
 	}
-	if collection.HistoricalVersions == nil {
-		collection.HistoricalVersions = make(map[string][]recordVersion)
-	}
-	collection.HistoricalVersions[id] = append(collection.HistoricalVersions[id], archived)
+	collection.archive(id, archived)
 	current.Deleted = true
 	current.UpdatedLSN = lsn
 	// Clear live vector reference but retain slot for historical reads.
@@ -3288,6 +3323,7 @@ func (e *Engine) checkpointSyncLocked() error {
 func (e *Engine) SetPendingCommunityState(chunk []byte, checksum uint32) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.changeGeneration++
 	e.pendingCommunityChunk = chunk
 	e.pendingCommunityChecksum = checksum
 	e.dirty = true
@@ -3751,6 +3787,12 @@ func (e *Engine) checkpointLocked() error {
 		return err
 	}
 	defer e.endCommit()
+	return e.publishCheckpointLocked(nil)
+}
+
+// publishCheckpointLocked runs under both the engine and file locks.
+// A prepared snapshot must still match the exact current generation.
+func (e *Engine) publishCheckpointLocked(prepared []byte) (result error) {
 	// Commit timestamps/LSNs are part of the temporal snapshot contract. Keep
 	// the persisted state copy synchronized before encoding so compaction and
 	// reopen can resolve historical timestamps even after old WAL is removed.
@@ -3776,11 +3818,39 @@ func (e *Engine) checkpointLocked() error {
 			total, e.lastLSN.Load(), e.lastTxID.Load(), e.walAppliedOffset)
 	}
 	e.state.SQLCatalogData = e.catalogData
-	snapshot, err := encodeStateBinary(e.state)
-	if err != nil {
-		return fmt.Errorf("marshal snapshot: %w", err)
+	// The synchronized WAL and its change feed have consumed the write
+	// image. Reuse the arena until the synchronous snapshot append finishes.
+	snapshot := prepared
+	var err error
+
+	var scratch *memory.Arena
+	if prepared == nil {
+		estimated := estimateStateSize(e.state)
+		if e.walWriteArena != nil {
+			var buf []byte
+			buf, scratch, err = e.allocateWALWriteBufferLocked(max(estimated, walWriteArenaSize))
+			if err == nil {
+				snapshot, err = encodeStateInto(e.state, &util.BinaryEncoder{Buf: buf})
+			}
+		} else {
+			snapshot, err = encodeStateSized(e.state, estimated)
+		}
+		if err != nil {
+			if scratch != nil {
+				err = errors.Join(err, scratch.Free())
+			}
+			return fmt.Errorf("marshal snapshot: %w", err)
+		}
 	}
+	snapshotSize := len(snapshot)
 	snapshotOffset, err := e.appendChunkLocked(chunkTypeSnapshot, snapshot)
+	if scratch != nil {
+		defer func() {
+			if freeErr := scratch.Free(); freeErr != nil {
+				result = errors.Join(result, freeErr)
+			}
+		}()
+	}
 	if err != nil {
 		return err
 	}
@@ -3788,7 +3858,9 @@ func (e *Engine) checkpointLocked() error {
 	// STEP 2: serialize and write index chunk (after snapshot, before metapage)
 	var indexBlock []byte
 	var indexChecksum uint32
-	if e.indexProvider != nil {
+	// The background worker cannot take database locks under e.mu.
+	// As on close, recovery rebuilds derived indexes from records.
+	if prepared == nil && e.indexProvider != nil {
 		names := make([]string, 0, len(e.state.Collections))
 		for name := range e.state.Collections {
 			names = append(names, name)
@@ -3867,7 +3939,7 @@ func (e *Engine) checkpointLocked() error {
 		PageCount:              pageCount,
 		CollectionCount:        uint64(e.visibleCollectionCountLocked()),
 		SnapshotOffset:         snapshotOffset,
-		SnapshotLength:         uint64(len(snapshot)),
+		SnapshotLength:         uint64(snapshotSize),
 		IndexOffset:            indexOffset,
 		IndexLength:            indexLength,
 		IndexChecksum:          indexChecksum,
@@ -3932,21 +4004,27 @@ func (e *Engine) checkpointLocked() error {
 	// Auto-compact when WAL bloat exceeds 2× the minimum file size.
 	// The compaction replaces the file, so it waits for anyone else who
 	// has the store open to go away first.
-	compactSize := int64(3*pageSize) + 16 + int64(len(snapshot)) + 16 + int64(len(indexBlock))
+	compactSize := int64(3*pageSize) + 16 + int64(snapshotSize) + 16 + int64(len(indexBlock))
 	if stat.Size() > compactSize*2 {
-		if err := e.compactFile(); err != nil {
+		// No intervening writes can change the image under these locks.
+		if e.indexProvider == nil {
+			prepared = snapshot
+		}
+		if err := e.compactSnapshotLocked(prepared); err != nil {
 			log.Printf("singlefile: auto-compact failed: %v", err)
 		}
 	}
 	return nil
 }
 
-func captureState(e *Engine) *persistedState {
+func captureState(e *Engine) *persistedState { return captureSnapshot(e, false) }
+
+func captureSnapshot(e *Engine, immutable bool) *persistedState {
 	frozenRows := e.state.ChangeRows.snapshot()
 	e.state.ChangeRows = frozenRows
 	cloned := &persistedState{
 		SQLCatalogLSN:          e.state.SQLCatalogLSN,
-		SQLCatalogData:         e.catalogData,
+		SQLCatalogData:         bytes.Clone(e.catalogData),
 		ChangeFeedVersion:      e.state.ChangeFeedVersion,
 		ChangeStartLSN:         e.state.ChangeStartLSN,
 		ChangeCommits:          append([]changeCommit(nil), e.state.ChangeCommits...),
@@ -3979,23 +4057,38 @@ func captureState(e *Engine) *persistedState {
 			Deleted:     coll.Deleted,
 			Records:     make(map[string]*recordValue, len(coll.Records)),
 		}
+		c.Config.CostModelStats = bytes.Clone(coll.Config.CostModelStats)
+		records := make([]recordValue, len(coll.Records))
+		i := 0
 		for id, rec := range coll.Records {
-			r := &recordValue{
-				Vector:      append([]float32(nil), rec.Vector...),
-				Version:     rec.Version,
-				CreatedLSN:  rec.CreatedLSN,
-				UpdatedLSN:  rec.UpdatedLSN,
-				Ordinal:     rec.Ordinal,
-				GraphNodeID: rec.GraphNodeID,
-				Deleted:     rec.Deleted,
-			}
-			if rec.Metadata != nil {
-				r.Metadata = make(map[string]interface{}, len(rec.Metadata))
+			r := &records[i]
+			i++
+			*r = *rec
+			// Metadata is immutable once published. Updates replace the
+			// entire map and archive the previous one. Vectors can be mmap-backed.
+			r.Vector = cloneVector(rec.Vector)
+			if !immutable && rec.Metadata != nil {
+				r.Metadata = make(map[string]any, len(rec.Metadata))
 				for k, v := range rec.Metadata {
 					r.Metadata[k] = v
 				}
 			}
 			c.Records[id] = r
+		}
+		// History slices can be appended or pruned after releasing e.mu.
+		// Archived payloads themselves are immutable.
+		if len(coll.HistoricalVersions) > 0 {
+			c.HistoricalVersions = make(map[string][]recordVersion, len(coll.HistoricalVersions))
+			total := 0
+			for _, h := range coll.HistoricalVersions {
+				total += len(h)
+			}
+			versions := make([]recordVersion, total)
+			for id, history := range coll.HistoricalVersions {
+				n := copy(versions, history)
+				c.HistoricalVersions[id] = versions[:n:n]
+				versions = versions[n:]
+			}
 		}
 		cloned.Collections[name] = c
 	}
@@ -4289,7 +4382,11 @@ func (e *Engine) compactFile() error {
 		return err
 	}
 	defer e.endCommit()
-	err := e.compactFileLocked()
+	return e.compactSnapshotLocked(nil)
+}
+
+func (e *Engine) compactSnapshotLocked(prepared []byte) error {
+	err := e.compactFileLocked(prepared)
 	if err != nil {
 		e.compactionErrors++
 	}
@@ -4390,9 +4487,13 @@ func (e *Engine) collectCommittedGraphWALLocked() ([]byte, error) {
 
 // compactFileLocked implements the actual compaction logic. The caller
 // (compactFile) wraps it to increment compactionErrors on failure.
-func (e *Engine) compactFileLocked() error {
+func (e *Engine) compactFileLocked(prepared []byte) error {
 	e.state.SQLCatalogData = e.catalogData
-	snapshot, err := encodeStateBinary(e.state)
+	snapshot := prepared
+	var err error
+	if snapshot == nil {
+		snapshot, err = encodeStateBinary(e.state)
+	}
 	if err != nil {
 		return fmt.Errorf("compact: encode state: %w", err)
 	}
@@ -4409,7 +4510,7 @@ func (e *Engine) compactFileLocked() error {
 	// Build index block (same as checkpointLocked).
 	var indexBlock []byte
 	var indexChecksum uint32
-	if e.indexProvider != nil {
+	if prepared == nil && e.indexProvider != nil {
 		names := make([]string, 0, len(e.state.Collections))
 		for name := range e.state.Collections {
 			names = append(names, name)
@@ -4681,7 +4782,13 @@ func (e *Engine) appendChunkHeaderPayloadLocked(kind uint16, headerPart, payload
 	return uint64(offset), nil
 }
 
-func (e *Engine) appendTransactionLocked(records []walRecord) (lsn uint64, retErr error) {
+func (e *Engine) appendTransactionLocked(records []walRecord) (uint64, error) {
+	return e.appendTransactionBufferLocked(records, nil, nil, nil)
+}
+
+// buf, when provided, is a reservation in the engine's write arena. Put
+// workers have already filled their payloads at their final offsets.
+func (e *Engine) appendTransactionBufferLocked(records []walRecord, buf []byte, ops []storage.TxOperation, puts []pendingPut) (lsn uint64, retErr error) {
 	defer releaseWALFramePayloads(records)
 	offset, err := e.file.Seek(0, io.SeekEnd)
 	if err != nil {
@@ -4693,9 +4800,12 @@ func (e *Engine) appendTransactionLocked(records []walRecord) (lsn uint64, retEr
 		totalSize += 16 + 40 + len(record.Payload)
 	}
 
-	buf, temporaryArena, err := e.allocateWALWriteBufferLocked(totalSize)
-	if err != nil {
-		return 0, err
+	var temporaryArena *memory.Arena
+	if totalSize > cap(buf) {
+		buf, temporaryArena, err = e.allocateWALWriteBufferLocked(totalSize)
+		if err != nil {
+			return 0, err
+		}
 	}
 	walWriteComplete := false
 	walWriteBytes := 0
@@ -4767,7 +4877,7 @@ func (e *Engine) appendTransactionLocked(records []walRecord) (lsn uint64, retEr
 	}
 	walWriteComplete = true
 	walWriteBytes = n
-	if err := e.stageChanges(records); err != nil {
+	if err := e.stageChanges(records, ops, puts); err != nil {
 		e.disableWrites()
 		return written, err
 	}
@@ -5826,6 +5936,17 @@ func (e *Engine) deleteRecord(name, id string) error {
 // until commit, but it is intentionally visible to concurrent direct and
 // transactional writers so they cannot receive the same ordinal.
 func (e *Engine) PrepareTx(ctx context.Context, ops []storage.TxOperation) ([]storage.TxOperation, error) {
+	return e.prepareTx(ctx, ops, false)
+}
+
+// PrepareOwnedTx consumes private transaction operations. The caller must
+// keep their vectors and metadata immutable through CommitTx. Storage owns
+// a separate copy of metadata and publishes it only after WAL sync.
+func (e *Engine) PrepareOwnedTx(ctx context.Context, ops []storage.TxOperation) ([]storage.TxOperation, error) {
+	return e.prepareTx(ctx, ops, true)
+}
+
+func (e *Engine) prepareTx(ctx context.Context, ops []storage.TxOperation, owned bool) ([]storage.TxOperation, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -5849,7 +5970,10 @@ func (e *Engine) PrepareTx(ctx context.Context, ops []storage.TxOperation) ([]st
 		return nil, fmt.Errorf("database is closed")
 	}
 
-	prepared := make([]storage.TxOperation, len(ops))
+	prepared := ops
+	if !owned {
+		prepared = make([]storage.TxOperation, len(ops))
+	}
 	frontiers := make(map[string]uint32)
 	for i, op := range ops {
 		if err := ctx.Err(); err != nil {
@@ -5865,24 +5989,31 @@ func (e *Engine) PrepareTx(ctx context.Context, ops []storage.TxOperation) ([]st
 			return nil, fmt.Errorf("collection %s not found", op.Collection)
 		}
 
-		prepared[i] = storage.TxOperation{
-			Type:               op.Type,
-			Collection:         op.Collection,
-			ID:                 op.ID,
-			Ordinal:            op.Ordinal,
-			Vector:             append([]float32(nil), op.Vector...),
-			Metadata:           cloneMetadata(op.Metadata),
-			ExpectedVersion:    op.ExpectedVersion,
-			HasExpectedVersion: op.HasExpectedVersion,
-			GraphNodeID:        op.GraphNodeID,
+		if !owned {
+			prepared[i] = storage.TxOperation{
+				Type:               op.Type,
+				Collection:         op.Collection,
+				ID:                 op.ID,
+				Ordinal:            op.Ordinal,
+				Vector:             append([]float32(nil), op.Vector...),
+				Metadata:           cloneMetadata(op.Metadata),
+				ExpectedVersion:    op.ExpectedVersion,
+				HasExpectedVersion: op.HasExpectedVersion,
+				GraphNodeID:        op.GraphNodeID,
+			}
 		}
-
 		if op.Type != storage.TxOperationPut {
 			continue
 		}
 
 		if current := collection.Records[op.ID]; current != nil {
 			prepared[i].Ordinal = current.Ordinal
+			// Preserve identity before the epoch reserves IDs for new rows.
+			// Otherwise an update can encode a fresh ID in the WAL while
+			// publishing the old ID in memory, orphaning edges on recovery.
+			if !current.Deleted && prepared[i].GraphNodeID == 0 {
+				prepared[i].GraphNodeID = current.GraphNodeID
+			}
 			continue
 		}
 
@@ -5904,7 +6035,7 @@ func (e *Engine) PrepareTx(ctx context.Context, ops []storage.TxOperation) ([]st
 // It preserves the legacy error-only API; callers that need the exact durable
 // boundary should use CommitTxDurable.
 func (e *Engine) CommitTx(ctx context.Context, ops []storage.TxOperation) error {
-	return e.commitTx(ctx, ops, nil)
+	return e.commitTx(ctx, ops, nil, false, nil)
 }
 
 // CommitTxDurable durably appends a single atomic transaction and returns the
@@ -5912,11 +6043,147 @@ func (e *Engine) CommitTx(ctx context.Context, ops []storage.TxOperation) error 
 // reached stable storage.
 func (e *Engine) CommitTxDurable(ctx context.Context, ops []storage.TxOperation) (storage.CommitReceipt, error) {
 	var receipt storage.CommitReceipt
-	err := e.commitTx(ctx, ops, &receipt)
+	err := e.commitTx(ctx, ops, &receipt, false, nil)
 	return receipt, err
 }
 
-func (e *Engine) commitTx(ctx context.Context, ops []storage.TxOperation, receipt *storage.CommitReceipt) error {
+// CommitOwnedTxDurable takes exclusive ownership of all put metadata,
+// including nested values. Callers must never mutate it, even on error.
+// Vectors still move to storage-owned off-heap memory.
+func (e *Engine) CommitOwnedTxDurable(ctx context.Context, ops []storage.TxOperation) (storage.CommitReceipt, error) {
+	var receipt storage.CommitReceipt
+	err := e.commitTx(ctx, ops, &receipt, true, nil)
+	return receipt, err
+}
+
+type pendingPut struct {
+	repeat    *recordValue
+	metadata  map[string]interface{}
+	frame, op int
+	size      int
+	node      uint64
+}
+
+// reservePutSpans lays out disjoint, capacity-limited payloads in the
+// existing WAL arena. Larger transactions retain the temporary arena path.
+// The caller holds e.mu through encoding, write and change-feed staging.
+func (e *Engine) reservePutSpans(frames []walRecord, ops []storage.TxOperation, puts []pendingPut) ([]byte, error) {
+	buf, _, err := e.allocateWALWriteBufferLocked(walWriteArenaSize)
+	if err != nil {
+		return nil, err
+	}
+	// Estimate nested values in parallel, then assign offsets in log order.
+	workers := putWorkers(len(puts))
+	var wg sync.WaitGroup
+	for i := range workers {
+		batch := puts[i*len(puts)/workers : (i+1)*len(puts)/workers]
+		wg.Go(func() {
+			for j := range batch {
+				p := &batch[j]
+				op := &ops[p.op]
+				if p.repeat != nil {
+					p.size = repeatPutSize(op)
+					if prefix := repeatPrefix(ops, puts, i*len(puts)/workers+j); prefix != 0 {
+						p.size = 5 + len(op.ID) - prefix + repeatTrailerSize
+					}
+					continue
+				}
+				p.size = estimateRecordPutPayloadSize(recordPutPayload{Collection: op.Collection, ID: op.ID, Vector: op.Vector, Metadata: op.Metadata})
+			}
+		})
+	}
+	wg.Wait()
+	offset, next := 0, 0
+	for i := range frames {
+		if next == len(puts) {
+			break
+		}
+		offset += 56 // chunk and frame headers
+		if i != puts[next].frame {
+			offset += len(frames[i].Payload)
+			continue
+		}
+		n := puts[next].size
+		if n <= 0 || offset > cap(buf)-n {
+			for _, p := range puts[:next] {
+				frames[p.frame].Payload = nil
+			}
+			return nil, nil
+		}
+		frames[i].Payload = buf[offset : offset : offset+n]
+		offset += n
+		next++
+	}
+	return buf, nil
+}
+
+func putWorkers(count int) int { return min(4, runtime.GOMAXPROCS(0), 1+count/2048) }
+
+// Workers encode into disjoint spans. The commit goroutine assigns every
+// LSN and node ID in order and joins all workers before append.
+func encodePutFrames(ctx context.Context, frames []walRecord, ops []storage.TxOperation, puts []pendingPut, owned bool) error {
+	workers := putWorkers(len(puts))
+	errs := make([]error, workers)
+	var wg sync.WaitGroup
+	for worker := 0; worker < workers; worker++ {
+		batch := puts[worker*len(puts)/workers : (worker+1)*len(puts)/workers]
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			// If the batch exceeds the write arena, use worker-local blocks.
+			// Neither kind of shared buffer belongs in the per-record pool.
+			var enc util.BinaryEncoder
+			for j := range batch {
+				p := &batch[j]
+				if err := ctx.Err(); err != nil {
+					errs[worker] = err
+					return
+				}
+				op := &ops[p.op]
+				if span := frames[p.frame].Payload; span != nil {
+					enc.Buf = span
+				} else if cap(enc.Buf) < 256 {
+					enc.Buf = make([]byte, 0, 64<<10)
+				}
+				if p.repeat != nil {
+					if p.size != 0 && p.size < repeatPutSize(op) {
+						prefix := 5 + len(op.ID) + repeatTrailerSize - p.size
+						enc.AppendByte(prefixPutVersion)
+						enc.WriteUint32(uint32(prefix))
+						enc.Buf = append(enc.Buf, op.ID[prefix:]...)
+						writeRepeatTrailer(&enc, p.repeat)
+					} else {
+						writeRepeatPut(&enc, op, p.repeat)
+					}
+				} else {
+					err := writeRecordPut(&enc, recordPutPayload{Collection: op.Collection, ID: op.ID, Ordinal: op.Ordinal, Vector: op.Vector, Metadata: op.Metadata, GraphNodeID: p.node})
+					if err != nil {
+						errs[worker] = err
+						return
+					}
+				}
+				// Prepare an isolated copy for publication after durable sync.
+				if !owned {
+					p.metadata = cloneMetadata(op.Metadata)
+				}
+				n := len(enc.Buf)
+				payload := encodedPayload{bytes: enc.Buf[:n:n]}
+				enc.Buf = enc.Buf[n:n]
+				h := frames[p.frame].Header
+				frames[p.frame] = newFrame(recordTypeRecordPut, h.LSN, h.TxID, h.PrevLSN, payload)
+			}
+		}()
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
+func (e *Engine) commitTx(ctx context.Context, ops []storage.TxOperation, receipt *storage.CommitReceipt, owned bool, check *RepeatCheck) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -5947,6 +6214,7 @@ func (e *Engine) commitTx(ctx context.Context, ops []storage.TxOperation, receip
 		return err
 	}
 
+	checked := check.matches(e, ops)
 	txID := e.nextTxID()
 	beginLSN := e.nextLSN()
 	capacity := len(ops) + 2
@@ -5962,6 +6230,21 @@ func (e *Engine) commitTx(ctx context.Context, ops []storage.TxOperation, receip
 	nextID := e.state.NextGraphNodeID
 	numAllocated := uint64(0)
 
+	var puts []pendingPut
+	if len(ops) >= 4096 && runtime.GOMAXPROCS(0) > 1 && ops[0].Type == storage.TxOperationPut {
+		puts = make([]pendingPut, 0, len(ops))
+	}
+	var compare sync.WaitGroup
+	var refs []*recordValue
+	serialPrefix := 0
+	if owned && puts == nil {
+		serialPrefix = sortedPutPrefix(ops)
+	} else if checked {
+		refs = check.refs
+	} else if owned {
+		refs = e.comparePuts(ops, &compare)
+		defer compare.Wait()
+	}
 	var labelNodes map[recordKey]uint64
 	var labelPayloads map[int]graphVertexLabelPayload
 	for _, op := range ops {
@@ -5992,7 +6275,6 @@ func (e *Engine) commitTx(ctx context.Context, ops []storage.TxOperation, receip
 		var frame walRecord
 		switch op.Type {
 		case storage.TxOperationPut:
-			current := collection.Records[op.ID]
 			var graphNodeID uint64
 
 			mapKey := recordKey{collection: op.Collection, id: op.ID}
@@ -6000,7 +6282,7 @@ func (e *Engine) commitTx(ctx context.Context, ops []storage.TxOperation, receip
 				graphNodeID = op.GraphNodeID
 			} else if assigned, ok := assignedIDs[mapKey]; ok {
 				graphNodeID = assigned
-			} else if current != nil && !current.Deleted && current.GraphNodeID != 0 {
+			} else if current := collection.Records[op.ID]; current != nil && !current.Deleted && current.GraphNodeID != 0 {
 				graphNodeID = current.GraphNodeID
 			} else {
 				if nextID == math.MaxUint64 {
@@ -6014,6 +6296,19 @@ func (e *Engine) commitTx(ctx context.Context, ops []storage.TxOperation, receip
 
 			if labelNodes != nil {
 				labelNodes[mapKey] = graphNodeID
+			}
+			if puts != nil {
+				puts = append(puts, pendingPut{frame: len(frames), op: i, node: graphNodeID})
+				frame.Header = walFrameHeader{LSN: lsn, TxID: txID, PrevLSN: prevLSN}
+				break
+			}
+			if i < serialPrefix {
+				if base := e.repeatBase(&op); base != nil {
+					enc := util.AcquireBinaryEncoder(repeatPutSize(&op))
+					writeRepeatPut(enc, &op, base)
+					frame = newFrame(recordTypeRecordPut, lsn, txID, prevLSN, detachPayload(enc))
+					break
+				}
 			}
 			payload, err := encodeRecordPutPayloadBinary(recordPutPayload{
 				Collection:  op.Collection,
@@ -6074,12 +6369,30 @@ func (e *Engine) commitTx(ctx context.Context, ops []storage.TxOperation, receip
 		prevLSN = lsn
 	}
 
+	var reserved []byte
+	if len(puts) > 0 {
+		compare.Wait()
+		for i, ref := range refs {
+			puts[i].repeat = ref
+		}
+		reserved, err = e.reservePutSpans(frames, ops, puts)
+		if err != nil {
+			releaseWALFramePayloads(frames)
+			return err
+		}
+		if err := encodePutFrames(ctx, frames, ops, puts, owned); err != nil {
+			releaseWALFramePayloads(frames)
+			return err
+		}
+	}
+
 	// Pre-admission: reserve reverse directory capacity before any WAL bytes.
 	var reservedPtrs []unsafe.Pointer
 	if e.reverseDir != nil && numAllocated > 0 {
 		var rerr error
 		reservedPtrs, rerr = e.reverseDir.reserve(int(numAllocated))
 		if rerr != nil {
+			releaseWALFramePayloads(frames)
 			return rerr
 		}
 	}
@@ -6090,10 +6403,28 @@ func (e *Engine) commitTx(ctx context.Context, ops []storage.TxOperation, receip
 	// Test-only failpoint: if set, return an error after building frames
 	// but before writing the commit marker. Used by epoch atomicity tests.
 	if testCommitFailpoint != nil {
+		releaseWALFramePayloads(frames)
 		return testCommitFailpoint()
 	}
 
-	written, err := e.appendTransactionLocked(frames)
+	// The estimator can overcount truncated strings. If any offset
+	// changed, detach all put payloads before reusing the write arena.
+	if reserved != nil {
+		for _, p := range puts {
+			if len(frames[p.frame].Payload) != p.size {
+				for _, p := range puts {
+					frames[p.frame].Payload = bytes.Clone(frames[p.frame].Payload)
+				}
+				reserved = nil
+				break
+			}
+		}
+	}
+	var feedPuts []pendingPut
+	if owned {
+		feedPuts = puts
+	}
+	written, err := e.appendTransactionBufferLocked(frames, reserved, ops, feedPuts)
 	if err != nil {
 		if isAmbiguousWriteError(err) {
 			e.disableWrites()
@@ -6146,10 +6477,36 @@ func (e *Engine) commitTx(ctx context.Context, ops []storage.TxOperation, receip
 		}
 	}
 
+	// A validated repeat is known to create a history entry. Reserve
+	// that lower bound only after the commit has reached stable storage.
+	for i := 0; i < len(refs); {
+		name := ops[i].Collection
+		n := 0
+		for i < len(refs) && ops[i].Collection == name {
+			if refs[i] != nil {
+				n++
+			}
+			i++
+		}
+		if col := e.state.Collections[name]; n >= 128 && len(col.HistoricalVersions) == 0 {
+			col.HistoricalVersions = make(map[string][]recordVersion, n)
+		}
+	}
+	putIndex := 0
 	for i, op := range ops {
 		switch op.Type {
 		case storage.TxOperationPut:
-			if err := e.applyRecordPutFields(op.Collection, op.ID, op.Ordinal, ops[i].GraphNodeID, op.Vector, op.Metadata, commitLSN, false); err != nil {
+			var metadata map[string]interface{}
+			if owned {
+				metadata = op.Metadata
+			} else if puts != nil {
+				// Pending puts follow the same order as put operations in the log.
+				metadata = puts[putIndex].metadata
+				putIndex++
+			} else {
+				metadata = cloneMetadata(op.Metadata)
+			}
+			if err := e.applyRecordPutFields(op.Collection, op.ID, op.Ordinal, ops[i].GraphNodeID, op.Vector, metadata, commitLSN, false); err != nil {
 				return err
 			}
 		case storage.TxOperationDelete:
@@ -6167,6 +6524,9 @@ func (e *Engine) commitTx(ctx context.Context, ops []storage.TxOperation, receip
 	e.markDirtyLocked(written, len(ops))
 	if receipt != nil {
 		receipt.CommitLSN = commitLSN
+	}
+	if check != nil && e.scheduleCheckpointLocked() {
+		return nil
 	}
 	return e.maybeCheckpointLocked()
 }
@@ -6532,6 +6892,12 @@ func (e *Engine) DeleteCollection(name string) error {
 func (e *Engine) Close() error {
 	// Cancel the engine context to stop the batch flusher.
 	e.cancel()
+	e.mu.RLock()
+	done := e.checkpointDone
+	e.mu.RUnlock()
+	if done != nil {
+		<-done
+	}
 
 	// Flush any remaining buffered entries before close.
 	_ = e.flushBatch()
@@ -6589,12 +6955,16 @@ func (e *Engine) Close() error {
 }
 
 func (e *Engine) markDirtyLocked(walBytes uint64, ops int) {
+	e.changeGeneration++
 	e.dirty = true
 	e.dirtyBytes += walBytes
 	e.dirtyOps += ops
 }
 
 func (e *Engine) maybeCheckpointLocked() error {
+	if e.checkpointDone != nil && e.backgroundEligibleLocked() {
+		return nil
+	}
 	if e.dirtyBytes < checkpointThresholdBytes && e.dirtyOps < checkpointThresholdOps {
 		return nil
 	}
@@ -6857,6 +7227,17 @@ func (c *Collection) DurableFrontier() uint64 {
 
 // Get returns a persisted entry by ID.
 func (c *Collection) Get(ctx context.Context, id string) (*index.VectorEntry, error) {
+	return c.GetForMerge(ctx, id, nil)
+}
+
+// GetForMerge copies a current row except for fields the transaction is
+// about to overwrite. Keep the ordinal and version for normal CAS checks.
+func (c *Collection) GetForMerge(ctx context.Context, id string, updates map[string]interface{}) (*index.VectorEntry, error) {
+	return c.GetForMergeInto(ctx, id, updates, nil)
+}
+
+// GetForMergeInto can use transaction-owned header storage for partial reads.
+func (c *Collection) GetForMergeInto(ctx context.Context, id string, updates map[string]interface{}, dst *index.VectorEntry) (*index.VectorEntry, error) {
 	_ = ctx
 	c.engine.mu.RLock()
 	defer c.engine.mu.RUnlock()
@@ -6870,6 +7251,23 @@ func (c *Collection) Get(ctx context.Context, id string) (*index.VectorEntry, er
 	record := persisted.Records[id]
 	if record == nil || record.Deleted {
 		return nil, fmt.Errorf("entry %s not found", id)
+	}
+	if updates != nil && record.Metadata != nil {
+		var retained map[string]interface{}
+		for k, v := range record.Metadata {
+			if _, replaced := updates[k]; replaced {
+				continue
+			}
+			if retained == nil {
+				retained = make(map[string]interface{})
+			}
+			retained[k] = cloneMetadataValue(v)
+		}
+		if dst == nil {
+			dst = new(index.VectorEntry)
+		}
+		*dst = index.VectorEntry{ID: id, Ordinal: record.Ordinal, Version: record.Version, GraphNodeID: record.GraphNodeID, Vector: cloneVector(record.Vector), Metadata: retained}
+		return dst, nil
 	}
 	entry := cloneEntry(record)
 	entry.ID = id
@@ -7037,6 +7435,17 @@ func (c *Collection) Iterate(ctx context.Context, fn func(*index.VectorEntry) er
 // IterateProjected copies only the requested metadata fields and omits vectors.
 // A nil projection preserves full Iterate semantics. Callbacks run unlocked.
 func (c *Collection) IterateProjected(ctx context.Context, columns []string, fn func(*index.VectorEntry) error) error {
+	return c.iterateEntries(ctx, columns, nil, fn)
+}
+
+// IterateOwned copies selected metadata under the read lock and transfers
+// the result to the callback. Keep original spelling and vectors for SQL.
+// A nil field set selects every field.
+func (c *Collection) IterateOwned(ctx context.Context, fields map[string]struct{}, fn func(*index.VectorEntry) error) error {
+	return c.iterateEntries(ctx, nil, fields, fn)
+}
+
+func (c *Collection) iterateEntries(ctx context.Context, columns []string, fields map[string]struct{}, fn func(*index.VectorEntry) error) error {
 	if fn == nil {
 		return fmt.Errorf("iterate callback cannot be nil")
 	}
@@ -7089,7 +7498,17 @@ func (c *Collection) IterateProjected(ctx context.Context, columns []string, fn 
 			if record == nil || record.Deleted || record.Ordinal != ordinal {
 				continue
 			}
-			entry := cloneProjectedEntry(record, columns)
+			var entry *index.VectorEntry
+			if fields == nil {
+				entry = cloneProjectedEntry(record, columns)
+			} else {
+				entry = &index.VectorEntry{Ordinal: record.Ordinal, Version: record.Version, GraphNodeID: record.GraphNodeID, Vector: cloneVector(record.Vector), Metadata: make(map[string]any, len(fields)+1)}
+				for k, v := range record.Metadata {
+					if _, ok := fields[strings.ToLower(k)]; ok {
+						entry.Metadata[k] = cloneMetadataValue(v)
+					}
+				}
+			}
 			entry.ID = id
 			chunk = append(chunk, entry)
 		}

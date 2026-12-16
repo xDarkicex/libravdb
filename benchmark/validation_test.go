@@ -215,6 +215,7 @@ func testFunctionalityMetrics(t *testing.T, ctx context.Context) {
 			loadedMeta := loadIndex.GetPersistenceMetadata()
 			if loadedMeta == nil {
 				t.Fatalf("Failed to get loaded metadata in cycle %d", i)
+				return
 			}
 
 			if originalMeta.NodeCount != loadedMeta.NodeCount {

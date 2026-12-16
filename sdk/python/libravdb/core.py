@@ -234,3 +234,7 @@ class _EdgeColumn(ctypes.Structure):
 if hasattr(_lib, "DatabaseSessionAddGraphEdges"):
     _lib.DatabaseSessionAddGraphEdges.argtypes = [c_int] + [_EdgeColumn] * 6
     _lib.DatabaseSessionAddGraphEdges.restype = ctypes.POINTER(ctypes.c_char)
+
+if hasattr(_lib, "DatabaseSessionUpsertRows"):
+    _lib.DatabaseSessionUpsertRows.argtypes = [c_int, c_char_p, c_char_p]
+    _lib.DatabaseSessionUpsertRows.restype = ctypes.POINTER(ctypes.c_char)

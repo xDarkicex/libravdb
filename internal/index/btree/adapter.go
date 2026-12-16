@@ -7,20 +7,28 @@ import (
 )
 
 // Value encoding: 16 bytes = ordinal(4) + version(4) + graphNodeID(8).
-const valueEncodedLen = 16
+// ValueEncodedLen is the width of the B-tree record header.
+const ValueEncodedLen = 16
 
 // EncodeValue packs an ordinal, version, and graph node ID into a value.
 func EncodeValue(ordinal, version uint32, graphNodeID uint64) []byte {
-	buf := make([]byte, valueEncodedLen)
+	return AppendValue(nil, ordinal, version, graphNodeID)
+}
+
+// AppendValue appends one fixed-width index value to a batch buffer.
+func AppendValue(dst []byte, ordinal, version uint32, graphNodeID uint64) []byte {
+	start := len(dst)
+	dst = append(dst, make([]byte, ValueEncodedLen)...)
+	buf := dst[start:]
 	binary.LittleEndian.PutUint32(buf[0:4], ordinal)
 	binary.LittleEndian.PutUint32(buf[4:8], version)
 	binary.LittleEndian.PutUint64(buf[8:16], graphNodeID)
-	return buf
+	return dst
 }
 
 // DecodeValue unpacks a value into its components.
 func DecodeValue(val []byte) (ordinal, version uint32, graphNodeID uint64) {
-	if len(val) < valueEncodedLen {
+	if len(val) < ValueEncodedLen {
 		return 0, 0, 0
 	}
 	ordinal = binary.LittleEndian.Uint32(val[0:4])

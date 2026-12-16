@@ -298,6 +298,7 @@ func (q *cypherMultiPathQuery) prepareGraph(collection *Collection, epoch *Epoch
 		return err
 	}
 	if owner, shared := q.graph.(*collectionGraph); q.graphCollectionOverride == "" && shared {
+		var peers []*Collection
 		for _, name := range q.db.graphCollectionNames(collection.name) {
 			if name == collection.name {
 				continue
@@ -309,9 +310,18 @@ func (q *cypherMultiPathQuery) prepareGraph(collection *Collection, epoch *Epoch
 			if candidate, ok := other.GetGraph().(*collectionGraph); ok && candidate.Graph == owner.Graph {
 				q.tableLabels[other.name] = true
 				q.graphOwners = append(q.graphOwners, other.name)
-				if err := q.loadVertices(epoch, other); err != nil {
-					return err
-				}
+				peers = append(peers, other)
+			}
+		}
+		// Discover all owners before pruning. Table labels are exclusive,
+		// but ordinary graph labels can match nodes in any table.
+		required := q.singleHopTables()
+		for _, other := range peers {
+			if required != nil && !required[other.name] {
+				continue
+			}
+			if err := q.loadVertices(epoch, other); err != nil {
+				return err
 			}
 		}
 	}
@@ -805,6 +815,26 @@ func (b *cypherMatchPlanBuilder) validateReturn() error {
 		}
 	}
 	return nil
+}
+
+// Both endpoints must be restricted to known tables. Variable-length
+// paths may require intermediate nodes owned by unrelated collections.
+func (q *cypherMultiPathQuery) singleHopTables() map[string]bool {
+	if q.mixedRead != nil || q.write != nil || q.onBinding != nil || len(q.stages) != 1 || len(q.stages[0].paths) != 1 || len(q.doc.VectorFuncs) != 0 {
+		return nil
+	}
+	path := q.stages[0].paths[0]
+	if len(path.edges) != 1 || path.edges[0].quantified || path.named != nil || len(path.vertices) != 2 {
+		return nil
+	}
+	required := make(map[string]bool, 2)
+	for _, v := range path.vertices {
+		if len(v.labels) != 1 || !q.tableLabels[v.labels[0]] {
+			return nil
+		}
+		required[v.labels[0]] = true
+	}
+	return required
 }
 
 func (q *cypherMultiPathQuery) loadVertices(epoch *EpochTx, collection *Collection) error {

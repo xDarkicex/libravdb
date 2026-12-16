@@ -60,6 +60,7 @@ func TestCollectionPersistence(t *testing.T) {
 	metadataBefore := collection.GetIndexMetadata()
 	if metadataBefore == nil {
 		t.Fatal("Expected index metadata before saving")
+		return
 	}
 	t.Logf("Index metadata before save: %d nodes, dimension %d", metadataBefore.NodeCount, metadataBefore.Dimension)
 
@@ -100,6 +101,7 @@ func TestCollectionPersistence(t *testing.T) {
 	metadataAfter := collection2.GetIndexMetadata()
 	if metadataAfter == nil {
 		t.Fatal("Expected index metadata after loading")
+		return
 	}
 	t.Logf("Index metadata after load: %d nodes, dimension %d", metadataAfter.NodeCount, metadataAfter.Dimension)
 

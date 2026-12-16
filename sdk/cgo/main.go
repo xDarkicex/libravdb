@@ -2,6 +2,7 @@ package main
 
 /*
 #include <stdlib.h>
+#include <string.h>
 */
 import "C"
 
@@ -1150,6 +1151,23 @@ func DatabaseSessionAddOutgoingEdges(sessionID C.int, payload *C.char) *C.char {
 		return C.CString(sqlErrorJSON(err))
 	}
 	if err := handle.session.AddOutgoingEdges(batch.SourceTable, batch.Source, batch.Kind, batch.TargetTable, batch.Targets); err != nil {
+		return C.CString(sqlErrorJSON(err))
+	}
+	return nil
+}
+
+//export DatabaseSessionUpsertRows
+func DatabaseSessionUpsertRows(sessionID C.int, table, payload *C.char) *C.char {
+	mu.RLock()
+	handle, ok := sessions[int(sessionID)]
+	mu.RUnlock()
+	if !ok || handle.session == nil || table == nil || payload == nil {
+		return C.CString(sqlErrorJSON(fmt.Errorf("invalid row batch or session")))
+	}
+	// Borrow only for this call. UpsertRowsJSON copies retained fields and
+	// resets the session decoder before returning to the caller.
+	data := unsafe.Slice((*byte)(unsafe.Pointer(payload)), int(C.strlen(payload)))
+	if err := handle.session.UpsertRowsJSON(C.GoString(table), data); err != nil {
 		return C.CString(sqlErrorJSON(err))
 	}
 	return nil

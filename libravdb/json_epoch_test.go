@@ -129,3 +129,82 @@ func TestJSONBWriteOwnershipAndEpochSavepoint(t *testing.T) {
 		t.Fatalf("rolled-back JSON containment result: %#v err=%v", containmentBase, err)
 	}
 }
+
+func TestSQLJSONMembershipUsesCorrectRoot(t *testing.T) {
+	rt := new(sqlJSONRuntime)
+	defer rt.Free()
+	root, ok := rt.parse([]byte(`{"parent":1,"child":{"n\u0061me":null,"dup":1,"dup":2}}`))
+	if !ok {
+		t.Fatal("parse")
+	}
+	child, ok, err := sqlLazyJSONValueFromApexWithDecoder(root.decoder.Get("child"), false, root.decoder)
+	if err != nil || !ok {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		doc  any
+		key  string
+		want bool
+	}{
+		{root, "parent", true}, {child, "parent", false}, {child, "name", true}, {child, "dup", true}, {root, "name", false},
+	} {
+		got, err := jsonAnyOrAll(tc.doc, []string{tc.key}, true)
+		if err != nil || got != tc.want {
+			t.Fatalf("membership %s = %v, %v", tc.key, got, err)
+		}
+		got, err = jsonExists(tc.doc, tc.key)
+		if err != nil || got != tc.want {
+			t.Fatalf("exists %s = %v, %v", tc.key, got, err)
+		}
+	}
+	if !root.value.Exists() {
+		t.Fatal("borrowed decoder returned early")
+	}
+}
+
+func TestEpochMetadataTransferIsolation(t *testing.T) {
+	ctx := context.Background()
+	s := edgeSession(t)
+	edgeSQL(t, s, "CREATE TABLE tx_owned (id TEXT PRIMARY KEY, note TEXT, payload JSONB)")
+	edgeSQL(t, s, `INSERT INTO tx_owned (id,note,payload) VALUES ('a','keep','{"items":["base"]}')`)
+	col, err := s.db.GetCollection("tx_owned")
+	if err != nil {
+		t.Fatal(err)
+	}
+	epoch, err := s.db.BeginEpochTx(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = epoch.Rollback(ctx) }()
+	payload := map[string]any{"items": []any{"committed"}}
+	if err := epoch.Update(ctx, "tx_owned", "a", nil, map[string]any{"payload": payload}); err != nil {
+		t.Fatal(err)
+	}
+	payload["items"].([]any)[0] = "caller"
+	rows, err := epoch.ListRecords(ctx, "tx_owned")
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("list: %v %#v", err, rows)
+	}
+	tx, err := epoch.RecordTx()
+	if err != nil {
+		t.Fatal(err)
+	}
+	matches, err := tx.ListByMetadata(ctx, "tx_owned", "note", "keep")
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("lookup: %v %#v", err, matches)
+	}
+	staged := tx.(*transaction).StagedOps()
+	for _, m := range []map[string]any{rows[0].Metadata, matches[0].Metadata, staged[0].Metadata} {
+		m["payload"].(map[string]any)["items"].([]any)[0] = "before"
+	}
+	if err := epoch.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range []map[string]any{rows[0].Metadata, matches[0].Metadata, staged[0].Metadata} {
+		m["payload"].(map[string]any)["items"].([]any)[0] = "after"
+	}
+	got, err := col.Get(ctx, "a")
+	if err != nil || got.Metadata["note"] != "keep" || got.Metadata["payload"].(map[string]any)["items"].([]any)[0] != "committed" {
+		t.Fatalf("alias escaped: %#v %v", got, err)
+	}
+}

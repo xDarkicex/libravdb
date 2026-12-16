@@ -152,6 +152,7 @@ func TestFlatTransactionStateLoadsOnlyTouchedRecords(t *testing.T) {
 	flat := state.collections["flat_tx_overlay"].flat
 	if flat == nil {
 		t.Fatal("Flat collection selected historical transaction staging")
+		return
 	}
 	if len(flat.entries) != 0 {
 		t.Fatalf("state eagerly loaded %d records", len(flat.entries))

@@ -904,15 +904,23 @@ func (w *btreeWrapper) PrepareMutations(ctx context.Context, puts []*VectorEntry
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	pairs := make([]btree.KVPair, 0, len(puts))
+	// Preparation consumes the pairs synchronously. Pack immutable keys
+	// and values into a single slab instead of two allocations per row.
+	size := 0
 	for _, entry := range puts {
 		if entry == nil || entry.ID == "" {
 			return nil, fmt.Errorf("btree entry ID cannot be empty")
 		}
-		pairs = append(pairs, btree.KVPair{
-			Key:   []byte(entry.ID),
-			Value: btree.EncodeValue(entry.Ordinal, uint32(entry.Version), entry.GraphNodeID),
-		})
+		size += len(entry.ID) + btree.ValueEncodedLen
+	}
+	data := make([]byte, 0, size)
+	pairs := make([]btree.KVPair, len(puts))
+	for i, entry := range puts {
+		start := len(data)
+		data = append(data, entry.ID...)
+		split := len(data)
+		data = btree.AppendValue(data, entry.Ordinal, uint32(entry.Version), entry.GraphNodeID)
+		pairs[i] = btree.KVPair{Key: data[start:split:split], Value: data[split:len(data):len(data)]}
 	}
 	deleteKeys := make([][]byte, 0, len(deletes))
 	for _, id := range deletes {

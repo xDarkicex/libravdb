@@ -28,6 +28,8 @@ type ownedPage struct {
 // Abort deallocates all unpublished pages cleanly without affecting live state.
 type PreparedMutation struct {
 	tree         *BTree
+	nextLeaf     *BTreePage
+	nextSlot     int
 	baseGen      uint32
 	rootID       uint32
 	newPages     map[uint32]ownedPage
@@ -211,12 +213,24 @@ func (p *PreparedMutation) ensureRootPage() error {
 }
 
 func (p *PreparedMutation) applyPuts(ctx context.Context, puts []KVPair) error {
+	defer func() { p.nextLeaf = nil }()
 	for _, pair := range puts {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if err := validateKV(pair.Key, pair.Value); err != nil {
 			return err
+		}
+		// Adjacent overwrites can stay on the private leaf. Invalidate the
+		// hint before any operation that might insert, compact or split.
+		if leaf := p.nextLeaf; leaf != nil {
+			node := leaf.NodeAt(p.nextSlot)
+			if len(pair.Value) == int(node.ValLen) && bytes.Equal(node.Key(), pair.Key) {
+				copy(node.Value(), pair.Value)
+				p.advanceOverwrite(leaf, p.nextSlot)
+				continue
+			}
+			p.nextLeaf = nil
 		}
 		if err := p.applyPut(pair.Key, pair.Value); err != nil {
 			return err
@@ -366,6 +380,13 @@ func (p *PreparedMutation) upsertRecursive(page *BTreePage, key, value []byte) (
 	return p.upsertBranch(page, key, value)
 }
 
+func (p *PreparedMutation) advanceOverwrite(leaf *BTreePage, idx int) {
+	p.nextLeaf = nil
+	if idx+1 < int(leaf.Header.Count) {
+		p.nextLeaf, p.nextSlot = leaf, idx+1
+	}
+}
+
 func (p *PreparedMutation) upsertLeaf(page *BTreePage, key, value []byte) (uint32, []byte, bool, error) {
 	idx, found := leafSearchOrAppend(page, key)
 	if found {
@@ -376,6 +397,7 @@ func (p *PreparedMutation) upsertLeaf(page *BTreePage, key, value []byte) (uint3
 		node := dirty.NodeAt(idx)
 		if len(value) == int(node.ValLen) {
 			copy(node.Value(), value)
+			p.advanceOverwrite(dirty, idx)
 			return 0, nil, false, nil
 		}
 		rightID, sepKey, err := p.replaceLeafValue(dirty, idx, key, value)
