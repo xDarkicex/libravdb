@@ -624,6 +624,7 @@ type Graph interface {
 }
 
 type graphStore struct {
+	contexts        traversalContexts
 	cfg             GraphConfig
 	lifecycleMu     sync.RWMutex
 	directionMu     sync.RWMutex
@@ -2374,107 +2375,6 @@ func (g *graphStore) Stats() GraphStats {
 	return stats
 }
 
-func (g *graphStore) GetBitset() (*Bitset, error) {
-	if g == nil {
-		return nil, ErrGraphClosed
-	}
-	g.lifecycleMu.RLock()
-	defer g.lifecycleMu.RUnlock()
-	if !g.graphAvailableUnlocked() || g.bitsetPool == nil {
-		return nil, ErrGraphClosed
-	}
-	seg, slot, grew, err := g.bitsetPool.allocate()
-	if grew {
-		g.metrics.bitsetPoolGrows.Add(1)
-	}
-	if err == nil && slot != nil {
-		return newBitset(slot, seg), nil
-	}
-	if errors.Is(err, ErrGraphClosed) {
-		return nil, ErrGraphClosed
-	}
-	g.metrics.bitsetFallbacks.Add(1)
-	return newHeapBitset(), nil
-}
-
-func (g *graphStore) PutBitset(b *Bitset) {
-	if b == nil {
-		return
-	}
-	if b.slot == nil || b.pool == nil {
-		b.slot = nil
-		b.pool = nil
-		return
-	}
-	if g == nil {
-		b.slot = nil
-		b.pool = nil
-		return
-	}
-	g.lifecycleMu.RLock()
-	defer g.lifecycleMu.RUnlock()
-	if !g.graphAvailableUnlocked() || g.bitsetPool == nil {
-		b.slot = nil
-		b.pool = nil
-		return
-	}
-	// These buffers are caller-owned scratch space. No shared reader can retain
-	// a pointer after the BFS call returns, so ordinary Deallocate is the
-	// correct lifecycle and avoids putting short-lived buffers through Hyaline.
-	_ = b.pool.Deallocate(b.slot)
-	b.slot = nil
-	b.pool = nil
-}
-
-func (g *graphStore) GetFrontierBuf() (*FrontierBuf, error) {
-	if g == nil {
-		return nil, ErrGraphClosed
-	}
-	g.lifecycleMu.RLock()
-	defer g.lifecycleMu.RUnlock()
-	if !g.graphAvailableUnlocked() || g.frontierPool == nil {
-		return nil, ErrGraphClosed
-	}
-	seg, slot, grew, err := g.frontierPool.allocate()
-	if grew {
-		g.metrics.frontierPoolGrows.Add(1)
-	}
-	if err == nil && slot != nil {
-		return newFrontierBuf(slot, seg), nil
-	}
-	if errors.Is(err, ErrGraphClosed) {
-		return nil, ErrGraphClosed
-	}
-	g.metrics.frontierFallbacks.Add(1)
-	return newHeapFrontierBuf(), nil
-}
-
-func (g *graphStore) PutFrontierBuf(f *FrontierBuf) {
-	if f == nil {
-		return
-	}
-	if f.slot == nil || f.pool == nil {
-		f.slot = nil
-		f.pool = nil
-		return
-	}
-	if g == nil {
-		f.slot = nil
-		f.pool = nil
-		return
-	}
-	g.lifecycleMu.RLock()
-	defer g.lifecycleMu.RUnlock()
-	if !g.graphAvailableUnlocked() || g.frontierPool == nil {
-		f.slot = nil
-		f.pool = nil
-		return
-	}
-	_ = f.pool.Deallocate(f.slot)
-	f.slot = nil
-	f.pool = nil
-}
-
 func (g *graphStore) Close() error {
 	if g == nil {
 		return nil
@@ -2510,17 +2410,8 @@ func (g *graphStore) Close() error {
 			closeErrs = append(closeErrs, fmt.Errorf("free page pool: %w", err))
 		}
 	}
-	if g.bitsetPool != nil {
-		if err := g.bitsetPool.free(); err != nil {
-			closeErrs = append(closeErrs, fmt.Errorf("free bitset pool: %w", err))
-		}
-		g.bitsetPool = nil
-	}
-	if g.frontierPool != nil {
-		if err := g.frontierPool.free(); err != nil {
-			closeErrs = append(closeErrs, fmt.Errorf("free frontier pool: %w", err))
-		}
-		g.frontierPool = nil
+	if err := g.closeScratch(); err != nil {
+		closeErrs = append(closeErrs, err)
 	}
 	if g.reverse != nil {
 		if err := g.reverse.Close(); err != nil {

@@ -63,12 +63,18 @@ func (g *graphStore) BFS(start uint64, maxDepth int, visit VisitAction, bitset *
 	bitset.Clear()
 	frontier.Clear()
 
-	if frontier.Push(start, 0, 0) {
+	if frontier.PushEntry(NodeDepth{NodeID: start}) {
 		bitset.Set(start)
 	}
 	g.metrics.bfsCalls.Add(1)
 
 	for !frontier.Empty() {
+		if bitset.Err() != nil {
+			return bitset.Err()
+		}
+		if frontier.Err() != nil {
+			return frontier.Err()
+		}
 		node, band, step := frontier.Pop()
 
 		// Do not hold the lifecycle read lock while invoking user code. A visit
@@ -106,10 +112,7 @@ func (g *graphStore) BFS(start uint64, maxDepth int, visit VisitAction, bitset *
 				if err := guard.leave(); err != nil {
 					return err
 				}
-				for i := oldTail; i < frontier.tail; i++ {
-					bitset.ClearBit(frontier.data[frontier.slotIndex(i)].NodeID)
-				}
-				frontier.tail = oldTail
+				frontier.rollback(oldTail, bitset)
 				goto retry
 			}
 		}
@@ -132,10 +135,7 @@ func (g *graphStore) BFS(start uint64, maxDepth int, visit VisitAction, bitset *
 				if err := reverseGuard.leave(); err != nil {
 					return err
 				}
-				for i := oldTail; i < frontier.tail; i++ {
-					bitset.ClearBit(frontier.data[frontier.slotIndex(i)].NodeID)
-				}
-				frontier.tail = oldTail
+				frontier.rollback(oldTail, bitset)
 				goto retry
 			}
 		}
@@ -144,7 +144,7 @@ func (g *graphStore) BFS(start uint64, maxDepth int, visit VisitAction, bitset *
 		}
 	}
 
-	return nil
+	return bitset.Err()
 }
 
 // BFSPattern performs a band-stateful breadth-first search over a
@@ -153,8 +153,7 @@ func (g *graphStore) BFS(start uint64, maxDepth int, visit VisitAction, bitset *
 // step) so variable-length bands chain correctly — a node at step
 // edges[b].Max in band b transitions to band b+1 at step 0.
 //
-// Visited dedup uses per-(node, band) keying via VisitedKey so a node
-// reached in band 0 can be expanded as a transition into band 1.
+// Deduplicate only when the remaining hop constraints permit it.
 func (g *graphStore) BFSPattern(start uint64, edges []EdgePlan, maxDepth int, visit VisitAction, bitset *Bitset, frontier *FrontierBuf) error {
 	if g == nil {
 		return ErrGraphClosed
@@ -182,18 +181,30 @@ func (g *graphStore) BFSPattern(start uint64, edges []EdgePlan, maxDepth int, vi
 		}
 	}
 
-	bitset.Clear()
+	bitset.BeginFIFOPattern(edges)
 	frontier.Clear()
 
 	// Seed: start vertex at band 0, step 0.
-	key := VisitedKey(start, 0, numBands)
-	if frontier.Push(start, 0, 0) {
+	key := bitset.PatternKey(start, 0, 0)
+	if frontier.PushEntry(NodeDepth{NodeID: start}) {
 		bitset.Set(key)
 	}
 	g.metrics.bfsCalls.Add(1)
 
 	for !frontier.Empty() {
+		if bitset.Err() != nil {
+			return bitset.Err()
+		}
+		if frontier.Err() != nil {
+			return frontier.Err()
+		}
 		node, band, step := frontier.Pop()
+		if bitset.Dominated(node, band, step) {
+			continue
+		}
+		if bitset.Err() != nil {
+			return bitset.Err()
+		}
 
 		// See BFS: callbacks run without the lifecycle lock so nested reads and
 		// an attaching/closing owner cannot deadlock each other.
@@ -230,11 +241,7 @@ func (g *graphStore) BFSPattern(start uint64, edges []EdgePlan, maxDepth int, vi
 				if page != nil {
 					gen := g.enumerateTargets(page, band, step, bitset, frontier, ks, edges[band].Weight, predicate, propertyDecoder, numBands, dir < 0)
 					if atomic.LoadUint32(&page.Header.Generation) != gen {
-						for i := oldTail; i < frontier.tail; i++ {
-							nd := frontier.data[frontier.slotIndex(i)]
-							bitset.ClearBit(VisitedKey(nd.NodeID, int(nd.Band), numBands))
-						}
-						frontier.tail = oldTail
+						frontier.rollback(oldTail, bitset)
 					}
 				}
 				if err := guard.leave(); err != nil {
@@ -253,11 +260,7 @@ func (g *graphStore) BFSPattern(start uint64, edges []EdgePlan, maxDepth int, vi
 				if page != nil {
 					gen := g.enumerateTargets(page, band, step, bitset, frontier, ks, edges[band].Weight, predicate, propertyDecoder, numBands, dir > 0)
 					if atomic.LoadUint32(&page.Header.Generation) != gen {
-						for i := oldTail; i < frontier.tail; i++ {
-							nd := frontier.data[frontier.slotIndex(i)]
-							bitset.ClearBit(VisitedKey(nd.NodeID, int(nd.Band), numBands))
-						}
-						frontier.tail = oldTail
+						frontier.rollback(oldTail, bitset)
 					}
 				}
 				if err := guard.leave(); err != nil {
@@ -271,16 +274,16 @@ func (g *graphStore) BFSPattern(start uint64, edges []EdgePlan, maxDepth int, vi
 		// node itself as the entry point of band+1 at step 0.  The next
 		// iteration will expand it with band+1's direction/kind filter.
 		if band < lastBand && step >= edges[band].Min {
-			nextKey := VisitedKey(node, band+1, numBands)
+			nextKey := bitset.PatternKey(node, band+1, 0)
 			if !bitset.Test(nextKey) {
-				if frontier.Push(node, band+1, 0) {
+				if frontier.PushEntry(NodeDepth{NodeID: node, Band: int32(band + 1)}) {
 					bitset.Set(nextKey)
 				}
 			}
 		}
 	}
 
-	return nil
+	return bitset.Err()
 }
 
 // enumerateTargets walks a node's edge page chain and pushes unvisited targets
@@ -309,9 +312,9 @@ func (g *graphStore) enumerateTargets(page *EdgeTablePage, band int, step int, b
 					continue
 				}
 				target := currPage.Inline[i].Target
-				key := VisitedKey(target, band, numBands)
+				key := bitset.PatternKey(target, band, nextStep)
 				if !bitset.Test(key) {
-					if frontier.Push(target, band, nextStep) {
+					if frontier.PushEntry(NodeDepth{NodeID: target, Band: int32(band), Step: int32(nextStep)}) {
 						bitset.Set(key)
 					}
 				}
@@ -322,9 +325,9 @@ func (g *graphStore) enumerateTargets(page *EdgeTablePage, band int, step int, b
 					continue
 				}
 				target := currPage.Inline[i].Target
-				key := VisitedKey(target, band, numBands)
+				key := bitset.PatternKey(target, band, nextStep)
 				if !bitset.Test(key) {
-					if frontier.Push(target, band, nextStep) {
+					if frontier.PushEntry(NodeDepth{NodeID: target, Band: int32(band), Step: int32(nextStep)}) {
 						bitset.Set(key)
 					}
 				}
@@ -336,9 +339,9 @@ func (g *graphStore) enumerateTargets(page *EdgeTablePage, band int, step int, b
 					continue
 				}
 				target := extra[i].Target
-				key := VisitedKey(target, band, numBands)
+				key := bitset.PatternKey(target, band, nextStep)
 				if !bitset.Test(key) {
-					if frontier.Push(target, band, nextStep) {
+					if frontier.PushEntry(NodeDepth{NodeID: target, Band: int32(band), Step: int32(nextStep)}) {
 						bitset.Set(key)
 					}
 				}
@@ -391,8 +394,8 @@ func (g *graphStore) reverseTraversalPage(shard int, node uint64, band, step int
 		return g.reverse.locator.Lookup(node), guard, nil
 	}
 	if g.matchesTraversalEdge(edge, undirected, kind != (KindSet{}), kind, weight, predicate, decoder) {
-		key := VisitedKey(edge.Target, band, bands)
-		if !bitset.Test(key) && frontier.Push(edge.Target, band, step+1) {
+		key := bitset.PatternKey(edge.Target, band, step+1)
+		if !bitset.Test(key) && frontier.PushEntry(NodeDepth{NodeID: edge.Target, Band: int32(band), Step: int32(step + 1)}) {
 			bitset.Set(key)
 		}
 	}

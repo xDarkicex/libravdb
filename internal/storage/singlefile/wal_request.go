@@ -132,12 +132,14 @@ func (p *walRequestPool) complete(handle walRequestHandle, durable storage.Durab
 
 func (p *walRequestPool) waitFor(handle walRequestHandle) (storage.DurableRange, error) {
 	record := &p.slots[handle.index]
-	for atomic.LoadUint32(&record.generation) == handle.generation &&
-		atomic.LoadUint32(&record.state) != walRequestComplete {
-		<-p.waiter(handle.index).ready
-	}
-
 	if atomic.LoadUint32(&record.generation) != handle.generation {
+		return storage.DurableRange{}, fmt.Errorf("stale WAL request completion")
+	}
+	// Always consume this generation's notification before recycling the
+	// slot. The completion flag can become visible before the sender runs.
+	<-p.waiter(handle.index).ready
+	if atomic.LoadUint32(&record.generation) != handle.generation ||
+		atomic.LoadUint32(&record.state) != walRequestComplete {
 		return storage.DurableRange{}, fmt.Errorf("stale WAL request completion")
 	}
 	durable := storage.DurableRange{

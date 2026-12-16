@@ -13,14 +13,14 @@ func BenchmarkFrontierChurn(b *testing.B) {
 	}
 }
 func TestFrontierWrapRollback(t *testing.T) {
-	f := &FrontierBuf{data: make([]NodeDepth, 3)}
+	f := heapQueue(3)
 	for i := 0; i < 3; i++ {
 		f.Push(uint64(i), 0, 0)
 	}
 	f.Pop()
 	f.Pop()
 	saved := f.tail
-	if !f.Push(3, 0, 0) || !f.Push(4, 0, 0) || f.Push(5, 0, 0) {
+	if !f.Push(3, 0, 0) || !f.Push(4, 0, 0) || !f.Push(5, 0, 0) {
 		t.Fatal("capacity")
 	}
 	for i := saved; i < f.tail; i++ {

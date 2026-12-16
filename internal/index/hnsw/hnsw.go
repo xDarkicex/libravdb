@@ -125,6 +125,7 @@ type VectorProvider interface {
 
 // Index implements the HNSW algorithm for approximate nearest neighbor search
 type Index struct {
+	codes             sync.Map // *Node -> *twoBit, rooted until epoch reclamation
 	searchScratchFree atomic.Uint64
 	searchScratches   []searchScratch
 	candidateMode     atomic.Uint32
@@ -907,7 +908,10 @@ func (h *Index) search(ctx context.Context, query []float32, k, efOverride int, 
 	}
 
 	var queryState any
-	if h.quantizer != nil {
+	two, _ := ctx.Value(twoBitKey{}).(bool)
+	if two {
+		queryState = encodeTwoBit(query)
+	} else if h.quantizer != nil {
 		queryState = h.quantizer.PrepareQuery(query)
 	}
 
@@ -931,7 +935,14 @@ func (h *Index) search(ctx context.Context, query []float32, k, efOverride int, 
 	if err != nil {
 		return nil, err
 	}
-	h.rerankSearchCandidateValues(query, candidates)
+	if filter == nil && (two || h.quantizer != nil) {
+		if limit, _ := ctx.Value(budgetKey{}).(int); limit > 0 {
+			candidates = candidates[:min(len(candidates), max(k, limit))]
+		}
+	}
+	if two || h.quantizer != nil {
+		h.rerankSearchCandidateValues(query, candidates)
+	}
 
 	// Convert to results, admitting only matching candidates. Rejected nodes
 	// remain part of graph traversal above so sparse, uncorrelated filters do
@@ -1059,7 +1070,7 @@ func (h *Index) searchExact(ctx context.Context, query []float32, k int, filter 
 }
 
 func (h *Index) rerankSearchCandidateValues(query []float32, candidates []util.Candidate) {
-	if h.quantizer == nil || len(candidates) == 0 {
+	if len(candidates) == 0 {
 		return
 	}
 	for i := range candidates {
@@ -1117,9 +1128,14 @@ func (h *Index) RawVectorStoreProfile() map[string]any {
 
 // calculateMemoryUsage calculates memory usage without acquiring locks (must be called with lock held)
 func (h *Index) calculateMemoryUsage() int64 {
-	// If memory mapped, return minimal in-memory usage
+	// Cached navigation codes stay on the Go heap even for mapped indexes.
+	var usage int64
+	h.codes.Range(func(_, value any) bool {
+		code := value.(*twoBit)
+		usage += int64(unsafe.Sizeof(*code)) + int64(cap(code.planes))*16
+		return true
+	})
 	if h.memoryMapped {
-		var usage int64
 
 		// Count only essential in-memory structures
 		usage += int64(h.nodes.Len() * 8) // Pointer overhead
@@ -1133,12 +1149,8 @@ func (h *Index) calculateMemoryUsage() int64 {
 		return usage
 	}
 
-	var usage int64
 	for i := 0; i < h.nodes.Len(); i++ {
 		node := h.nodes.Get(uint32(i))
-		if node == nil {
-			continue
-		}
 		if node == nil {
 			continue
 		}
@@ -1177,6 +1189,7 @@ func (h *Index) calculateMemoryUsage() int64 {
 
 // Close shuts down the index
 func (h *Index) Close() error {
+	defer h.codes.Clear()
 	var closeErrs []error
 	h.stopRepairWorker()
 	h.setEntryPoint(nil)
@@ -1439,7 +1452,21 @@ func (h *Index) getNodeVector(node *Node) ([]float32, error) {
 		return h.rawVectorStore.Get(ref)
 	}
 	if node.CompressedVector != nil && h.quantizer != nil {
-		return h.quantizer.Decompress(node.CompressedVector)
+		vec, err := h.quantizer.Decompress(node.CompressedVector)
+		if err == nil && h.config.Metric == util.CosineDistance {
+			// Cosine kernels expect unit inputs. Quantization changes the norm.
+			var norm float64
+			for _, v := range vec {
+				norm += float64(v) * float64(v)
+			}
+			if norm > 0 {
+				scale := 1 / math.Sqrt(norm)
+				for i, v := range vec {
+					vec[i] = float32(float64(v) * scale)
+				}
+			}
+		}
+		return vec, err
 	}
 	return nil, fmt.Errorf("vector unavailable for ordinal %d (compressed: %v, provider: %v, rawStore: %v)",
 		node.Ordinal, node.CompressedVector != nil, h.provider != nil, h.rawVectorStore != nil)
@@ -1570,7 +1597,7 @@ func (h *Index) SnapshotVectorsFromProvider(ctx context.Context) error {
 // computeDistance computes distance between vectors, handling quantization
 func (h *Index) computeDistance(vec1, vec2 []float32, node1, node2 *Node) (float32, error) {
 	// If both nodes are quantized, use quantized distance computation
-	if node1 != nil && node2 != nil &&
+	if h.config.Metric == util.L2Distance && node1 != nil && node2 != nil &&
 		node1.CompressedVector != nil && node2.CompressedVector != nil &&
 		h.quantizer != nil {
 		distance, err := h.quantizer.Distance(node1.CompressedVector, node2.CompressedVector)
@@ -1581,7 +1608,7 @@ func (h *Index) computeDistance(vec1, vec2 []float32, node1, node2 *Node) (float
 	}
 
 	// If one is a query vector and the other is quantized
-	if node2 != nil && node2.CompressedVector != nil && h.quantizer != nil {
+	if h.config.Metric == util.L2Distance && node2 != nil && node2.CompressedVector != nil && h.quantizer != nil {
 		distance, err := h.quantizer.DistanceToQuery(node2.CompressedVector, vec1, nil)
 		if err != nil {
 			return 0, err
@@ -2031,6 +2058,7 @@ func (h *Index) releaseNodeRoots(node *Node) {
 		return
 	}
 	h.compressedMu.Lock()
+	h.codes.Delete(node)
 	delete(h.compressedKeep, node.Ordinal)
 	// A retired ordinal may have been reused by a new node. Only the
 	// original snapshot node can release this reference.

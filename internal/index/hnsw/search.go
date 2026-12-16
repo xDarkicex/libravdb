@@ -1071,7 +1071,8 @@ func (h *Index) searchLevelScratchValues(ctx context.Context, query []float32, e
 	scratch.acornCandidates = 0
 	w := &candidateMinHeap{items: scratch.minHeapBuf}
 	soaCandidates := newSOACandidateQueue(scratch.soaIDs, scratch.soaDistances, min(ef, nodeCount))
-	useRawSIMDPtrL2 := h.config.Metric == util.L2Distance && h.quantizer == nil && h.provider == nil && simd.HasL2Batch8Ptr()
+	_, two := queryState.(*twoBit)
+	useRawSIMDPtrL2 := !two && h.config.Metric == util.L2Distance && h.quantizer == nil && h.provider == nil && simd.HasL2Batch8Ptr()
 	useNEONBatchL2 := h.config.Metric == util.L2Distance && runtime.GOARCH == "arm64" && !useRawSIMDPtrL2
 	useAVX2BatchL2 := h.config.Metric == util.L2Distance && runtime.GOARCH == "amd64" && !useRawSIMDPtrL2 && cpu.X86.HasAVX2 && cpu.X86.HasFMA
 	useSIMDBatchL2 := useNEONBatchL2 || useAVX2BatchL2
@@ -1268,6 +1269,9 @@ func (h *Index) searchLevelScratchValues(ctx context.Context, query []float32, e
 				// Quantized/provider nodes intentionally fall through to
 				// computeDistanceOptimized in the scoring pass.
 				vec := node.Vector
+				if two {
+					vec = nil
+				}
 				scratch.prefetchVecs = append(scratch.prefetchVecs, vec)
 				if len(vec) > 0 {
 					if useNEONBatchL2 {
@@ -1513,10 +1517,32 @@ func (h *Index) distanceToNode(query []float32, node *Node, queryState any) (flo
 	if node == nil {
 		return -1, fmt.Errorf("node is nil")
 	}
+	if q, ok := queryState.(*twoBit); ok {
+		code, found := h.codes.Load(node)
+		if !found {
+			v, err := h.getNodeVector(node)
+			if err != nil {
+				return 0, err
+			}
+			if len(v) != q.n {
+				return 0, fmt.Errorf("invalid navigation vector dimension")
+			}
+			code, _ = h.codes.LoadOrStore(node, encodeTwoBit(v))
+		}
+		return q.distance(code.(*twoBit), h.config.Metric), nil
+	}
 	if node.CompressedVector == nil && node.Vector != nil {
 		return h.distance(query, node.Vector), nil
 	}
 	if node.CompressedVector != nil && h.quantizer != nil {
+		// Existing quantizers return Euclidean distance, not cosine or negative dot.
+		if h.config.Metric != util.L2Distance {
+			v, err := h.getNodeVector(node)
+			if err != nil {
+				return 0, err
+			}
+			return h.distance(query, v), nil
+		}
 		distance, err := h.quantizer.DistanceToQuery(node.CompressedVector, query, queryState)
 		if err != nil {
 			// Fall back to decompressed vector

@@ -959,22 +959,30 @@ func (e *Executor) temporalBFSPattern(ctx context.Context, g interface {
 	NeighborsAtLSN(nodeID uint64, snapshotLSN uint64) ([]Edge, error)
 	NeighborsAtLSNWithProperties(nodeID uint64, snapshotLSN uint64) ([]graph.EdgeView, error)
 }, start uint64, anchorID string, scoreAnchor bool, edges []EdgePlan, maxDepth int, snapshotLSN uint64, terminalPredicates []optimizer.RelationalPredicate, terminalLabels map[uint64]struct{}, candidates map[string]struct{}, bitset *Bitset, frontier *FrontierBuf) error {
-	bitset.Clear()
+	bitset.BeginFIFOPattern(edges)
 	frontier.Clear()
 
 	// Seed the frontier with start node, band 0.
-	visitedKey := func(nodeID uint64, band int) uint64 {
-		return nodeID*uint64(len(edges)) + uint64(band)
+	bitset.Set(bitset.PatternKey(start, 0, 0))
+	if !frontier.PushEntry(graph.NodeDepth{NodeID: start}) {
+		return frontier.Err()
 	}
-	bitset.Set(visitedKey(start, 0))
-	frontier.Push(start, 0, 0)
 
 	for !frontier.Empty() {
+		if bitset.Err() != nil {
+			return bitset.Err()
+		}
 		nodeID, band, step := frontier.Pop()
 		if band >= len(edges) {
 			continue
 		}
 		edgePlan := edges[band]
+		if bitset.Dominated(nodeID, band, step) {
+			continue
+		}
+		if bitset.Err() != nil {
+			return bitset.Err()
+		}
 
 		// Check if we've reached the final band with sufficient hops.
 		if band == len(edges)-1 && step >= edgePlan.Min && step <= edgePlan.Max {
@@ -1012,24 +1020,28 @@ func (e *Executor) temporalBFSPattern(ctx context.Context, g interface {
 				if !edgePlan.MatchesWithProperties(view.Edge, view.Properties) {
 					continue
 				}
-				key := visitedKey(view.Edge.Target, band)
+				key := bitset.PatternKey(view.Edge.Target, band, step+1)
 				if !bitset.Test(key) {
 					bitset.Set(key)
-					frontier.Push(view.Edge.Target, band, step+1)
+					if !frontier.PushEntry(graph.NodeDepth{NodeID: view.Edge.Target, Band: int32(band), Step: int32(step + 1)}) {
+						return frontier.Err()
+					}
 				}
 			}
 		}
 
 		// Transition to next band if min hops satisfied.
 		if step >= edgePlan.Min && band+1 < len(edges) && step <= edgePlan.Max {
-			nextKey := visitedKey(nodeID, band+1)
+			nextKey := bitset.PatternKey(nodeID, band+1, 0)
 			if !bitset.Test(nextKey) {
 				bitset.Set(nextKey)
-				frontier.Push(nodeID, band+1, 0)
+				if !frontier.PushEntry(graph.NodeDepth{NodeID: nodeID, Band: int32(band + 1)}) {
+					return frontier.Err()
+				}
 			}
 		}
 	}
-	return nil
+	return bitset.Err()
 }
 
 // scoreCandidatesAtLSN scores each candidate using its historical vector at
@@ -6494,7 +6506,18 @@ func (e *Executor) executeGraphJoin(ctx context.Context, plan *optimizer.Physica
 			totalMinDepth += edges[i].Min
 		}
 
-		for _, leftRecord := range leftRecords {
+		var packed *packedGraph
+		var masks []uint64
+		if len(edges) == 1 && edges[0].Max >= 3 && edges[0].Max <= 128 && len(leftRecords) >= 32 && len(leftRecords) <= 8192 && len(sourcePredicates) == 0 && len(gjp.SeedLabels) == 0 && plan.Limit <= 0 {
+			packed = e.packGraph(ctx, g, plan.CollectionName, leftRecords, edges[0])
+		}
+		for pos, leftRecord := range leftRecords {
+			if packed != nil && pos%64 == 0 {
+				masks, err = packed.walk(ctx, pos, min(pos+64, len(leftRecords)), edges[0].Min, edges[0].Max, nil)
+				if err != nil {
+					return nil, err
+				}
+			}
 			leftKey := leftRecord.ID
 			if len(sourcePredicates) > 0 && !recordMatchesPredicatesTracked(ctx, leftRecord, sourcePredicates) {
 				continue
@@ -6523,7 +6546,13 @@ func (e *Executor) executeGraphJoin(ctx context.Context, plan *optimizer.Physica
 			}
 			seen := make(map[uint64]seenGraphNode) // nodeID → path reach state
 
-			if len(edges) == 0 {
+			if packed != nil {
+				for j, m := range masks {
+					if m&(uint64(1)<<uint(pos%64)) != 0 {
+						seen[packed.ids[j]] = seenGraphNode{final: true}
+					}
+				}
+			} else if len(edges) == 0 {
 				seen[nodeID] = seenGraphNode{final: true}
 			} else if err := g.BFSPattern(nodeID, edges, gjp.MaxHops, func(vid uint64, band int, step int) bool {
 				trackSQLGraphExpansion(ctx, 1)
@@ -6612,8 +6641,6 @@ func (e *Executor) executeGraphJoin(ctx context.Context, plan *optimizer.Physica
 			break
 		}
 	}
-	g.PutBitset(bitset)
-	g.PutFrontierBuf(frontier)
 	out := &SearchResults{Results: results, Total: len(results), Columns: plan.Projections, ColumnTypes: graphProjectionColumnTypes(plan)}
 	if plan.Distinct {
 		out.Results = distinctSearchResults(out.Results, plan.Projections)
