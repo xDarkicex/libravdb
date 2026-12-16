@@ -29,7 +29,16 @@ func (t *BTree) SerializeToBytes() (out []byte, err error) {
 	ids := t.pageReg.snapshotIDs()
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 
+	// Upper includes the page header and all cells, so it also bounds
+	// the packed page size without reserving empty space in sparse pages.
+	size := len(btreeMagic) + 16
+	for _, id := range ids {
+		if page := t.pageReg.get(id); page != nil {
+			size += int(page.Header.Upper)
+		}
+	}
 	var buf bytes.Buffer
+	buf.Grow(size)
 	buf.WriteString(btreeMagic)
 	if err := writeFields(&buf, btreeVersion, uint32(len(ids)), t.rootID.Load()); err != nil {
 		return nil, fmt.Errorf("write btree header: %w", err)
@@ -57,17 +66,27 @@ func (t *BTree) SerializeToBytes() (out []byte, err error) {
 
 func serializePage(w *bytes.Buffer, page *BTreePage, id uint32) error {
 	h := &page.Header
-	if err := writeFields(w, id, h.Flags, h.Count, h.RightSibling, h.LeftSibling, h.FirstChild, h.Lower, h.Upper, h.Generation); err != nil {
-		return fmt.Errorf("write btree page %d header: %w", id, err)
-	}
+	var header [28]byte
+	le := binary.LittleEndian
+	le.PutUint32(header[:], id)
+	le.PutUint16(header[4:], h.Flags)
+	le.PutUint16(header[6:], h.Count)
+	le.PutUint32(header[8:], h.RightSibling)
+	le.PutUint32(header[12:], h.LeftSibling)
+	le.PutUint32(header[16:], h.FirstChild)
+	le.PutUint16(header[20:], h.Lower)
+	le.PutUint16(header[22:], h.Upper)
+	le.PutUint32(header[24:], h.Generation)
+	w.Write(header[:])
 
 	for i := uint16(0); i < h.Count; i++ {
 		n := page.NodeAt(int(i))
 		key := n.Key()
 		val := n.Value()
-		if err := writeFields(w, n.KeyLen, n.ValLen, n.Child); err != nil {
-			return fmt.Errorf("write btree page %d node %d: %w", id, i, err)
-		}
+		le.PutUint16(header[:], n.KeyLen)
+		le.PutUint16(header[2:], n.ValLen)
+		le.PutUint32(header[4:], n.Child)
+		w.Write(header[:8])
 		w.Write(key)
 		w.Write(val)
 	}

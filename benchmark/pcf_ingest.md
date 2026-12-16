@@ -9,11 +9,11 @@ close is computed per run before taking the median.
 
 | Build | Fresh total | Fresh close | Replay rows | Replay close | Replay rows plus close | Replay total |
 |---|---:|---:|---:|---:|---:|---:|
-| f700ec6 | 1,489.2 | 314.0 | 463.4 | 78.7 | 550.0 | 1,150.7 |
-| Optimized | 1,471.9 | 318.4 | 461.5 | 53.7 | 514.5 | 1,124.6 |
-| Warm Neo4j | 2,102.8 | 314.8 | 894.1 | 7.4 | 900.9 | 1,558.9 |
+| f700ec6 | 1,502.3 | 324.3 | 458.8 | 90.0 | 537.8 | 1,143.8 |
+| Optimized | 1,508.4 | 320.2 | 460.5 | 53.2 | 518.2 | 1,126.7 |
+| Warm Neo4j | 2,087.9 | 296.8 | 913.2 | 11.0 | 923.2 | 1,605.8 |
 
-Replay close fell 31.8% versus f700ec6. The separate diagnostic runs
+Replay close fell 40.9% versus f700ec6. The separate diagnostic runs
 measured 3,475,240 WAL bytes versus 7,420,695 for the replay transaction,
 a 53.2% reduction. Neo4j consumes MERGE results during row writing.
 It still leads on isolated replay close.
@@ -36,18 +36,33 @@ Each operation retains its own LSN and exact base identity checks. Update
 all processes sharing the file before using this writer. Older binaries
 cannot replay v5. Existing v4 and full records remain readable.
 
-Separate commit-only probes measured 954 and 955 Go heap allocations
-during replay versus 38,744 and 38,741 at f700ec6. Bytes fell from
-46.8 MB to 41.0 MB. Neither build collected during these two replay
-commits. The first historical version of each row in a large collection
-uses a capacity-limited slot in a shared block. Later updates grow
-independent histories. Backup capture also copies version intervals
-so that pruning the live database cannot change a captured backup.
+### Consecutive replay commits
 
-Fresh close increased from 314.0 to 318.4 ms. The small difference
-in four pairs is inconclusive. The timed builds predate a recovery-only
-buffer allocation change and a defensive guard for unexpected ordinal
-lookup misses. Verification uses the final build.
+Run `python benchmark/pcf_heap.py RUN_DIR --commit-only --replays 3`.
+The table compares single Go heap probes before and after the checkpoint
+and history changes, using the same fixture. It excludes mapped memory,
+the Python process and the Neo4j JVM.
+
+| Replay | Allocations at 40d09ed | Allocations after | MB at 40d09ed | MB after |
+|---|---:|---:|---:|---:|
+| First | 949 | 808 | 41.0 | 41.1 |
+| Second, synchronous checkpoint | 192,885 | 736 | 154.0 | 55.9 |
+| Third | 38,140 | 837 | 52.3 | 53.5 |
+
+Short histories grow in bounded blocks with capacity-limited slices.
+Large snapshots use temporary mapped memory, released after the write.
+This moves the snapshot buffer off the Go heap. It still costs memory
+and I/O. B-tree page serialization uses fixed-width fields, verified
+byte-for-byte against the original encoding. Backup capture copies the
+history intervals so that live pruning cannot modify the backup.
+
+The second replay took 663 ms to close in this probe, versus 668 ms before
+the checkpoint changes. The probe shown observed one GC cycle on each of
+the second and third replays. Another run recorded 806, 725 and 839 allocations
+with no GC cycles during replay commits. The Neo4j comparison measures the
+first replay only. The baseline close varied from 71 to 130 ms across
+the four pairs, versus 51 to 67 ms for the optimized build. Fresh total
+increased by 0.4%. These samples describe one workload.
 
 ## Compact WAL for repeated metadata
 

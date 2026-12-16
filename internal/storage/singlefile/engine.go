@@ -10,6 +10,7 @@ import (
 	"io"
 	"log"
 	"math"
+	"math/bits"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -258,7 +259,7 @@ type persistedCollection struct {
 	// endLSN == 0 is the live one (mirrored in Records). Older versions are
 	// retained for temporal queries and never mutated in place.
 	HistoricalVersions map[string][]recordVersion `json:"historical_versions,omitempty"`
-	historyFree        []recordVersion
+	historyFree        [4][]recordVersion
 	// vectorSFLs is an append-only chain of bounded fixed-capacity allocators.
 	// ShardedFreeList intentionally precomputes capacity-proportional metadata;
 	// a single database-sized instance therefore should not be used as a
@@ -2673,28 +2674,34 @@ func (c *persistedCollection) freeVectorSFLs() {
 	c.vectorSlotSegments = nil
 }
 
-// First versions in a large batch share bounded blocks. The capacity
-// boundary forces the next append to allocate an independent history.
-// Release retired references even while adjacent rows keep a block live.
+// Allocate short histories from bounded blocks of 1, 2, 4 or 8 slots.
+// Cap every slice at its own boundary. Clearing retired slots releases
+// payloads even while adjacent histories keep the block live.
 func (c *persistedCollection) archive(id string, v recordVersion) {
 	if c.HistoricalVersions == nil {
 		c.HistoricalVersions = make(map[string][]recordVersion)
 	}
 	old := c.HistoricalVersions[id]
-	if len(old) == 0 && c.Config.Dimension == 0 && len(c.HistoricalVersions) >= 128 {
-		if len(c.historyFree) == 0 {
-			c.historyFree = make([]recordVersion, 128)
+	if len(old) == cap(old) && len(old) < 8 && c.Config.Dimension == 0 && len(c.HistoricalVersions) >= 128 {
+		class := bits.Len(uint(len(old)))
+		width := 1 << class
+		block := c.historyFree[class]
+		if len(block) == 0 {
+			block = make([]recordVersion, 256)
 		}
-		c.historyFree[0] = v
-		c.HistoricalVersions[id] = c.historyFree[:1:1]
-		c.historyFree = c.historyFree[1:]
-		if len(c.historyFree) == 0 {
-			c.historyFree = nil
+		next := block[: len(old)+1 : width]
+		copy(next, old)
+		next[len(old)] = v
+		c.HistoricalVersions[id] = next
+		c.historyFree[class] = block[width:]
+		if len(c.historyFree[class]) == 0 {
+			c.historyFree[class] = nil
 		}
+		clear(old)
 		return
 	}
 	c.HistoricalVersions[id] = append(old, v)
-	if len(old) == 1 && cap(old) == 1 {
+	if len(old) == cap(old) && len(old) <= 8 {
 		clear(old)
 	}
 }
@@ -3805,9 +3812,10 @@ func (e *Engine) checkpointLocked() error {
 	var snapshot []byte
 	var err error
 	estimated := estimateStateSize(e.state)
-	if e.walWriteArena != nil && estimated <= walWriteArenaSize {
+	var scratch *memory.Arena
+	if e.walWriteArena != nil {
 		var buf []byte
-		buf, _, err = e.allocateWALWriteBufferLocked(walWriteArenaSize)
+		buf, scratch, err = e.allocateWALWriteBufferLocked(max(estimated, walWriteArenaSize))
 		if err == nil {
 			snapshot, err = encodeStateInto(e.state, &util.BinaryEncoder{Buf: buf})
 		}
@@ -3815,9 +3823,16 @@ func (e *Engine) checkpointLocked() error {
 		snapshot, err = encodeStateSized(e.state, estimated)
 	}
 	if err != nil {
+		if scratch != nil {
+			err = errors.Join(err, scratch.Free())
+		}
 		return fmt.Errorf("marshal snapshot: %w", err)
 	}
+	snapshotSize := len(snapshot)
 	snapshotOffset, err := e.appendChunkLocked(chunkTypeSnapshot, snapshot)
+	if scratch != nil {
+		err = errors.Join(err, scratch.Free())
+	}
 	if err != nil {
 		return err
 	}
@@ -3904,7 +3919,7 @@ func (e *Engine) checkpointLocked() error {
 		PageCount:              pageCount,
 		CollectionCount:        uint64(e.visibleCollectionCountLocked()),
 		SnapshotOffset:         snapshotOffset,
-		SnapshotLength:         uint64(len(snapshot)),
+		SnapshotLength:         uint64(snapshotSize),
 		IndexOffset:            indexOffset,
 		IndexLength:            indexLength,
 		IndexChecksum:          indexChecksum,
@@ -3969,7 +3984,7 @@ func (e *Engine) checkpointLocked() error {
 	// Auto-compact when WAL bloat exceeds 2× the minimum file size.
 	// The compaction replaces the file, so it waits for anyone else who
 	// has the store open to go away first.
-	compactSize := int64(3*pageSize) + 16 + int64(len(snapshot)) + 16 + int64(len(indexBlock))
+	compactSize := int64(3*pageSize) + 16 + int64(snapshotSize) + 16 + int64(len(indexBlock))
 	if stat.Size() > compactSize*2 {
 		if err := e.compactFile(); err != nil {
 			log.Printf("singlefile: auto-compact failed: %v", err)

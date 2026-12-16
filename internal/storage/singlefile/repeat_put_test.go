@@ -261,3 +261,35 @@ func TestRepeatCheckInvalidatedByPeer(t *testing.T) {
 		}
 	}
 }
+
+func TestRepeatHistoryGrowthAndPruning(t *testing.T) {
+	c := new(persistedCollection)
+	const rows = 600
+	for pass := range 12 {
+		for i := range rows {
+			id := fmt.Sprint(i)
+			c.archive(id, recordVersion{BeginLSN: uint64(pass + 1), EndLSN: uint64(pass + 2), Ordinal: uint32(i)})
+		}
+	}
+	e := &Engine{state: &persistedState{Collections: map[string]*persistedCollection{"rows": c}}}
+	for i := range rows {
+		h := c.HistoricalVersions[fmt.Sprint(i)]
+		if len(h) != 12 {
+			t.Fatal("lost version")
+		}
+		for j, v := range h {
+			if v.Ordinal != uint32(i) || v.BeginLSN != uint64(j+1) {
+				t.Fatalf("row %d version %d corrupt", i, j)
+			}
+		}
+	}
+	if _, err := e.CompactTemporalHistory(8); err != nil {
+		t.Fatal(err)
+	}
+	for i := range rows {
+		h := c.HistoricalVersions[fmt.Sprint(i)]
+		if len(h) != 5 || h[0].BeginLSN != 8 || h[4].EndLSN != 13 {
+			t.Fatalf("bad retained history %d", i)
+		}
+	}
+}

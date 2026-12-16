@@ -35,7 +35,7 @@ func StopHeapProbe() {
 """
 
 
-def run_probe(tmp, run, commit_only):
+def run_probe(tmp, run, commit_only, replays=1):
     repo = Path(__file__).resolve().parents[1]
     sdk = tmp / "libravdb"
     shutil.copytree(repo / "sdk/python/libravdb", sdk)
@@ -70,8 +70,9 @@ def run_probe(tmp, run, commit_only):
                 _lib.StopHeapProbe()
 
             store.db.begin_epoch = instrumented_epoch
-            for phase in ("fresh", "replay"):
-                measure(store, run, entries, 1024, phase)
+            measure(store, run, entries, 1024, "fresh")
+            for _ in range(replays):
+                measure(store, run, entries, 1024, "replay")
             return
 
         measure(store, run, entries, 1024, "fresh")
@@ -87,9 +88,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run", type=Path)
     parser.add_argument("--commit-only", action="store_true",
-                        help="measure epoch exit for one fresh pass and one replay")
+                        help="measure each epoch exit separately")
+    parser.add_argument("--replays", type=int, default=1,
+                        help="number of consecutive replays with --commit-only")
     args = parser.parse_args()
+    if args.replays < 1 or (args.replays != 1 and not args.commit_only):
+        parser.error("--replays needs a positive count and --commit-only")
     if sys.platform != "darwin":
         parser.error("This probe builds a macOS shared library")
     with tempfile.TemporaryDirectory() as folder:
-        run_probe(Path(folder), args.run, args.commit_only)
+        run_probe(Path(folder), args.run, args.commit_only, args.replays)
