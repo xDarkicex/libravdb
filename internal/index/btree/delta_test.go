@@ -541,3 +541,41 @@ func TestPreparedMutationConcurrentCommitAbortRace(t *testing.T) {
 		wg.Wait()
 	}
 }
+
+func TestPreparedMutationAdjacentOverwriteIsolation(t *testing.T) {
+	tree, err := New(DefaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tree.Close()
+	const count = 800
+	before := make(map[string][]byte, count)
+	after := make(map[string][]byte, count)
+	var initial, changes []KVPair
+	for i := range count {
+		key := fmt.Sprintf("row-%04d", i)
+		before[key] = EncodeValue(uint32(i), 1, uint64(i+1))
+		initial = append(initial, KVPair{Key: []byte(key), Value: before[key]})
+		after[key] = EncodeValue(uint32(i), 2, uint64(i+1))
+		changes = append(changes, KVPair{Key: []byte(key), Value: after[key]})
+		if i == 30 {
+			// Break the run with an insert, then overwrite the previous key.
+			after[key+"a"] = []byte("extra")
+			changes = append(changes, KVPair{Key: []byte(key + "a"), Value: after[key+"a"]})
+			after[key] = []byte("replacement")
+			changes = append(changes, KVPair{Key: []byte(key), Value: after[key]})
+		}
+	}
+	commitDelta(t, tree, initial, nil)
+	prepared, err := tree.PrepareMutations(context.Background(), changes, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertTreeMatchesMap(t, tree, before)
+	if err := prepared.Abort(); err != nil {
+		t.Fatal(err)
+	}
+	assertTreeMatchesMap(t, tree, before)
+	commitDelta(t, tree, changes, nil)
+	assertTreeMatchesMap(t, tree, after)
+}

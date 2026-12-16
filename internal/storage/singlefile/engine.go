@@ -6154,7 +6154,6 @@ func (e *Engine) commitTx(ctx context.Context, ops []storage.TxOperation, receip
 		var frame walRecord
 		switch op.Type {
 		case storage.TxOperationPut:
-			current := collection.Records[op.ID]
 			var graphNodeID uint64
 
 			mapKey := recordKey{collection: op.Collection, id: op.ID}
@@ -6162,7 +6161,7 @@ func (e *Engine) commitTx(ctx context.Context, ops []storage.TxOperation, receip
 				graphNodeID = op.GraphNodeID
 			} else if assigned, ok := assignedIDs[mapKey]; ok {
 				graphNodeID = assigned
-			} else if current != nil && !current.Deleted && current.GraphNodeID != 0 {
+			} else if current := collection.Records[op.ID]; current != nil && !current.Deleted && current.GraphNodeID != 0 {
 				graphNodeID = current.GraphNodeID
 			} else {
 				if nextID == math.MaxUint64 {
@@ -7073,6 +7072,11 @@ func (c *Collection) Get(ctx context.Context, id string) (*index.VectorEntry, er
 // GetForMerge copies a current row except for fields the transaction is
 // about to overwrite. Keep the ordinal and version for normal CAS checks.
 func (c *Collection) GetForMerge(ctx context.Context, id string, updates map[string]interface{}) (*index.VectorEntry, error) {
+	return c.GetForMergeInto(ctx, id, updates, nil)
+}
+
+// GetForMergeInto can use transaction-owned header storage for partial reads.
+func (c *Collection) GetForMergeInto(ctx context.Context, id string, updates map[string]interface{}, dst *index.VectorEntry) (*index.VectorEntry, error) {
 	_ = ctx
 	c.engine.mu.RLock()
 	defer c.engine.mu.RUnlock()
@@ -7098,7 +7102,11 @@ func (c *Collection) GetForMerge(ctx context.Context, id string, updates map[str
 			}
 			retained[k] = cloneMetadataValue(v)
 		}
-		return &index.VectorEntry{ID: id, Ordinal: record.Ordinal, Version: record.Version, GraphNodeID: record.GraphNodeID, Vector: cloneVector(record.Vector), Metadata: retained}, nil
+		if dst == nil {
+			dst = new(index.VectorEntry)
+		}
+		*dst = index.VectorEntry{ID: id, Ordinal: record.Ordinal, Version: record.Version, GraphNodeID: record.GraphNodeID, Vector: cloneVector(record.Vector), Metadata: retained}
+		return dst, nil
 	}
 	entry := cloneEntry(record)
 	entry.ID = id

@@ -1747,6 +1747,7 @@ type flatTxCollectionState struct {
 	arena   *memory.Arena
 	slots   []flatTxSlot
 	entries []flatTxEntry
+	headers []index.VectorEntry
 }
 
 func alignUp8(n uint64) uint64 {
@@ -1820,7 +1821,19 @@ func (s *flatTxCollectionState) close() {
 		s.arena = nil
 	}
 	s.slots = nil
+	s.headers = nil
 	s.entries = nil
+}
+
+// Keep private base and update headers in bounded blocks. A mixed batch
+// with only one update should not allocate headers for all its inserts.
+func (s *flatTxCollectionState) nextHeader() *index.VectorEntry {
+	if len(s.headers) == 0 {
+		s.headers = make([]index.VectorEntry, min(256, max(2, 2*cap(s.entries))))
+	}
+	h := &s.headers[0]
+	s.headers = s.headers[1:]
+	return h
 }
 
 func (s *flatTxCollectionState) entry(ctx context.Context, collection *Collection, id string, updates map[string]interface{}) (*flatTxEntry, error) {
@@ -1836,7 +1849,7 @@ func (s *flatTxCollectionState) entry(ctx context.Context, collection *Collectio
 	var entry *index.VectorEntry
 	var err error
 	if native, ok := store.(*singlefile.Collection); ok && len(updates) > 0 {
-		entry, err = native.GetForMerge(ctx, id, updates)
+		entry, err = native.GetForMergeInto(ctx, id, updates, s.nextHeader())
 	} else {
 		entry, err = store.Get(ctx, id)
 	}
@@ -1933,7 +1946,8 @@ func (s *flatTxCollectionState) apply(ctx context.Context, collection *Collectio
 			}
 			return fmt.Errorf("%w: vector with ID %s not found", ErrTxValidation, op.id)
 		}
-		updated := cloneUpdateHeader(entry.current, op)
+		updated := s.nextHeader()
+		initUpdateHeader(updated, entry.current, op)
 		if op.vector != nil {
 			updated.Vector = cloneVector(op.vector)
 		}
@@ -2349,11 +2363,16 @@ func closeIndexes(indexes map[string]index.Index) {
 
 // The update computes its own merged metadata. Copy only the retained vector.
 func cloneUpdateHeader(current *index.VectorEntry, op txMutation) *index.VectorEntry {
-	out := &index.VectorEntry{ID: current.ID, Ordinal: current.Ordinal, Version: current.Version}
+	out := new(index.VectorEntry)
+	initUpdateHeader(out, current, op)
+	return out
+}
+
+func initUpdateHeader(out, current *index.VectorEntry, op txMutation) {
+	*out = index.VectorEntry{ID: current.ID, Ordinal: current.Ordinal, Version: current.Version}
 	if op.vector == nil {
 		out.Vector = cloneVector(current.Vector)
 	}
-	return out
 }
 
 func metadataEqual(metadata map[string]interface{}, field string, value interface{}) bool {

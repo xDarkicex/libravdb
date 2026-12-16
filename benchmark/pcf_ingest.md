@@ -1,5 +1,58 @@
 # PCF ingestion on Apple Silicon
 
+## Replay commit profile
+
+[Four fresh/replay pairs per engine](pcf_replay.csv) used the same M2,
+fixture, warmups, transaction boundaries, alternating order and 1,024-row
+batches as the durable epoch comparison below. The baseline library is
+11d7bf1. Times are medians in milliseconds. Rows plus close uses the sum
+within each sample before taking the median.
+
+| Build | Fresh total | Fresh close | Replay rows | Replay close | Replay rows plus close | Replay total |
+|---|---:|---:|---:|---:|---:|---:|
+| 11d7bf1 | 1,519.7 | 333.5 | 463.9 | 127.0 | 598.8 | 1,233.0 |
+| Optimized | 1,563.0 | 323.7 | 471.6 | 104.9 | 580.3 | 1,208.6 |
+| Warm Neo4j | 2,194.4 | 310.4 | 942.3 | 9.0 | 951.0 | 1,636.7 |
+
+Replay commit and close fell 17.4%. Neo4j still leads at
+transaction exit. Its driver consumes each MERGE result during row writing.
+LibraVDB stages rows and performs merge, index preparation and WAL work at
+exit. Both timings include the context manager closing the transaction.
+
+### Inside a replay commit
+
+These are single diagnostic runs with temporary wall timers around
+`commitTxWithGraphReceipt` and single-file `commitTx`. They explain the
+costs without assuming every run matches the median. The append interval
+includes checksums, the file write and change-feed staging.
+
+| Milliseconds | Before | After |
+|---|---:|---:|
+| Routing and locks | 1.4 | 1.4 |
+| Build state, merge and validate | 18.7 | 17.9 |
+| Sort and prepare storage operations | 10.0 | 9.8 |
+| Apply ordinals and prepare graph operations | 2.6 | 2.6 |
+| Prepare index | 15.7 | 4.7 |
+| Build WAL frames | 2.8 | 1.4 |
+| Size and lay out WAL spans | 8.6 | 8.2 |
+| Encode WAL payloads | 16.1 | 15.8 |
+| Append | 9.0 | 8.9 |
+| WAL sync | 19.7 | 18.7 |
+| Record pending commit, apply records and publish indexes | 10.8 | 10.9 |
+
+Adjacent equal-width updates can reuse a private B-tree leaf after exact
+key comparison. A mismatch returns to normal traversal. The transaction
+allocates base and update headers in blocks of up to 256 and skips a
+record lookup when a graph ID is already available. The WAL format,
+version history, sync and publication order are unchanged.
+
+The separate commit-only heap probe recorded 38,732 and 38,733 Go
+allocations on replay, down from 114,259 and 114,255. Allocated bytes
+changed little (46.6 to 46.2 MB). Neither build collected during those
+replay commits. Fresh total time increased 2.8% in this sample even
+though median fresh close decreased. These four pairs do not establish
+whether that change is repeatable.
+
 ## Durable epoch commit
 
 [Raw samples](pcf_commit.csv) cover four fresh/replay pairs per engine on the

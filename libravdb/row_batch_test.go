@@ -169,3 +169,37 @@ func TestSQLJSONOwnedProjection(t *testing.T) {
 		t.Fatal("retained projection changed")
 	}
 }
+
+func TestUpsertRowsJSONPartialReplayAcrossBlocks(t *testing.T) {
+	s := edgeSession(t)
+	edgeSQL(t, s, "CREATE GRAPH TABLE items (id TEXT PRIMARY KEY, title TEXT, keep TEXT)")
+	const count = 513
+	for pass := range 2 {
+		rows := make([]string, count)
+		for i := range rows {
+			if pass == 0 {
+				rows[i] = fmt.Sprintf(`{"id":"r%d","title":"old","keep":"k%d"}`, i, i)
+			} else {
+				rows[i] = fmt.Sprintf(`{"id":"r%d","title":"new%d"}`, i, i)
+			}
+		}
+		edgeSQL(t, s, "BEGIN EPOCH TRANSACTION")
+		if err := s.UpsertRowsJSON("items", []byte("["+strings.Join(rows, ",")+"]")); err != nil {
+			t.Fatal(err)
+		}
+		edgeSQL(t, s, "COMMIT")
+	}
+	col, err := s.db.GetCollection("items")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range count {
+		row, err := col.Get(context.Background(), fmt.Sprintf("r%d", i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if row.Version != 2 || row.Metadata["keep"] != fmt.Sprintf("k%d", i) || row.Metadata["title"] != fmt.Sprintf("new%d", i) {
+			t.Fatalf("bad replay at %d: %#v", i, row)
+		}
+	}
+}
