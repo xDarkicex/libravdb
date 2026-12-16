@@ -258,6 +258,7 @@ type persistedCollection struct {
 	// endLSN == 0 is the live one (mirrored in Records). Older versions are
 	// retained for temporal queries and never mutated in place.
 	HistoricalVersions map[string][]recordVersion `json:"historical_versions,omitempty"`
+	historyFree        []recordVersion
 	// vectorSFLs is an append-only chain of bounded fixed-capacity allocators.
 	// ShardedFreeList intentionally precomputes capacity-proportional metadata;
 	// a single database-sized instance therefore should not be used as a
@@ -543,6 +544,7 @@ func (e *Engine) CompactTemporalHistory(retainLSN uint64) (uint64, error) {
 					kept = append(kept, v)
 				}
 			}
+			clear(versions[len(kept):])
 			if len(kept) == 0 {
 				delete(col.HistoricalVersions, id)
 				prunedRecords += len(versions)
@@ -2213,6 +2215,9 @@ func (e *Engine) applyCommittedFrames(
 	deltaProvider IncrementalIndexRecoveryProvider,
 ) error {
 	commitLSN := frames[len(frames)-1].Header.LSN
+	if err := expandRepeatPrefixes(frames); err != nil {
+		return err
+	}
 	if err := e.replayChanges(frames); err != nil {
 		return err
 	}
@@ -2668,6 +2673,32 @@ func (c *persistedCollection) freeVectorSFLs() {
 	c.vectorSlotSegments = nil
 }
 
+// First versions in a large batch share bounded blocks. The capacity
+// boundary forces the next append to allocate an independent history.
+// Release retired references even while adjacent rows keep a block live.
+func (c *persistedCollection) archive(id string, v recordVersion) {
+	if c.HistoricalVersions == nil {
+		c.HistoricalVersions = make(map[string][]recordVersion)
+	}
+	old := c.HistoricalVersions[id]
+	if len(old) == 0 && c.Config.Dimension == 0 && len(c.HistoricalVersions) >= 128 {
+		if len(c.historyFree) == 0 {
+			c.historyFree = make([]recordVersion, 128)
+		}
+		c.historyFree[0] = v
+		c.HistoricalVersions[id] = c.historyFree[:1:1]
+		c.historyFree = c.historyFree[1:]
+		if len(c.historyFree) == 0 {
+			c.historyFree = nil
+		}
+		return
+	}
+	c.HistoricalVersions[id] = append(old, v)
+	if len(old) == 1 && cap(old) == 1 {
+		clear(old)
+	}
+}
+
 // applyRecordPutFields takes ownership of metadata. Callers must isolate it from user input.
 func (e *Engine) applyRecordPutFields(collectionName, id string, ordinal uint32, graphNodeID uint64, vector []float32, metadata map[string]interface{}, lsn uint64, reversePublished bool) error {
 	collection := e.state.Collections[collectionName]
@@ -2703,10 +2734,7 @@ func (e *Engine) applyRecordPutFields(collectionName, id string, ordinal uint32,
 			EndLSN:   lsn,
 			Ordinal:  current.Ordinal,
 		}
-		if collection.HistoricalVersions == nil {
-			collection.HistoricalVersions = make(map[string][]recordVersion)
-		}
-		collection.HistoricalVersions[id] = append(collection.HistoricalVersions[id], archived)
+		collection.archive(id, archived)
 		current.CreatedLSN = lsn
 		current.Version++
 	}
@@ -3084,10 +3112,7 @@ func (e *Engine) applyRecordDelete(collectionName, id string, lsn uint64) {
 		EndLSN:   lsn,
 		Ordinal:  current.Ordinal,
 	}
-	if collection.HistoricalVersions == nil {
-		collection.HistoricalVersions = make(map[string][]recordVersion)
-	}
-	collection.HistoricalVersions[id] = append(collection.HistoricalVersions[id], archived)
+	collection.archive(id, archived)
 	current.Deleted = true
 	current.UpdatedLSN = lsn
 	// Clear live vector reference but retain slot for historical reads.
@@ -4008,6 +4033,14 @@ func captureState(e *Engine) *persistedState {
 				}
 			}
 			c.Records[id] = r
+		}
+		// History slices can be appended or pruned after releasing e.mu.
+		// Archived payloads themselves are immutable.
+		if len(coll.HistoricalVersions) > 0 {
+			c.HistoricalVersions = make(map[string][]recordVersion, len(coll.HistoricalVersions))
+			for id, history := range coll.HistoricalVersions {
+				c.HistoricalVersions[id] = append([]recordVersion(nil), history...)
+			}
 		}
 		cloned.Collections[name] = c
 	}
@@ -5946,7 +5979,7 @@ func (e *Engine) prepareTx(ctx context.Context, ops []storage.TxOperation, owned
 // It preserves the legacy error-only API; callers that need the exact durable
 // boundary should use CommitTxDurable.
 func (e *Engine) CommitTx(ctx context.Context, ops []storage.TxOperation) error {
-	return e.commitTx(ctx, ops, nil, false)
+	return e.commitTx(ctx, ops, nil, false, nil)
 }
 
 // CommitTxDurable durably appends a single atomic transaction and returns the
@@ -5954,7 +5987,7 @@ func (e *Engine) CommitTx(ctx context.Context, ops []storage.TxOperation) error 
 // reached stable storage.
 func (e *Engine) CommitTxDurable(ctx context.Context, ops []storage.TxOperation) (storage.CommitReceipt, error) {
 	var receipt storage.CommitReceipt
-	err := e.commitTx(ctx, ops, &receipt, false)
+	err := e.commitTx(ctx, ops, &receipt, false, nil)
 	return receipt, err
 }
 
@@ -5963,7 +5996,7 @@ func (e *Engine) CommitTxDurable(ctx context.Context, ops []storage.TxOperation)
 // Vectors still move to storage-owned off-heap memory.
 func (e *Engine) CommitOwnedTxDurable(ctx context.Context, ops []storage.TxOperation) (storage.CommitReceipt, error) {
 	var receipt storage.CommitReceipt
-	err := e.commitTx(ctx, ops, &receipt, true)
+	err := e.commitTx(ctx, ops, &receipt, true, nil)
 	return receipt, err
 }
 
@@ -5994,6 +6027,9 @@ func (e *Engine) reservePutSpans(frames []walRecord, ops []storage.TxOperation, 
 				op := &ops[p.op]
 				if p.repeat != nil {
 					p.size = repeatPutSize(op)
+					if prefix := repeatPrefix(ops, puts, i*len(puts)/workers+j); prefix != 0 {
+						p.size = 5 + len(op.ID) - prefix + repeatTrailerSize
+					}
 					continue
 				}
 				p.size = estimateRecordPutPayloadSize(recordPutPayload{Collection: op.Collection, ID: op.ID, Vector: op.Vector, Metadata: op.Metadata})
@@ -6054,7 +6090,15 @@ func encodePutFrames(ctx context.Context, frames []walRecord, ops []storage.TxOp
 					enc.Buf = make([]byte, 0, 64<<10)
 				}
 				if p.repeat != nil {
-					writeRepeatPut(&enc, op, p.repeat)
+					if p.size != 0 && p.size < repeatPutSize(op) {
+						prefix := 5 + len(op.ID) + repeatTrailerSize - p.size
+						enc.AppendByte(prefixPutVersion)
+						enc.WriteUint32(uint32(prefix))
+						enc.Buf = append(enc.Buf, op.ID[prefix:]...)
+						writeRepeatTrailer(&enc, p.repeat)
+					} else {
+						writeRepeatPut(&enc, op, p.repeat)
+					}
 				} else {
 					err := writeRecordPut(&enc, recordPutPayload{Collection: op.Collection, ID: op.ID, Ordinal: op.Ordinal, Vector: op.Vector, Metadata: op.Metadata, GraphNodeID: p.node})
 					if err != nil {
@@ -6083,7 +6127,7 @@ func encodePutFrames(ctx context.Context, frames []walRecord, ops []storage.TxOp
 	return ctx.Err()
 }
 
-func (e *Engine) commitTx(ctx context.Context, ops []storage.TxOperation, receipt *storage.CommitReceipt, owned bool) error {
+func (e *Engine) commitTx(ctx context.Context, ops []storage.TxOperation, receipt *storage.CommitReceipt, owned bool, check *RepeatCheck) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -6114,6 +6158,7 @@ func (e *Engine) commitTx(ctx context.Context, ops []storage.TxOperation, receip
 		return err
 	}
 
+	checked := check.matches(e, ops)
 	txID := e.nextTxID()
 	beginLSN := e.nextLSN()
 	capacity := len(ops) + 2
@@ -6138,6 +6183,8 @@ func (e *Engine) commitTx(ctx context.Context, ops []storage.TxOperation, receip
 	serialPrefix := 0
 	if owned && puts == nil {
 		serialPrefix = sortedPutPrefix(ops)
+	} else if checked {
+		refs = check.refs
 	} else if owned {
 		refs = e.comparePuts(ops, &compare)
 		defer compare.Wait()
@@ -6374,6 +6421,21 @@ func (e *Engine) commitTx(ctx context.Context, ops []storage.TxOperation, receip
 		}
 	}
 
+	// A validated repeat is known to create a history entry. Reserve
+	// that lower bound only after the commit has reached stable storage.
+	for i := 0; i < len(refs); {
+		name := ops[i].Collection
+		n := 0
+		for i < len(refs) && ops[i].Collection == name {
+			if refs[i] != nil {
+				n++
+			}
+			i++
+		}
+		if col := e.state.Collections[name]; n >= 128 && len(col.HistoricalVersions) == 0 {
+			col.HistoricalVersions = make(map[string][]recordVersion, n)
+		}
+	}
 	putIndex := 0
 	for i, op := range ops {
 		switch op.Type {

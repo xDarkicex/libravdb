@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 	"unsafe"
@@ -1359,7 +1361,26 @@ func (db *Database) commitTxWithGraphReceipt(ctx context.Context, ops []txMutati
 		graphOps, innerGraphApplyFn = reserveGraphOps(reservedIDs)
 	}
 
+	combinedOps := combineWALOps(preparedOps, graphOps, initialGraphOps)
+	var check *singlefile.RepeatCheck
+	if native, ok := engine.(*singlefile.Engine); ok && reserveGraphOps != nil && len(initialGraphOps) == 0 && len(preparedOps) >= 4096 {
+		bulk := false
+		for _, name := range names {
+			if collections[name].config.IndexType != BTree {
+				bulk = false
+				break
+			}
+			flat := state.collections[name].flat
+			bulk = bulk || (flat != nil && flat.bulk)
+		}
+		if bulk {
+			check = native.StartRepeatCheck(combinedOps)
+		}
+	}
 	preparedDeltas, deltaCollections, err := state.prepareIndexDeltas(ctx, names)
+	if check != nil {
+		check.Wait()
+	}
 	if err != nil {
 		return err
 	}
@@ -1386,9 +1407,6 @@ func (db *Database) commitTxWithGraphReceipt(ctx context.Context, ops []txMutati
 	}
 	defer closeIndexes(newIndexes)
 
-	// Append graph ops to the same WAL transaction.
-	combinedOps := combineWALOps(preparedOps, graphOps, initialGraphOps)
-
 	var commitLSN uint64
 	needExactLSN := receipt != nil || innerGraphApplyFn != nil || graphApplyFn != nil
 	if durableEngine, ok := engine.(storage.DurableTransactionalEngine); ok && needExactLSN {
@@ -1405,6 +1423,9 @@ func (db *Database) commitTxWithGraphReceipt(ctx context.Context, ops []txMutati
 			}
 			if transfer {
 				commit = native.CommitOwnedTxDurable
+				if check != nil {
+					commit = check.Commit
+				}
 			}
 		}
 		durableReceipt, err := commit(ctx, combinedOps)
@@ -1748,6 +1769,7 @@ type flatTxCollectionState struct {
 	slots   []flatTxSlot
 	entries []flatTxEntry
 	headers []index.VectorEntry
+	bulk    bool
 }
 
 func alignUp8(n uint64) uint64 {
@@ -1880,6 +1902,9 @@ func (s *flatTxCollectionState) entry(ctx context.Context, collection *Collectio
 }
 
 func (s *flatTxCollectionState) sortEntries() {
+	if s.bulk {
+		return
+	}
 	sort.Slice(s.entries, func(i, j int) bool { return s.entries[i].id < s.entries[j].id })
 	for i := range s.entries {
 		s.entries[i].slot.row = uint32(i)
@@ -1973,6 +1998,55 @@ func (s *flatTxCollectionState) apply(ctx context.Context, collection *Collectio
 	return nil
 }
 
+// Large metadata-only update runs have one final row per key. Sort
+// pointers once and build the overlay directly, without a second ID map.
+// Duplicate or mixed operations retain the ordered mutation path.
+func bulkMetadataUpdates(collection *Collection, name string, ops []txMutation) *flatTxCollectionState {
+	native, ok := collection.storage.(*singlefile.Collection)
+	if !ok || collection.shards != nil || collection.config.IndexType != BTree || collection.config.Dimension != 0 || len(ops) < 1024 {
+		return nil
+	}
+	var run []*txMutation
+	for i := range ops {
+		op := &ops[i]
+		if op.collection != name {
+			continue
+		}
+		if op.kind != txMutationUpdate || op.vector != nil || op.replaceMetadata || len(op.metadata) == 0 {
+			return nil
+		}
+		if run == nil {
+			count, _ := countTxCollectionOps(ops, name)
+			if count < 1024 {
+				return nil
+			}
+			run = make([]*txMutation, 0, count)
+		}
+		run = append(run, op)
+	}
+	if len(run) == 0 {
+		return nil
+	}
+	slices.SortFunc(run, func(a, b *txMutation) int { return strings.Compare(a.id, b.id) })
+	rows := make([]index.VectorEntry, len(run))
+	for i, op := range run {
+		if i > 0 && run[i-1].id == op.id {
+			return nil
+		}
+		rows[i].ID, rows[i].Metadata = op.id, op.metadata
+	}
+	if !native.MergeMetadataRows(rows) {
+		return nil
+	}
+	flat := &flatTxCollectionState{bulk: true, entries: make([]flatTxEntry, len(run))}
+	for i, op := range run {
+		// The only base data needed after merging is existence and the
+		// original CAS version. Ordinals are assigned during preparation.
+		flat.entries[i] = flatTxEntry{id: op.id, base: &rows[i], current: &rows[i], expectedVersion: op.expectedVersion, hasExpectedVersion: op.hasExpectedVersion}
+	}
+	return flat
+}
+
 func buildTransactionState(ctx context.Context, collections map[string]*Collection, names []string, ops []txMutation) (*txCommitState, error) {
 	state := &txCommitState{
 		collections:  make(map[string]*txCollectionState, len(names)),
@@ -1986,6 +2060,10 @@ func buildTransactionState(ctx context.Context, collections map[string]*Collecti
 	for _, name := range names {
 		collection := collections[name]
 		if _, isDelta := collection.index.(index.DeltaIndex); isDelta || canCopyHNSW(collection, len(ops)) {
+			if flat := bulkMetadataUpdates(collection, name, ops); flat != nil {
+				state.collections[name] = &txCollectionState{collection: collection, flat: flat}
+				continue
+			}
 			flat, err := newFlatTxCollectionState(ops, name)
 			if err != nil {
 				return fail(err)
@@ -2037,6 +2115,9 @@ func (s *txCommitState) apply(ctx context.Context, ops []txMutation) error {
 			s.graphNodeIDs[op.collection][op.id] = op.graphNodeID
 		}
 		if state.flat != nil {
+			if state.flat.bulk {
+				continue
+			}
 			if err := state.flat.apply(ctx, state.collection, op); err != nil {
 				return err
 			}
@@ -2250,6 +2331,8 @@ func (s *txCommitState) validateCAS() error {
 }
 
 func (s *txCommitState) applyPreparedOrdinals(ops []storage.TxOperation) {
+	var last *flatTxCollectionState
+	next := 0
 	for _, op := range ops {
 		if op.Type != storage.TxOperationPut {
 			continue
@@ -2259,6 +2342,20 @@ func (s *txCommitState) applyPreparedOrdinals(ops []storage.TxOperation) {
 			continue
 		}
 		if state.flat != nil {
+			if state.flat.bulk {
+				if last != state.flat {
+					last, next = state.flat, 0
+				}
+				if next < 0 || next >= len(last.entries) || last.entries[next].id != op.ID {
+					next = last.search(op.ID)
+					if next < 0 {
+						continue
+					}
+				}
+				last.entries[next].current.Ordinal = op.Ordinal
+				next++
+				continue
+			}
 			slot, ok := state.flat.lookup.GetString(op.ID)
 			if !ok {
 				continue
@@ -2332,6 +2429,14 @@ func (state *txCollectionState) indexRebuildEntries(ctx context.Context) ([]*ind
 	return entries, nil
 }
 
+func (s *flatTxCollectionState) search(id string) int {
+	i, found := slices.BinarySearchFunc(s.entries, id, func(row flatTxEntry, key string) int { return strings.Compare(row.id, key) })
+	if !found {
+		return -1
+	}
+	return i
+}
+
 func (state *txCollectionState) overlayIndexRebuildEntries(ctx context.Context) ([]*index.VectorEntry, error) {
 	base, err := state.collection.getAllVectors(ctx)
 	if err != nil {
@@ -2341,7 +2446,11 @@ func (state *txCollectionState) overlayIndexRebuildEntries(ctx context.Context) 
 	// assigned by storage preparation. Reuse them without staging a second write.
 	entries := base[:0]
 	for _, entry := range base {
-		if _, touched := state.flat.lookup.GetString(entry.ID); !touched {
+		if state.flat.bulk {
+			if state.flat.search(entry.ID) < 0 {
+				entries = append(entries, entry)
+			}
+		} else if _, touched := state.flat.lookup.GetString(entry.ID); !touched {
 			entries = append(entries, entry)
 		}
 	}

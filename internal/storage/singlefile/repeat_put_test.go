@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -66,7 +67,15 @@ func TestRepeatPutRecovery(t *testing.T) {
 			if len(live.Rows.RecordIDs) != n || !reflect.DeepEqual(live.Rows, replay.Rows) {
 				t.Fatal("change feed mismatch")
 			}
-			for _, db := range []*Engine{e, recovered} {
+			path := filepath.Join(t.TempDir(), "versions.db")
+			if err := e.Backup(ctx, path); err != nil {
+				t.Fatal(err)
+			}
+			backup := coordinationEngine(t, path)
+			if !reflect.DeepEqual(live.Rows, feedRead(t, backup, cursor, n).Rows) {
+				t.Fatal("backup feed mismatch")
+			}
+			for _, db := range []*Engine{e, recovered, backup} {
 				for _, i := range []int{0, 1, n - 1} {
 					id := fmt.Sprintf("r%05d", i)
 					col := db.state.Collections["docs"]
@@ -171,6 +180,84 @@ func TestRepeatPutRefreshBeforeComparison(t *testing.T) {
 		history := c.HistoricalVersions["a"]
 		if row.Version != 3 || row.Metadata["v"] != "first" || len(history) != 2 || history[1].Metadata["v"] != "second" {
 			t.Fatalf("stale repeat base: %#v %#v", row, history)
+		}
+	}
+}
+
+func TestRepeatPrefixGuards(t *testing.T) {
+	var anchor util.BinaryEncoder
+	writeRepeatPut(&anchor, &storage.TxOperation{Collection: "docs", ID: "prefix-a"}, &recordValue{Version: 1, UpdatedLSN: 10})
+	frame := func(data []byte) walRecord {
+		return walRecord{Header: walFrameHeader{RecordType: recordTypeRecordPut}, Payload: data}
+	}
+	var delta util.BinaryEncoder
+	delta.AppendByte(prefixPutVersion)
+	delta.WriteUint32(7)
+	delta.AppendByte('b')
+	writeRepeatTrailer(&delta, &recordValue{Version: 1, UpdatedLSN: 10})
+	pair := []walRecord{frame(anchor.Buf), frame(delta.Buf)}
+	if err := expandRepeatPrefixes(pair); err != nil {
+		t.Fatal(err)
+	}
+	row, err := decodeChangeRecord(pair[1])
+	if err != nil || row.Collection != "docs" || row.ID != "prefix-b" {
+		t.Fatal(row, err)
+	}
+	for _, frames := range [][]walRecord{
+		{frame(delta.Buf)},
+		{frame(anchor.Buf), frame(delta.Buf[:5])},
+		{frame(anchor.Buf), {}, frame(delta.Buf)},
+		{frame(anchor.Buf[:4]), frame(delta.Buf)},
+	} {
+		if expandRepeatPrefixes(frames) == nil {
+			t.Fatal("accepted invalid ID prefix")
+		}
+	}
+	delta.Buf[1] = 100
+	if expandRepeatPrefixes([]walRecord{frame(anchor.Buf), frame(delta.Buf)}) == nil {
+		t.Fatal("read beyond prior ID")
+	}
+}
+
+func TestRepeatCheckInvalidatedByPeer(t *testing.T) {
+	e := feedEngine(t)
+	if err := e.createCollection("docs", storage.CollectionConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	ops := make([]storage.TxOperation, 4100)
+	for i := range ops {
+		ops[i] = storage.TxOperation{Type: storage.TxOperationPut, Collection: "docs", ID: fmt.Sprintf("shared-%05d", i), Ordinal: uint32(i), Metadata: map[string]any{"v": "initial"}}
+	}
+	if _, err := e.CommitTxDurable(ctx, ops); err != nil {
+		t.Fatal(err)
+	}
+	pending, err := e.PrepareOwnedTx(ctx, ops)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := e.StartRepeatCheck(pending)
+	check.Wait()
+	if len(check.refs) != len(ops) || check.refs[200] == nil {
+		t.Fatal("no repeat candidate")
+	}
+	peer := coordinationEngine(t, e.path)
+	change := pending[200]
+	change.Metadata = map[string]any{"v": "peer"}
+	if _, err := peer.CommitTxDurable(ctx, []storage.TxOperation{change}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := check.Commit(ctx, pending); err != nil {
+		t.Fatal(err)
+	}
+	reopened := coordinationEngine(t, copyChangeFile(t, e.path))
+	for _, db := range []*Engine{e, reopened} {
+		col := db.state.Collections["docs"]
+		if r := col.Records[change.ID]; r.Version != 3 || r.Metadata["v"] != "initial" {
+			t.Fatalf("stale comparison %#v", r)
+		}
+		if h := col.HistoricalVersions[change.ID]; len(h) != 2 || h[1].Metadata["v"] != "peer" {
+			t.Fatalf("lost intervening version %#v", h)
 		}
 	}
 }

@@ -173,7 +173,7 @@ func TestSQLJSONOwnedProjection(t *testing.T) {
 func TestUpsertRowsJSONPartialReplayAcrossBlocks(t *testing.T) {
 	s := edgeSession(t)
 	edgeSQL(t, s, "CREATE GRAPH TABLE items (id TEXT PRIMARY KEY, title TEXT, keep TEXT)")
-	const count = 513
+	const count = 4100
 	for pass := range 2 {
 		rows := make([]string, count)
 		for i := range rows {
@@ -201,5 +201,26 @@ func TestUpsertRowsJSONPartialReplayAcrossBlocks(t *testing.T) {
 		if row.Version != 2 || row.Metadata["keep"] != fmt.Sprintf("k%d", i) || row.Metadata["title"] != fmt.Sprintf("new%d", i) {
 			t.Fatalf("bad replay at %d: %#v", i, row)
 		}
+	}
+
+	ops := make([]txMutation, 1024)
+	for i := range ops {
+		ops[i] = txMutation{collection: "items", id: fmt.Sprintf("r%d", i), kind: txMutationUpdate, metadata: map[string]any{"title": "pending"}, expectedVersion: 2, hasExpectedVersion: true}
+	}
+	flat := bulkMetadataUpdates(col, "items", ops)
+	if flat == nil {
+		t.Fatal("unique update batch missed bulk path")
+	}
+	state := txCommitState{collections: map[string]*txCollectionState{"items": {collection: col, flat: flat}}}
+	if err := state.validateCAS(); err != nil {
+		t.Fatal(err)
+	}
+	flat.entries[400].expectedVersion = 1
+	if state.validateCAS() == nil {
+		t.Fatal("bulk update accepted stale version")
+	}
+	ops[400].id = ops[401].id
+	if bulkMetadataUpdates(col, "items", ops) != nil {
+		t.Fatal("duplicate ID lost mutation order")
 	}
 }

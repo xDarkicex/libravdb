@@ -1,5 +1,54 @@
 # PCF ingestion on Apple Silicon
 
+## Shared ID prefixes and bulk updates
+
+[Raw timings](pcf_prefix.csv) cover four fresh/replay pairs per build on
+the same M2 and PCF fixture, with 1,024-row batches, alternating order
+and two Neo4j warmup pairs. Values are medians in milliseconds. Rows plus
+close is computed per run before taking the median.
+
+| Build | Fresh total | Fresh close | Replay rows | Replay close | Replay rows plus close | Replay total |
+|---|---:|---:|---:|---:|---:|---:|
+| f700ec6 | 1,489.2 | 314.0 | 463.4 | 78.7 | 550.0 | 1,150.7 |
+| Optimized | 1,471.9 | 318.4 | 461.5 | 53.7 | 514.5 | 1,124.6 |
+| Warm Neo4j | 2,102.8 | 314.8 | 894.1 | 7.4 | 900.9 | 1,558.9 |
+
+Replay close fell 31.8% versus f700ec6. The separate diagnostic runs
+measured 3,475,240 WAL bytes versus 7,420,695 for the replay transaction,
+a 53.2% reduction. Neo4j consumes MERGE results during row writing.
+It still leads on isolated replay close.
+
+In a diagnostic run, preparing the storage operations took 2.5 ms.
+Bulk updates sort unique IDs once and merge omitted fields in parallel.
+Exact comparison and B-tree delta preparation ran concurrently and took
+about 16 ms together. The comparison is discarded if refresh changes the
+state, LSN or applied WAL offset. Frame encoding took 0.5 ms, sync took
+6.2 ms, and applying records took 7 ms. These single observations explain
+the work inside close and should not be added to the medians.
+
+### WAL compatibility and history
+
+V5 repeat puts store an ID suffix after the common prefix of the preceding
+repeat in the same transaction and collection. Each run starts with a
+full v4 identity and refreshes it at least every 64 puts. Both checksums
+are verified before reconstructing IDs for recovery and the change feed.
+Each operation retains its own LSN and exact base identity checks. Update
+all processes sharing the file before using this writer. Older binaries
+cannot replay v5. Existing v4 and full records remain readable.
+
+Separate commit-only probes measured 954 and 955 Go heap allocations
+during replay versus 38,744 and 38,741 at f700ec6. Bytes fell from
+46.8 MB to 41.0 MB. Neither build collected during these two replay
+commits. The first historical version of each row in a large collection
+uses a capacity-limited slot in a shared block. Later updates grow
+independent histories. Backup capture also copies version intervals
+so that pruning the live database cannot change a captured backup.
+
+Fresh close increased from 314.0 to 318.4 ms. The small difference
+in four pairs is inconclusive. The timed builds predate a recovery-only
+buffer allocation change and a defensive guard for unexpected ordinal
+lookup misses. Verification uses the final build.
+
 ## Compact WAL for repeated metadata
 
 [Raw timings](pcf_repeat.csv) cover four fresh/replay pairs per build on

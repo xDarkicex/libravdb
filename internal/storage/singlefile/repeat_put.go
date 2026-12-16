@@ -2,10 +2,12 @@ package singlefile
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"math"
 	"sync"
 
+	"github.com/xDarkicex/libravdb/internal/index"
 	"github.com/xDarkicex/libravdb/internal/storage"
 	"github.com/xDarkicex/libravdb/internal/util"
 )
@@ -32,7 +34,10 @@ func sameFields(a, b map[string]any) bool {
 
 func sameField(x, y any) bool {
 	switch v := x.(type) {
-	case nil, bool, string, int, int64, uint64, util.JSONNull:
+	case string:
+		w, ok := y.(string)
+		return ok && v == w
+	case nil, bool, int, int64, uint64, util.JSONNull:
 		return x == y
 	case float64:
 		w, ok := y.(float64)
@@ -136,6 +141,9 @@ func writeRepeatPut(enc *util.BinaryEncoder, op *storage.TxOperation, r *recordV
 	enc.AppendByte(repeatPutVersion)
 	enc.WriteString(op.Collection)
 	enc.WriteString(op.ID)
+	writeRepeatTrailer(enc, r)
+}
+func writeRepeatTrailer(enc *util.BinaryEncoder, r *recordValue) {
 	enc.WriteUint32(r.Ordinal)
 	enc.WriteUint64(r.GraphNodeID)
 	enc.WriteUint64(r.Version)
@@ -179,4 +187,104 @@ func (e *Engine) replayPut(data []byte) (recordPutPayload, error) {
 	}
 	p.Metadata = r.Metadata
 	return p, nil
+}
+
+// MergeMetadataRows fills private headers for a batch of metadata updates.
+// The caller owns the input fields. Only omitted fields need cloning.
+// Return false to use normal transaction validation for missing records.
+func (c *Collection) MergeMetadataRows(rows []index.VectorEntry) bool {
+	c.engine.mu.RLock()
+	defer c.engine.mu.RUnlock()
+	if c.closed.Load() || c.engine.closed.Load() {
+		return false
+	}
+	col := c.engine.state.Collections[c.name]
+	if col == nil || col.Deleted || col.Config.Dimension != 0 {
+		return false
+	}
+	n := putWorkers(len(rows))
+	var wg sync.WaitGroup
+	failed := make([]bool, n)
+	for i := range n {
+		wg.Go(func() {
+			for j := i * len(rows) / n; j < (i+1)*len(rows)/n; j++ {
+				row := &rows[j]
+				r := col.Records[row.ID]
+				if r == nil || r.Deleted || len(r.Vector) != 0 {
+					failed[i] = true
+					return
+				}
+				row.Version, row.Ordinal = r.Version, r.Ordinal
+				var merged map[string]any
+				for k, v := range r.Metadata {
+					if _, ok := row.Metadata[k]; ok {
+						continue
+					}
+					if merged == nil {
+						merged = make(map[string]any, len(r.Metadata))
+						for field, value := range row.Metadata {
+							merged[field] = value
+						}
+					}
+					merged[k] = cloneMetadataValue(v)
+				}
+				if merged != nil {
+					row.Metadata = merged
+				}
+			}
+		})
+	}
+	wg.Wait()
+	for _, bad := range failed {
+		if bad {
+			return false
+		}
+	}
+	return true
+}
+
+// RepeatCheck overlaps exact comparisons with B-tree delta preparation.
+// The caller keeps the operations and their nested values immutable until
+// Commit completes, or until Wait returns on abort. A refreshed or replaced state invalidates the
+// hint. Commit then compares again under the normal write lock.
+type RepeatCheck struct {
+	engine  *Engine
+	ops     []storage.TxOperation
+	state   *persistedState
+	lsn     uint64
+	offset  int64
+	refs    []*recordValue
+	workers sync.WaitGroup
+}
+
+// StartRepeatCheck begins a check for a private epoch operation slice.
+func (e *Engine) StartRepeatCheck(ops []storage.TxOperation) *RepeatCheck {
+	p := &RepeatCheck{engine: e, ops: ops}
+	p.workers.Go(func() {
+		e.mu.RLock()
+		defer e.mu.RUnlock()
+		if e.closed.Load() {
+			return
+		}
+		p.state, p.lsn, p.offset = e.state, e.lastLSN.Load(), e.walAppliedOffset
+		var wg sync.WaitGroup
+		p.refs = e.comparePuts(ops, &wg)
+		wg.Wait()
+	})
+	return p
+}
+
+// Wait joins comparison workers, including on failed index preparation.
+func (p *RepeatCheck) Wait() { p.workers.Wait() }
+
+// Commit transfers the checked slice under CommitOwnedTxDurable's contract.
+func (p *RepeatCheck) Commit(ctx context.Context, ops []storage.TxOperation) (storage.CommitReceipt, error) {
+	p.Wait()
+	var receipt storage.CommitReceipt
+	err := p.engine.commitTx(ctx, ops, &receipt, true, p)
+	return receipt, err
+}
+
+func (p *RepeatCheck) matches(e *Engine, ops []storage.TxOperation) bool {
+	return p != nil && p.engine == e && p.state == e.state && p.lsn == e.lastLSN.Load() && p.offset == e.walAppliedOffset && len(ops) > 0 && len(ops) == len(p.ops) && &ops[0] == &p.ops[0]
 }
