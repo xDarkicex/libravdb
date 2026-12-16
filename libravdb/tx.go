@@ -184,10 +184,11 @@ func (c *txBackground) Value(key any) any {
 }
 
 type transaction struct {
-	overlayOps     map[endpointKey][]int
-	overlayIndexed int
-	background     txBackground
-	vectorTail     []float32
+	overlayOps      map[endpointKey]int
+	overlayRepeated map[endpointKey][]int
+	overlayIndexed  int
+	background      txBackground
+	vectorTail      []float32
 	// Lazily maintained only for epochs querying graph endpoints.
 	endpoints  map[endpointKey]bool
 	indexedOps int
@@ -465,25 +466,53 @@ func (tx *transaction) overlayRecord(collection, id string, rec Record) Record {
 
 const overlayIndexThreshold = 64
 
+// Most batch keys occur once. Store their log offset inline and allocate
+// ordered lists only for keys touched by multiple mutations.
+func (tx *transaction) indexOverlay(key endpointKey, i int) {
+	first, ok := tx.overlayOps[key]
+	if !ok {
+		tx.overlayOps[key] = i
+		return
+	}
+	if first >= 0 {
+		if tx.overlayRepeated == nil {
+			tx.overlayRepeated = make(map[endpointKey][]int)
+		}
+		tx.overlayRepeated[key] = []int{first, i}
+		tx.overlayOps[key] = -1
+		return
+	}
+	tx.overlayRepeated[key] = append(tx.overlayRepeated[key], i)
+}
+
 // Caller holds tx.mu.
 func (tx *transaction) overlayRecordLocked(collection, id string, rec Record) Record {
 	// Point reads during large upserts would otherwise rescan every earlier
 	// mutation. Index the append-only log lazily, preserving per-key order.
 	if len(tx.ops) >= overlayIndexThreshold {
 		if tx.overlayOps == nil {
-			tx.overlayOps = make(map[endpointKey][]int, len(tx.ops))
+			tx.overlayOps = make(map[endpointKey]int, len(tx.ops))
 		}
 		for i := tx.overlayIndexed; i < len(tx.ops); i++ {
 			op := &tx.ops[i]
 			key := endpointKey{op.collection, op.id}
-			tx.overlayOps[key] = append(tx.overlayOps[key], i)
+			tx.indexOverlay(key, i)
 			if op.kind == txMutationRename && op.oldID != op.id {
 				old := endpointKey{op.collection, op.oldID}
-				tx.overlayOps[old] = append(tx.overlayOps[old], i)
+				tx.indexOverlay(old, i)
 			}
 		}
 		tx.overlayIndexed = len(tx.ops)
-		for _, i := range tx.overlayOps[endpointKey{collection, id}] {
+		key := endpointKey{collection, id}
+		first, found := tx.overlayOps[key]
+		if !found {
+			return rec
+		}
+		indices := []int{first}
+		if first < 0 {
+			indices = tx.overlayRepeated[key]
+		}
+		for _, i := range indices {
 			op := &tx.ops[i]
 			if op.kind == txMutationRename && op.oldID == id {
 				rec = Record{}
@@ -1094,6 +1123,7 @@ func (tx *transaction) Rollback(ctx context.Context) error {
 	tx.closed = true
 	tx.ops = nil
 	tx.overlayOps = nil
+	tx.overlayRepeated = nil
 	tx.overlayIndexed = 0
 	tx.vectorTail = nil
 	tx.endpoints = nil
@@ -2289,19 +2319,6 @@ func cloneUpdateHeader(current *index.VectorEntry, op txMutation) *index.VectorE
 		out.Vector = cloneVector(current.Vector)
 	}
 	return out
-}
-
-func cloneIndexEntry(entry *index.VectorEntry) *index.VectorEntry {
-	if entry == nil {
-		return nil
-	}
-	return &index.VectorEntry{
-		ID:       entry.ID,
-		Ordinal:  entry.Ordinal,
-		Vector:   cloneVector(entry.Vector),
-		Metadata: cloneMetadata(entry.Metadata),
-		Version:  entry.Version,
-	}
 }
 
 func metadataEqual(metadata map[string]interface{}, field string, value interface{}) bool {

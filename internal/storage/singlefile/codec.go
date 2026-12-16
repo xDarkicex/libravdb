@@ -320,17 +320,21 @@ func decodeCollectionStatsPayloadBinary(data []byte) (collectionStatsPayload, er
 
 func encodeRecordPutPayloadBinary(payload recordPutPayload) (encodedPayload, error) {
 	enc := util.AcquireBinaryEncoder(estimateRecordPutPayloadSize(payload))
+	if err := writeRecordPut(enc, payload); err != nil {
+		util.ReleaseBinaryEncoder(enc)
+		return encodedPayload{}, err
+	}
+	return detachPayload(enc), nil
+}
+
+func writeRecordPut(enc *util.BinaryEncoder, payload recordPutPayload) error {
 	enc.AppendByte(codecVersion)
 	enc.WriteString(payload.Collection)
 	enc.WriteString(payload.ID)
 	enc.WriteUint32(payload.Ordinal)
 	enc.WriteUint64(payload.GraphNodeID)
 	enc.WriteVector(payload.Vector)
-	if err := enc.WriteMetadata(payload.Metadata); err != nil {
-		util.ReleaseBinaryEncoder(enc)
-		return encodedPayload{}, err
-	}
-	return detachPayload(enc), nil
+	return enc.WriteMetadata(payload.Metadata)
 }
 
 func decodeRecordPutPayloadBinary(data []byte) (recordPutPayload, error) {

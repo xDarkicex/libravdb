@@ -2,6 +2,7 @@ package main
 
 /*
 #include <stdlib.h>
+#include <string.h>
 */
 import "C"
 
@@ -1163,7 +1164,9 @@ func DatabaseSessionUpsertRows(sessionID C.int, table, payload *C.char) *C.char 
 	if !ok || handle.session == nil || table == nil || payload == nil {
 		return C.CString(sqlErrorJSON(fmt.Errorf("invalid row batch or session")))
 	}
-	if err := handle.session.UpsertRowsJSON(C.GoString(table), []byte(C.GoString(payload))); err != nil {
+	// Copy directly into Go-owned memory. Parsed values may outlive this call.
+	data := append([]byte(nil), unsafe.Slice((*byte)(unsafe.Pointer(payload)), int(C.strlen(payload)))...)
+	if err := handle.session.UpsertRowsJSON(C.GoString(table), data); err != nil {
 		return C.CString(sqlErrorJSON(err))
 	}
 	return nil

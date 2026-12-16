@@ -2,6 +2,7 @@ package singlefile
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/xDarkicex/libravdb/internal/storage"
@@ -114,6 +115,14 @@ func (rows *changeColumns) append(m changeMutation) {
 }
 
 func (rows *changeColumns) appendMutations(mutations []changeMutation) {
+	rows.LSNs = slices.Grow(rows.LSNs, len(mutations))
+	rows.Sources = slices.Grow(rows.Sources, len(mutations))
+	rows.Targets = slices.Grow(rows.Targets, len(mutations))
+	rows.Collections = slices.Grow(rows.Collections, len(mutations))
+	rows.IDs = slices.Grow(rows.IDs, len(mutations))
+	rows.Operations = slices.Grow(rows.Operations, len(mutations))
+	rows.Kinds = slices.Grow(rows.Kinds, len(mutations))
+
 	for _, m := range mutations {
 		rows.append(m)
 	}

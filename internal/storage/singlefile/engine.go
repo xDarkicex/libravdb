@@ -2497,7 +2497,7 @@ func (e *Engine) rememberTombstonedGraphNodeID(id uint64) {
 }
 
 func (e *Engine) applyRecordPut(payload recordPutPayload, lsn uint64) error {
-	return e.applyRecordPutFields(payload.Collection, payload.ID, payload.Ordinal, payload.GraphNodeID, payload.Vector, payload.Metadata, lsn, false)
+	return e.applyRecordPutFields(payload.Collection, payload.ID, payload.Ordinal, payload.GraphNodeID, payload.Vector, cloneMetadata(payload.Metadata), lsn, false)
 }
 
 // sflMetadataOverhead is the minimum reserved bytes at the start of each
@@ -2667,7 +2667,8 @@ func (c *persistedCollection) freeVectorSFLs() {
 	c.vectorSlotSegments = nil
 }
 
-func (e *Engine) applyRecordPutFields(collectionName, id string, ordinal uint32, graphNodeID uint64, vector []float32, metadata map[string]interface{}, lsn uint64, adopt bool) error {
+// applyRecordPutFields takes ownership of metadata. Callers must isolate it from user input.
+func (e *Engine) applyRecordPutFields(collectionName, id string, ordinal uint32, graphNodeID uint64, vector []float32, metadata map[string]interface{}, lsn uint64, reversePublished bool) error {
 	collection := e.state.Collections[collectionName]
 	if collection == nil || collection.Deleted {
 		return fmt.Errorf("collection %s not found during replay", collectionName)
@@ -2719,19 +2720,15 @@ func (e *Engine) applyRecordPutFields(collectionName, id string, ordinal uint32,
 		return fmt.Errorf("store vector off-heap: %w", err)
 	}
 	current.Vector = owned
-	if adopt {
-		current.Metadata = metadata
-	} else {
-		current.Metadata = cloneMetadata(metadata)
-	}
+	current.Metadata = metadata
 	current.GraphNodeID = graphNodeID
 	current.UpdatedLSN = lsn
 	collection.UpdatedLSN = lsn
-	// During WAL replay (adopt=false), reserve the replayed ID in the
+	// During WAL replay, reserve the replayed ID in the
 	// allocator and populate the reverse directory so subsequent delete
 	// operations can tombstone the correct ID. Replayed GraphNodeIDs must
 	// never be reused: the durable WAL is authoritative for allocation.
-	if !adopt && graphNodeID != 0 {
+	if !reversePublished && graphNodeID != 0 {
 		if graphNodeID >= e.state.NextGraphNodeID {
 			e.state.NextGraphNodeID = graphNodeID + 1
 		}
@@ -5831,8 +5828,8 @@ func (e *Engine) PrepareTx(ctx context.Context, ops []storage.TxOperation) ([]st
 }
 
 // PrepareOwnedTx consumes private transaction operations. The caller must
-// keep their vectors and metadata immutable through CommitTx. Publication
-// still takes its own copies after the WAL sync.
+// keep their vectors and metadata immutable through CommitTx. Storage owns
+// a separate copy of metadata and publishes it only after WAL sync.
 func (e *Engine) PrepareOwnedTx(ctx context.Context, ops []storage.TxOperation) ([]storage.TxOperation, error) {
 	return e.prepareTx(ctx, ops, true)
 }
@@ -5939,11 +5936,12 @@ func (e *Engine) CommitTxDurable(ctx context.Context, ops []storage.TxOperation)
 }
 
 type pendingPut struct {
+	metadata  map[string]interface{}
 	frame, op int
 	node      uint64
 }
 
-// Only encode immutable record payloads concurrently. The commit goroutine
+// Workers encode records and copy metadata privately. The commit goroutine
 // assigns every LSN and node ID in order and joins all workers before append.
 func encodePutFrames(ctx context.Context, frames []walRecord, ops []storage.TxOperation, puts []pendingPut) error {
 	workers := min(4, runtime.GOMAXPROCS(0), 1+len(puts)/2048)
@@ -5954,17 +5952,29 @@ func encodePutFrames(ctx context.Context, frames []walRecord, ops []storage.TxOp
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for _, p := range batch {
+			// Frames retain disjoint spans of worker-local blocks until WAL append.
+			// Never return these shared buffers to the per-record encoder pool.
+			var enc util.BinaryEncoder
+			for j := range batch {
+				p := &batch[j]
 				if err := ctx.Err(); err != nil {
 					errs[worker] = err
 					return
 				}
 				op := &ops[p.op]
-				payload, err := encodeRecordPutPayloadBinary(recordPutPayload{Collection: op.Collection, ID: op.ID, Ordinal: op.Ordinal, Vector: op.Vector, Metadata: op.Metadata, GraphNodeID: p.node})
+				if cap(enc.Buf) < 256 {
+					enc.Buf = make([]byte, 0, 64<<10)
+				}
+				err := writeRecordPut(&enc, recordPutPayload{Collection: op.Collection, ID: op.ID, Ordinal: op.Ordinal, Vector: op.Vector, Metadata: op.Metadata, GraphNodeID: p.node})
 				if err != nil {
 					errs[worker] = err
 					return
 				}
+				// Prepare an isolated copy for publication after durable sync.
+				p.metadata = cloneMetadata(op.Metadata)
+				n := len(enc.Buf)
+				payload := encodedPayload{bytes: enc.Buf[:n:n]}
+				enc.Buf = enc.Buf[n:n]
 				h := frames[p.frame].Header
 				frames[p.frame] = newFrame(recordTypeRecordPut, h.LSN, h.TxID, h.PrevLSN, payload)
 			}
@@ -6225,10 +6235,19 @@ func (e *Engine) commitTx(ctx context.Context, ops []storage.TxOperation, receip
 		}
 	}
 
+	putIndex := 0
 	for i, op := range ops {
 		switch op.Type {
 		case storage.TxOperationPut:
-			if err := e.applyRecordPutFields(op.Collection, op.ID, op.Ordinal, ops[i].GraphNodeID, op.Vector, op.Metadata, commitLSN, false); err != nil {
+			var metadata map[string]interface{}
+			if puts != nil {
+				// Pending puts follow the same order as put operations in the log.
+				metadata = puts[putIndex].metadata
+				putIndex++
+			} else {
+				metadata = cloneMetadata(op.Metadata)
+			}
+			if err := e.applyRecordPutFields(op.Collection, op.ID, op.Ordinal, ops[i].GraphNodeID, op.Vector, metadata, commitLSN, false); err != nil {
 				return err
 			}
 		case storage.TxOperationDelete:

@@ -1,5 +1,44 @@
 # PCF ingestion on Apple Silicon
 
+## Follow-up on allocation costs
+
+Across [four pairs per engine](pcf_after.csv), native batches took **23.6%
+less time on fresh ingestion and 10.5% less on replay** than warm Neo4j.
+Each group of four ran Neo4j, native, native, Neo4j after two Neo4j warmup
+pairs. Both used 1,024 rows per batch and the fixture below. All four native
+totals beat all four Neo4j totals in each phase. Individual stages varied.
+
+| Median milliseconds | Native fresh | Neo4j fresh | Native replay | Neo4j replay |
+|---|---:|---:|---:|---:|
+| Verify integrity | 20.0 | 20.0 | 19.7 | 20.3 |
+| Check schema | 87.4 | 6.8 | 0.5 | 6.3 |
+| Look up existing edges | 0.2 | 1.3 | 0.1 | 0.9 |
+| Load graph | 476.8 | 412.6 | 397.9 | 453.3 |
+| Upsert graph rows | 384.2 | 964.5 | 477.9 | 909.9 |
+| Add outgoing edges | 28.4 | 163.8 | skipped | skipped |
+| Commit and close | 364.2 | 291.6 | 345.8 | 7.7 |
+| Other work | 233.4 | 210.7 | 198.1 | 205.8 |
+| **Total** | **1,602.8** | **2,097.0** | **1,437.5** | **1,606.9** |
+
+Fresh native runs create schema in an empty database. Neo4j retains its
+constraints. Graph loading and verification include shared PCF code. The
+commit gap includes work that Neo4j performs while consuming statements.
+
+A separate Go runtime probe measured three consecutive replays after one
+fresh ingest per process. The two runs at 60c5831 averaged 1,915 MB and
+13.13 million allocations. Two follow-up runs averaged 1,827 MB and 12.65
+million allocations, down 4.6% and 3.7%. The baseline recorded seven GC
+cycles both times and the new build recorded eight and seven. These are
+cumulative Go allocations in decimal MB. Python, off-heap allocations and
+peak memory are outside these counters. GC time remains an open question.
+
+Run `"$P" benchmark/pcf_heap.py "$R"` on macOS with the environment below.
+It builds a temporary SDK with a Go overlay to read runtime.MemStats.
+For encoding and metadata copy costs alone, run
+`go test ./internal/storage/singlefile -run '^$' -bench ParallelPutFrames -benchmem`.
+
+## Initial comparison at 60c5831
+
 LibraVDB with native epoch batches took **20.1% less time on fresh ingestion**
 and **8.3% less on replay** than warm Neo4j on the December 16 local run.
 The SQL path alone still trailed Neo4j on replay.
@@ -71,7 +110,7 @@ Epoch updates could reserve a new ID for the WAL while retaining the old one
 in memory. Preparing existing records with their durable IDs fixes future
 updates. This change does not repair prior WAL records. WAL sync, checkpoints,
 history and version increments remain enabled. Parallel workers encode payloads
-only. The commit thread assigns IDs and LSNs and waits before writing the WAL.
+and prepare private metadata copies. The commit thread assigns IDs and LSNs and waits before writing the WAL.
 The test covers process exit after acknowledgment. It does not simulate power
 loss or establish property or durability equivalence across engines.
 

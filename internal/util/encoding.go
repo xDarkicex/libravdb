@@ -253,8 +253,8 @@ func (enc *BinaryEncoder) WriteMetadata(metadata map[string]interface{}) error {
 		}
 	}
 
-	if len(metadata) <= 8 {
-		var local [8]string
+	if len(metadata) <= 32 {
+		var local [32]string
 		keys := local[:0]
 		for key := range metadata {
 			keys = append(keys, key)
