@@ -2,6 +2,15 @@
 
 All releases follow [Go module versioning](https://go.dev/doc/modules/version-numbers). The Go module path is `github.com/xDarkicex/libravdb` (major version 1). Human release numbers are mapped to Go module versions below.
 
+## Unreleased
+
+### Epoch upserts and recovery
+
+- Add JSON row upserts for metadata tables with explicit string IDs in Go, CGo and Python. Roll back the active epoch if staging fails.
+- Speed up large batches by indexing pending mutations, reusing validated JSON and encoding rows in parallel while preserving WAL order.
+- Preserve graph endpoints during WAL recovery by reusing durable record IDs when updating existing records.
+- Reduce checkpoint allocations by reusing B-tree page pools and snapshot images. Include record histories in captured backups.
+
 ## 1.6.46 - 2026-12-16
 
 ### Graph, storage and vector search
