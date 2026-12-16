@@ -2,7 +2,7 @@
 
 All releases follow [Go module versioning](https://go.dev/doc/modules/version-numbers). The Go module path is `github.com/xDarkicex/libravdb` (major version 1). Human release numbers are mapped to Go module versions below.
 
-## Unreleased
+## 1.6.47 - 2026-12-16
 
 ### Epoch upserts and recovery
 
