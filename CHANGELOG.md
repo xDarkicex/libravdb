@@ -2,6 +2,15 @@
 
 All releases follow [Go module versioning](https://go.dev/doc/modules/version-numbers). The Go module path is `github.com/xDarkicex/libravdb` (major version 1). Human release numbers are mapped to Go module versions below.
 
+## 1.6.45 - 2026-12-16
+
+### Graph traversal and historical analytics
+
+- Reduce graph traversal allocations with parent-linked path arenas, reusable circular frontiers and shared path rendering. Improve historical adjacency lookup with endpoint indexes and faster version selection.
+- Add cached historical degree timelines for centrality, including bounded dense timelines for compact histories and sparse fallback for large or irregular histories.
+- Apply inline endpoint properties to named and anonymous Cypher path matches, fixing incorrect shortest-path result filtering.
+- Add traversal, history and centrality benchmarks and regression coverage for path parity, endpoint filters, sparse IDs, snapshot boundaries and cache invalidation.
+
 ## 1.6.44 - 2026-12-15
 
 ### Storage, recovery and platform performance
