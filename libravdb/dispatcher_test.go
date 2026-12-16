@@ -170,6 +170,7 @@ func TestHybridDispatch_IterativeOperator(t *testing.T) {
 
 	if allResults == nil {
 		t.Fatal("no results")
+		return
 	}
 	if len(allResults.Results) > 10 {
 		allResults.Results = allResults.Results[:10]
