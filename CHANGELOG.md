@@ -2,6 +2,17 @@
 
 All releases follow [Go module versioning](https://go.dev/doc/modules/version-numbers). The Go module path is `github.com/xDarkicex/libravdb` (major version 1). Human release numbers are mapped to Go module versions below.
 
+## 1.6.46 - 2026-12-16
+
+### Graph, storage and vector search
+
+- Fix WAL completion notification handling before recycling request slots.
+- Preserve traversal paths across minimum hop constraints and reuse graph traversal scratch with segmented off-heap frontiers.
+- Batch eligible SQL JOIN MATCH traversals and fix duplicate scratch releases during concurrent queries.
+- Add historical distance centrality with harmonic and corrected closeness scores.
+- Correct quantized cosine and inner-product routing in HNSW. Add optional rerank budgets and experimental two-bit navigation.
+- Add regression tests and benchmarks for traversal, WAL reuse, concurrent joins and vector navigation.
+
 ## 1.6.45 - 2026-12-16
 
 ### Graph traversal and historical analytics
