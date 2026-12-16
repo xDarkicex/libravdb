@@ -96,21 +96,33 @@ def check_libra(store):
             raise ValueError(table)
 
 
-def libra(run, entries, batch, engine):
+def libra(run, entries, batch, engine, replays=1):
     with tempfile.TemporaryDirectory() as folder:
         path = Path(folder) / "test.db"
+        start = perf_counter()
         store = engine(path)
         try:
-            for phase in ("fresh", "replay"):
+            for iteration in range(replays + 1):
+                phase = "replay" if iteration else "fresh"
                 measure(store, run, entries, batch, phase)
                 check_libra(store)
         finally:
+            closing = perf_counter()
             store.close()
+        opening = perf_counter()
         reopened = engine(path)
         try:
             check_libra(reopened)
         finally:
             reopened.close()
+        if replays > 1:
+            end = perf_counter()
+            timing = {
+                "sequence_s": end - start,
+                "close_s": opening - closing,
+                "reopen_verify_s": end - opening,
+            }
+            print(json.dumps(timing))
 
 
 EXPECTED = {
@@ -181,7 +193,7 @@ class Neo(Libra):
             self.add_outgoing_edges(a, b, k, c, [d], session=session)
 
 
-def neo(run, entries, batches):
+def neo(run, entries, batches, replays=1):
     from neo4j import GraphDatabase
 
     with (
@@ -194,7 +206,9 @@ def neo(run, entries, batches):
             raise ValueError("Use an empty disposable database")
         store = Neo(s)
         for batch in batches:
-            for phase in ("fresh", "replay"):
+            start = perf_counter()
+            for iteration in range(replays + 1):
+                phase = "replay" if iteration else "fresh"
                 measure(store, run, entries, batch, phase)
                 if {
                     labels[0]: n
@@ -206,6 +220,8 @@ def neo(run, entries, batches):
                     "PCF_HAS_ENTITY": 37372,
                 }:
                     raise ValueError("Neo4j edge count mismatch")
+            if replays > 1:
+                print(json.dumps({"sequence_s": perf_counter() - start}))
             for label in store.tables:
                 s.run(f"MATCH (n:{label}) DETACH DELETE n").consume()
 
@@ -215,14 +231,21 @@ if __name__ == "__main__":
     parser.add_argument("run", type=Path)
     parser.add_argument("engine", choices=["libra", "native", "neo"])
     parser.add_argument("batches", type=int, nargs="+")
+    parser.add_argument("--replays", type=int, default=1)
     args = parser.parse_args()
+    if args.replays < 1:
+        parser.error("Use a positive replay count")
     if min(args.batches) < 1 or args.run.name != "RUN-20261215T005626Z-27ada9ae":
         parser.error("Use the specified PCF fixture and positive batch sizes")
     entries = {e["document_id"]: e for e in load_registry()["entries"]}
     if args.engine == "neo":
-        neo(args.run, entries, args.batches)
+        neo(args.run, entries, args.batches, args.replays)
     else:
         for batch in args.batches:
             libra(
-                args.run, entries, batch, Native if args.engine == "native" else Libra
+                args.run,
+                entries,
+                batch,
+                Native if args.engine == "native" else Libra,
+                args.replays,
             )

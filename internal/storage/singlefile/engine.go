@@ -413,6 +413,9 @@ type Engine struct {
 		flushSignalPending int32
 		pendingWaiters     int32
 	}
+	checkpointDone       chan struct{}
+	checkpointCapturedFn func() // test hook after freezing a background image
+	changeGeneration     uint64
 	dirtyOps             int
 	compactionErrors     uint64
 	lastTxID             atomic.Uint64
@@ -527,6 +530,7 @@ func (e *Engine) CompactTemporalHistory(retainLSN uint64) (uint64, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
+	e.changeGeneration++
 	prunedRecords := 0
 	prunedEdges := 0
 
@@ -3319,6 +3323,7 @@ func (e *Engine) checkpointSyncLocked() error {
 func (e *Engine) SetPendingCommunityState(chunk []byte, checksum uint32) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.changeGeneration++
 	e.pendingCommunityChunk = chunk
 	e.pendingCommunityChecksum = checksum
 	e.dirty = true
@@ -3782,6 +3787,12 @@ func (e *Engine) checkpointLocked() error {
 		return err
 	}
 	defer e.endCommit()
+	return e.publishCheckpointLocked(nil)
+}
+
+// publishCheckpointLocked runs under both the engine and file locks.
+// A prepared snapshot must still match the exact current generation.
+func (e *Engine) publishCheckpointLocked(prepared []byte) (result error) {
 	// Commit timestamps/LSNs are part of the temporal snapshot contract. Keep
 	// the persisted state copy synchronized before encoding so compaction and
 	// reopen can resolve historical timestamps even after old WAL is removed.
@@ -3809,29 +3820,36 @@ func (e *Engine) checkpointLocked() error {
 	e.state.SQLCatalogData = e.catalogData
 	// The synchronized WAL and its change feed have consumed the write
 	// image. Reuse the arena until the synchronous snapshot append finishes.
-	var snapshot []byte
+	snapshot := prepared
 	var err error
-	estimated := estimateStateSize(e.state)
+
 	var scratch *memory.Arena
-	if e.walWriteArena != nil {
-		var buf []byte
-		buf, scratch, err = e.allocateWALWriteBufferLocked(max(estimated, walWriteArenaSize))
-		if err == nil {
-			snapshot, err = encodeStateInto(e.state, &util.BinaryEncoder{Buf: buf})
+	if prepared == nil {
+		estimated := estimateStateSize(e.state)
+		if e.walWriteArena != nil {
+			var buf []byte
+			buf, scratch, err = e.allocateWALWriteBufferLocked(max(estimated, walWriteArenaSize))
+			if err == nil {
+				snapshot, err = encodeStateInto(e.state, &util.BinaryEncoder{Buf: buf})
+			}
+		} else {
+			snapshot, err = encodeStateSized(e.state, estimated)
 		}
-	} else {
-		snapshot, err = encodeStateSized(e.state, estimated)
-	}
-	if err != nil {
-		if scratch != nil {
-			err = errors.Join(err, scratch.Free())
+		if err != nil {
+			if scratch != nil {
+				err = errors.Join(err, scratch.Free())
+			}
+			return fmt.Errorf("marshal snapshot: %w", err)
 		}
-		return fmt.Errorf("marshal snapshot: %w", err)
 	}
 	snapshotSize := len(snapshot)
 	snapshotOffset, err := e.appendChunkLocked(chunkTypeSnapshot, snapshot)
 	if scratch != nil {
-		err = errors.Join(err, scratch.Free())
+		defer func() {
+			if freeErr := scratch.Free(); freeErr != nil {
+				result = errors.Join(result, freeErr)
+			}
+		}()
 	}
 	if err != nil {
 		return err
@@ -3840,7 +3858,9 @@ func (e *Engine) checkpointLocked() error {
 	// STEP 2: serialize and write index chunk (after snapshot, before metapage)
 	var indexBlock []byte
 	var indexChecksum uint32
-	if e.indexProvider != nil {
+	// The background worker cannot take database locks under e.mu.
+	// As on close, recovery rebuilds derived indexes from records.
+	if prepared == nil && e.indexProvider != nil {
 		names := make([]string, 0, len(e.state.Collections))
 		for name := range e.state.Collections {
 			names = append(names, name)
@@ -3986,19 +4006,25 @@ func (e *Engine) checkpointLocked() error {
 	// has the store open to go away first.
 	compactSize := int64(3*pageSize) + 16 + int64(snapshotSize) + 16 + int64(len(indexBlock))
 	if stat.Size() > compactSize*2 {
-		if err := e.compactFile(); err != nil {
+		// No intervening writes can change the image under these locks.
+		if e.indexProvider == nil {
+			prepared = snapshot
+		}
+		if err := e.compactSnapshotLocked(prepared); err != nil {
 			log.Printf("singlefile: auto-compact failed: %v", err)
 		}
 	}
 	return nil
 }
 
-func captureState(e *Engine) *persistedState {
+func captureState(e *Engine) *persistedState { return captureSnapshot(e, false) }
+
+func captureSnapshot(e *Engine, immutable bool) *persistedState {
 	frozenRows := e.state.ChangeRows.snapshot()
 	e.state.ChangeRows = frozenRows
 	cloned := &persistedState{
 		SQLCatalogLSN:          e.state.SQLCatalogLSN,
-		SQLCatalogData:         e.catalogData,
+		SQLCatalogData:         bytes.Clone(e.catalogData),
 		ChangeFeedVersion:      e.state.ChangeFeedVersion,
 		ChangeStartLSN:         e.state.ChangeStartLSN,
 		ChangeCommits:          append([]changeCommit(nil), e.state.ChangeCommits...),
@@ -4031,18 +4057,18 @@ func captureState(e *Engine) *persistedState {
 			Deleted:     coll.Deleted,
 			Records:     make(map[string]*recordValue, len(coll.Records)),
 		}
+		c.Config.CostModelStats = bytes.Clone(coll.Config.CostModelStats)
+		records := make([]recordValue, len(coll.Records))
+		i := 0
 		for id, rec := range coll.Records {
-			r := &recordValue{
-				Vector:      append([]float32(nil), rec.Vector...),
-				Version:     rec.Version,
-				CreatedLSN:  rec.CreatedLSN,
-				UpdatedLSN:  rec.UpdatedLSN,
-				Ordinal:     rec.Ordinal,
-				GraphNodeID: rec.GraphNodeID,
-				Deleted:     rec.Deleted,
-			}
-			if rec.Metadata != nil {
-				r.Metadata = make(map[string]interface{}, len(rec.Metadata))
+			r := &records[i]
+			i++
+			*r = *rec
+			// Metadata is immutable once published. Updates replace the
+			// entire map and archive the previous one. Vectors can be mmap-backed.
+			r.Vector = cloneVector(rec.Vector)
+			if !immutable && rec.Metadata != nil {
+				r.Metadata = make(map[string]any, len(rec.Metadata))
 				for k, v := range rec.Metadata {
 					r.Metadata[k] = v
 				}
@@ -4053,8 +4079,15 @@ func captureState(e *Engine) *persistedState {
 		// Archived payloads themselves are immutable.
 		if len(coll.HistoricalVersions) > 0 {
 			c.HistoricalVersions = make(map[string][]recordVersion, len(coll.HistoricalVersions))
+			total := 0
+			for _, h := range coll.HistoricalVersions {
+				total += len(h)
+			}
+			versions := make([]recordVersion, total)
 			for id, history := range coll.HistoricalVersions {
-				c.HistoricalVersions[id] = append([]recordVersion(nil), history...)
+				n := copy(versions, history)
+				c.HistoricalVersions[id] = versions[:n:n]
+				versions = versions[n:]
 			}
 		}
 		cloned.Collections[name] = c
@@ -4349,7 +4382,11 @@ func (e *Engine) compactFile() error {
 		return err
 	}
 	defer e.endCommit()
-	err := e.compactFileLocked()
+	return e.compactSnapshotLocked(nil)
+}
+
+func (e *Engine) compactSnapshotLocked(prepared []byte) error {
+	err := e.compactFileLocked(prepared)
 	if err != nil {
 		e.compactionErrors++
 	}
@@ -4450,9 +4487,13 @@ func (e *Engine) collectCommittedGraphWALLocked() ([]byte, error) {
 
 // compactFileLocked implements the actual compaction logic. The caller
 // (compactFile) wraps it to increment compactionErrors on failure.
-func (e *Engine) compactFileLocked() error {
+func (e *Engine) compactFileLocked(prepared []byte) error {
 	e.state.SQLCatalogData = e.catalogData
-	snapshot, err := encodeStateBinary(e.state)
+	snapshot := prepared
+	var err error
+	if snapshot == nil {
+		snapshot, err = encodeStateBinary(e.state)
+	}
 	if err != nil {
 		return fmt.Errorf("compact: encode state: %w", err)
 	}
@@ -4469,7 +4510,7 @@ func (e *Engine) compactFileLocked() error {
 	// Build index block (same as checkpointLocked).
 	var indexBlock []byte
 	var indexChecksum uint32
-	if e.indexProvider != nil {
+	if prepared == nil && e.indexProvider != nil {
 		names := make([]string, 0, len(e.state.Collections))
 		for name := range e.state.Collections {
 			names = append(names, name)
@@ -6484,6 +6525,9 @@ func (e *Engine) commitTx(ctx context.Context, ops []storage.TxOperation, receip
 	if receipt != nil {
 		receipt.CommitLSN = commitLSN
 	}
+	if check != nil && e.scheduleCheckpointLocked() {
+		return nil
+	}
 	return e.maybeCheckpointLocked()
 }
 
@@ -6848,6 +6892,12 @@ func (e *Engine) DeleteCollection(name string) error {
 func (e *Engine) Close() error {
 	// Cancel the engine context to stop the batch flusher.
 	e.cancel()
+	e.mu.RLock()
+	done := e.checkpointDone
+	e.mu.RUnlock()
+	if done != nil {
+		<-done
+	}
 
 	// Flush any remaining buffered entries before close.
 	_ = e.flushBatch()
@@ -6905,12 +6955,16 @@ func (e *Engine) Close() error {
 }
 
 func (e *Engine) markDirtyLocked(walBytes uint64, ops int) {
+	e.changeGeneration++
 	e.dirty = true
 	e.dirtyBytes += walBytes
 	e.dirtyOps += ops
 }
 
 func (e *Engine) maybeCheckpointLocked() error {
+	if e.checkpointDone != nil && e.backgroundEligibleLocked() {
+		return nil
+	}
 	if e.dirtyBytes < checkpointThresholdBytes && e.dirtyOps < checkpointThresholdOps {
 		return nil
 	}

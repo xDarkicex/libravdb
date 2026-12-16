@@ -1,5 +1,57 @@
 # PCF ingestion on Apple Silicon
 
+## Checkpoint latency across consecutive replays
+
+Run the fixture below with `native 1024 --replays 3` or `neo 1024 --replays 3`.
+[Raw timings](pcf_checkpoint.csv) cover four alternating sequences per build
+on the M2 after two Neo4j warmup pairs. Iteration zero is fresh ingestion.
+Each replay uses the same open store. Times are medians in milliseconds.
+The three-replay column sums each sequence before taking its median.
+
+| Build | Fresh total | Replay 1 total | Replay 2 total | Replay 3 total | Three replays |
+|---|---:|---:|---:|---:|---:|
+| 9c8f65c | 1,528.4 | 1,159.5 | 1,817.6 | 1,361.7 | 4,330.0 |
+| Optimized | 1,573.6 | 1,161.3 | 1,211.6 | 1,317.0 | 3,679.6 |
+| Warm Neo4j 5.26 | 2,181.9 | 1,674.4 | 1,647.1 | 1,600.0 | 4,934.1 |
+
+| Build | Replay 1 commit/close | Replay 2 commit/close | Replay 3 commit/close | DB close | Reopen, verify and close |
+|---|---:|---:|---:|---:|---:|
+| 9c8f65c | 55.1 | 649.6 | 166.7 | 1,138.7 | 623.6 |
+| Optimized | 66.2 | 59.1 | 72.8 | 685.7 | 596.8 |
+| Warm Neo4j | 12.1 | 11.4 | 8.1 | — | — |
+
+Neo4j consumes MERGE results during row writing and still leads on isolated
+commit. First replay commit varied from 53 to 86 ms on the new build.
+Fresh total regressed 3%. The native sequence including opening, all count
+checks, shutdown and verified reopen fell from 8.512 to 7.454 seconds.
+Neo4j stayed running, so its sequence excludes server restart and recovery.
+Four samples cannot establish tail latency.
+
+### Where commit time went
+
+Separate diagnostic timings on 9c8f65c reproduced a 54 ms first replay.
+Routing and field merge took 13.4 ms, storage and graph preparation 3.3 ms,
+overlapping B-tree preparation and exact comparison 15.2 ms, frame construction
+and encoding 3.3 ms, append and sync 8.2 ms, feed preparation 1 ms, record
+application 8.4 ms and publication 0.8 ms.
+
+The 647 ms second replay included 191 ms of index and comparison work.
+A separate probe isolated 188 ms in B-tree mutation preparation. Starting
+page allocation in the last successful segment avoided repeated reclamation
+scans of full pools and reduced preparation to 5.7 ms in a follow-up probe.
+Checkpoint estimation took 147 ms, encoding 184 ms, snapshot append 33 ms,
+index work 5 ms and metadata publication with sync 48 ms.
+
+A synced bulk metadata commit can now schedule one worker after WAL sync,
+version and feed publication. It freezes records and history under the engine
+lock, estimates and encodes outside that lock, then rechecks the local state
+and locked file identity and length before publication. A local write can
+trigger one retry. At twice the dirty threshold, commits fall back to synchronous
+checkpointing. Snapshot capture, publication and sync can still contend with
+other writers. Background snapshots omit derived indexes, which rebuild on
+reopen. Automatic compaction can reuse the encoded snapshot. Close waits
+for the worker and checkpoints outstanding changes.
+
 ## Shared ID prefixes and bulk updates
 
 [Raw timings](pcf_prefix.csv) cover four fresh/replay pairs per build on
