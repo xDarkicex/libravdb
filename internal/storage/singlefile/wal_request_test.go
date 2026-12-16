@@ -29,6 +29,12 @@ func TestWALRequestPoolCompletionAndReuse(t *testing.T) {
 		t.Fatalf("first completion = (%+v, %v), want ({40 42}, nil)", durable, err)
 	}
 
+	// Completion precedes waitFor here. Check before acquire can drain a
+	// leftover notification and hide a missing receive.
+	if pending := len(pool.waiter(first.index).ready); pending != 0 {
+		t.Fatalf("unconsumed notifications after WAL slot release = %d, want 0", pending)
+	}
+
 	second := pool.acquire(1)
 	if second.index != first.index {
 		t.Fatalf("request slot was not immediately reusable: first=%d second=%d", first.index, second.index)
