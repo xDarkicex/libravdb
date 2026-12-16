@@ -85,13 +85,6 @@ jobs:
   graph-parity:
     name: SQL and Cypher parity
     runs-on: ubuntu-latest
-    services:
-      neo4j:
-        image: neo4j:5.26.35-community
-        env:
-          NEO4J_AUTH: none
-        ports:
-          - 7474:7474
     env:
       GOWORK: 'off'
       LIBRAVDB_NEO4J_HTTP: http://127.0.0.1:7474
@@ -113,6 +106,20 @@ jobs:
         run: |
           go mod edit -replace github.com/xDarkicex/lexer=./paired-lexer
           echo 'LIBRAVDB_REQUIRE_STAGE5_LEXER=1' >> "$GITHUB_ENV"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Start the Neo4j reference database
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 3 https://dist.neo4j.org/neo4j-community-5.26.35-unix.tar.gz -o neo4j.tar.gz
+          echo '974b2233bcfe9e7527dbe9aa2e4e5bb648f84156af55d8e986b946dcbb07822b  neo4j.tar.gz' | sha256sum -c -
+          tar -xzf neo4j.tar.gz
+          cd neo4j-community-5.26.35
+          sed -i '/^dbms.security.auth_enabled=/d' conf/neo4j.conf
+          echo 'dbms.security.auth_enabled=false' >> conf/neo4j.conf
+          bin/neo4j start
       - name: Wait for the reference database
         run: curl --fail --silent --retry 60 --retry-delay 2 --retry-connrefused "$LIBRAVDB_NEO4J_HTTP/" > /dev/null
       - name: Run parity fixtures and reference queries

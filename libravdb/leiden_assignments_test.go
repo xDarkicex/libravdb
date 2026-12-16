@@ -235,6 +235,7 @@ func TestLeiden_Assignments_RealComputeLeiden(t *testing.T) {
 
 	if result == nil {
 		t.Fatal("ComputeLeiden returned nil result")
+		return
 	}
 
 	assignments := result.Assignments()
