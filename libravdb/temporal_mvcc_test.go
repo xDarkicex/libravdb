@@ -59,6 +59,7 @@ func TestMVCC_InsertUpdateDelete(t *testing.T) {
 	}
 	if rec1 == nil {
 		t.Fatal("T1: record should exist")
+		return
 	}
 	if rec1.Vector[0] != 1 || rec1.Vector[1] != 0 || rec1.Vector[2] != 0 {
 		t.Errorf("T1 vector = %v, want [1,0,0]", rec1.Vector)
@@ -74,6 +75,7 @@ func TestMVCC_InsertUpdateDelete(t *testing.T) {
 	}
 	if rec2 == nil {
 		t.Fatal("T2: record should exist")
+		return
 	}
 	if rec2.Vector[0] != 2 {
 		t.Errorf("T2 vector[0] = %v, want 2", rec2.Vector[0])
@@ -165,6 +167,7 @@ func TestMVCC_SurvivesReopen(t *testing.T) {
 	}
 	if rec1 == nil {
 		t.Fatal("historical record should survive reopen")
+		return
 	}
 	if rec1.Vector[0] != 1 {
 		t.Errorf("vector[0] = %v, want 1 (old version)", rec1.Vector[0])
