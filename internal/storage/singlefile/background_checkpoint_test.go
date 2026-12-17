@@ -3,6 +3,7 @@ package singlefile
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -157,4 +158,168 @@ func TestBackgroundCheckpointBackpressure(t *testing.T) {
 		t.Fatal("published obsolete image after synchronous checkpoint")
 	}
 	verifyBackgroundRecovery(t, e, cursor, 2)
+}
+
+// Exercise the serial owned path without StartRepeatCheck. Hold the worker
+// between capture and publication while a second synced batch commits.
+func TestSerialBulkCheckpointSuffix(t *testing.T) {
+	t.Run("append", func(t *testing.T) { verifyBulkSuffix(t, false) })
+	t.Run("compact", func(t *testing.T) { verifyBulkSuffix(t, true) })
+}
+
+func verifyBulkSuffix(t *testing.T, compact bool) {
+	e := coordinationEngine(t, filepath.Join(t.TempDir(), "suffix.db"))
+	if err := e.createCollection("docs", storage.CollectionConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	captured, resume := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(resume) })
+	defer release()
+	e.mu.Lock()
+	if compact {
+		// Simulate obsolete index chunks so publication must replace the file.
+		_, err := e.appendChunkLocked(chunkTypeIndex, make([]byte, 1<<20))
+		if err != nil {
+			e.mu.Unlock()
+			t.Fatal(err)
+		}
+	}
+	original := e.file
+	e.dirtyOps = checkpointThresholdOps - 1024
+	e.checkpointCapturedFn = sync.OnceFunc(func() { close(captured); <-resume })
+	e.mu.Unlock()
+	put := func(value string) uint64 {
+		ctx := context.Background()
+		ops := make([]storage.TxOperation, 1024)
+		for i := range ops {
+			ops[i] = backgroundPut(value)[0]
+			ops[i].ID = fmt.Sprintf("id%04d", i)
+		}
+		target := uint64(2)
+		if value == "second" {
+			target = 3
+		}
+		ops = append(ops, storage.TxOperation{Type: storage.TxOperationGraphEdgeAdd, Collection: "docs", EdgeSrc: 1, EdgeTgt: target})
+		ops, err := e.PrepareOwnedTx(ctx, ops)
+		if err != nil {
+			t.Fatal(err)
+		}
+		receipt, err := e.CommitOwnedTxDurable(ctx, ops)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return receipt.CommitLSN
+	}
+	first := put("first")
+	select {
+	case <-captured:
+	case <-time.After(5 * time.Second):
+		t.Fatal("serial batch did not schedule checkpoint")
+	}
+	e.mu.RLock()
+	done := e.checkpointDone
+	e.mu.RUnlock()
+	second := put("second")
+	release()
+	<-done
+	header, err := e.readHeader()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if (original != e.file) != compact {
+		t.Fatal("unexpected checkpoint replacement")
+	}
+	if header.LastCheckpointLSN != first || !e.dirty || e.dirtyOps != 1025 || e.dirtyBytes == 0 {
+		t.Fatalf("checkpoint=%d first=%d second=%d pending=%d bytes=%d", header.LastCheckpointLSN, first, second, e.dirtyOps, e.dirtyBytes)
+	}
+	verify := func() {
+		db := coordinationEngine(t, copyChangeFile(t, e.path))
+		if len(db.deferredGraphFrames) != 2 || db.deferredGraphFrames[0].commitLSN != first || db.deferredGraphFrames[1].commitLSN != second {
+			t.Fatalf("expected graph frames from both commits, got %d", len(db.deferredGraphFrames))
+		}
+		for i := range 1024 {
+			id := fmt.Sprintf("id%04d", i)
+			for lsn, want := range map[uint64]string{first: "first", second: "second"} {
+				r, err := db.GetRecordAtLSN("docs", id, lsn)
+				if err != nil || r == nil || r.Metadata["v"] != want {
+					t.Fatalf("%s at %d: %#v %v", id, lsn, r, err)
+				}
+			}
+		}
+	}
+	verify()
+}
+
+func TestHistoryImageAppendAndPrune(t *testing.T) {
+	e := coordinationEngine(t, filepath.Join(t.TempDir(), "history.db"))
+	if err := e.createCollection("docs", storage.CollectionConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	var commits []uint64
+	write := func(i int) {
+		r, err := e.CommitTxDurable(ctx, backgroundPut(fmt.Sprint(i)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		commits = append(commits, r.CommitLSN)
+	}
+	for i := range 16 {
+		write(i)
+	}
+	e.mu.Lock()
+	e.state.checkpointIdentity = new(byte)
+	snap := captureSnapshot(e, true)
+	snap.checkpointIdentity = e.state.checkpointIdentity
+	pt := e.checkpointPointLocked()
+	e.mu.Unlock()
+	if err := e.encodeAndPublish(pt, snap); err != nil {
+		t.Fatal(err)
+	}
+	if e.historyImage.spans["docs"]["a"].count != 15 {
+		t.Fatal("missing encoded history")
+	}
+	write(16)
+	e.mu.Lock()
+	// Model the same generation transition as an eligible owned batch.
+	e.bulkGeneration++
+	e.checkpointDone = make(chan struct{})
+	frozen := captureSnapshot(e, true)
+	frozen.checkpointIdentity = e.state.checkpointIdentity
+	point := e.checkpointPointLocked()
+	e.mu.Unlock()
+	defer func() { e.mu.Lock(); close(e.checkpointDone); e.checkpointDone = nil; e.mu.Unlock() }()
+	e.historyImage.prepare(frozen, point)
+	if frozen.Collections["docs"].encodedHistory["a"].count != 15 {
+		t.Fatal("did not reuse immutable prefix")
+	}
+	if _, err := e.CompactTemporalHistory(commits[10]); err != nil {
+		t.Fatal(err)
+	}
+	if frozen.Collections["docs"].HistoricalVersions["a"][0].Metadata["v"] != "0" {
+		t.Fatal("pruning mutated frozen prefix")
+	}
+	data, err := encodeStateBinary(frozen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := decodeStateBinary(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	versions := decoded.Collections["docs"].HistoricalVersions["a"]
+	if len(versions) != 16 {
+		t.Fatalf("got %d historical versions", len(versions))
+	}
+	for i, v := range versions {
+		if v.Metadata["v"] != fmt.Sprint(i) || v.BeginLSN != commits[i] || v.EndLSN != commits[i+1] {
+			t.Fatalf("history %d: %#v", i, v)
+		}
+	}
+	next := captureSnapshot(e, true)
+	next.checkpointIdentity = e.state.checkpointIdentity
+	e.historyImage.prepare(next, e.checkpointPointLocked())
+	if len(next.Collections["docs"].encodedHistory) != 0 {
+		t.Fatal("reused pruned history")
+	}
 }

@@ -926,7 +926,10 @@ func writeCollection(enc *util.BinaryEncoder, collection *persistedCollection) e
 			versions := collection.HistoricalVersions[id]
 			enc.WriteString(id)
 			enc.WriteUint32(uint32(len(versions)))
-			for _, v := range versions {
+			start := len(enc.Buf)
+			span := collection.encodedHistory[id]
+			enc.Buf = append(enc.Buf, span.data...)
+			for _, v := range versions[span.count:] {
 				enc.WriteUint64(v.BeginLSN)
 				enc.WriteUint64(v.EndLSN)
 				enc.WriteUint32(v.Ordinal)
@@ -934,6 +937,9 @@ func writeCollection(enc *util.BinaryEncoder, collection *persistedCollection) e
 				if err := enc.WriteMetadata(v.Metadata); err != nil {
 					return err
 				}
+			}
+			if collection.encodedHistory != nil {
+				collection.encodedHistory[id] = historySpan{count: len(versions), data: enc.Buf[start:len(enc.Buf):len(enc.Buf)]}
 			}
 		}
 	}
@@ -991,7 +997,9 @@ func estimateCollectionSize(collection *persistedCollection) int {
 	size += 4
 	for id, versions := range collection.HistoricalVersions {
 		size += 8 + len(id)
-		for _, v := range versions {
+		span := collection.encodedHistory[id]
+		size += len(span.data)
+		for _, v := range versions[span.count:] {
 			size += 24 + 4*len(v.Vector) + util.EstimateMetadataSize(v.Metadata)
 		}
 	}

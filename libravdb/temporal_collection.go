@@ -10,6 +10,15 @@ import (
 // GetAtLSN returns the record version visible at snapshotLSN. Returns nil
 // if the record did not exist or was deleted at that LSN.
 func (c *Collection) GetAtLSN(ctx context.Context, id string, snapshotLSN uint64) (*Record, error) {
+	rec, err := c.borrowAtLSN(ctx, id, snapshotLSN)
+	if rec != nil {
+		rec.Metadata = cloneMetadata(rec.Metadata)
+	}
+	return rec, err
+}
+
+// borrowAtLSN is for internal readers that never mutate or expose the map.
+func (c *Collection) borrowAtLSN(ctx context.Context, id string, snapshotLSN uint64) (*Record, error) {
 	if c.db == nil {
 		return nil, fmt.Errorf("collection is not attached to a database")
 	}
@@ -47,7 +56,7 @@ func (c *Collection) ListVisibleAtLSN(ctx context.Context, snapshotLSN uint64, f
 	keepGoing := true
 	visit := func(tr *storage.TemporalRecord) bool {
 		keepGoing = fn(&Record{
-			ID: tr.ID, Vector: tr.Vector, Metadata: tr.Metadata,
+			ID: tr.ID, Vector: tr.Vector, Metadata: cloneMetadata(tr.Metadata),
 			Ordinal: tr.Ordinal, Version: tr.Version,
 		})
 		return keepGoing

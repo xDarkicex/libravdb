@@ -25,6 +25,7 @@ import (
 	"github.com/xDarkicex/libravdb/internal/quant"
 	"github.com/xDarkicex/libravdb/internal/storage"
 	"github.com/xDarkicex/libravdb/internal/util"
+	offheap "github.com/xDarkicex/memory"
 )
 
 type indexHolder struct {
@@ -33,6 +34,7 @@ type indexHolder struct {
 
 // Collection represents a named collection of vectors with a specific schema
 type Collection struct {
+	metadataOrder          *offheap.Arena // protected by the transaction write lock
 	lastOptimization       time.Time
 	index                  index.Index
 	liveIndex              atomic.Pointer[indexHolder]
@@ -4930,6 +4932,12 @@ func (c *Collection) Close() error {
 	}
 
 	var errors []error
+	if c.metadataOrder != nil {
+		if err := c.metadataOrder.Free(); err != nil {
+			errors = append(errors, err)
+		}
+		c.metadataOrder = nil
+	}
 	c.liveAsyncIndex.Store(nil)
 	if c.asyncIndex != nil {
 		if err := c.asyncIndex.close(); err != nil {
