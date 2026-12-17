@@ -93,6 +93,27 @@ func BenchmarkFalkor(b *testing.B) {
 	}
 	chain := strings.Split(expansionQuery(4, false), " RETURN")[0]
 	b.Run("count", func(b *testing.B) { run(b, chain+" RETURN count(*) AS total") })
+	b.Run("multi_source", func(b *testing.B) {
+		run(b, "MATCH (s:User)-->()-->()-->(n:User) RETURN DISTINCT n.id LIMIT 100")
+	})
+	b.Run("historical", func(b *testing.B) {
+		db := expansionDB(b)
+		lsn, err := db.LatestCommitLSN(b.Context())
+		if err != nil {
+			b.Fatal(err)
+		}
+		if _, err := db.Query(b.Context(), "INSERT INTO GRAPH_EDGES VALUES ('u0','Friend','u0')"); err != nil {
+			b.Fatal(err)
+		}
+		s := expansionQuery(4, true)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := range b.N {
+			if _, err := db.QueryAtLSN(b.Context(), lsn, s, QueryParams{"id": fmt.Sprintf("u%d", i%128)}, nil); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 	b.Run("parallel", func(b *testing.B) {
 		b.ReportAllocs()
 		b.RunParallel(func(pb *testing.PB) {
@@ -179,6 +200,44 @@ func TestExpansionWorkload(t *testing.T) {
 				if err != nil || len(r.Results) != 1 || fmt.Sprint(r.Results[0].Metadata["total"]) != fmt.Sprint(count) {
 					t.Fatalf("%s want %d: %v %v", sql, count, r, err)
 				}
+			}
+		}
+	}
+}
+
+func TestFusedReference(t *testing.T) {
+	db := expansionDB(t)
+	ctx := t.Context()
+	lsn, err := db.LatestCommitLSN(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Query(ctx, "INSERT INTO GRAPH_EDGES VALUES ('u0','Friend','u0'), ('u0','Friend','u100')"); err != nil {
+		t.Fatal(err)
+	}
+	for _, tail := range []string{" RETURN DISTINCT n.id SKIP 5 LIMIT 7", " RETURN count(*) AS total", " WHERE n.age >= 18 RETURN count(*) AS total", " WHERE n.age >= 18 RETURN DISTINCT n.id", " RETURN n.id LIMIT 20", " RETURN count(DISTINCT n.id) AS total", " WHERE n.age > 100 RETURN count(*) AS total"} {
+		sql := "MATCH (s:User {id:'u0'})-->()-->()-->()-->(n:User)" + tail
+		for _, snapshot := range []uint64{0, lsn} {
+			query := func(sql string) string {
+				var r *SearchResults
+				var err error
+				if snapshot == 0 {
+					r, err = db.Query(ctx, sql)
+				} else {
+					r, err = db.QueryAtLSN(ctx, snapshot, sql, nil, nil)
+				}
+				if err != nil {
+					t.Fatalf("%s: %v", sql, err)
+				}
+				var out strings.Builder
+				for _, x := range r.Results {
+					fmt.Fprintln(&out, x.ID, x.Metadata)
+				}
+				return out.String()
+			}
+			// Naming the intermediate forces the general relationship tracker.
+			if got, want := query(sql), query(strings.Replace(sql, "()", "(z)", 1)); got != want {
+				t.Fatalf("snapshot=%d %s got %.150s want %.150s", snapshot, sql, got, want)
 			}
 		}
 	}

@@ -121,7 +121,7 @@ type cypherMultiPathQuery struct {
 	idStream                *cypherIDStream
 	countStar               bool
 	matchCount              int
-	endpointMask            *cypherEndpointMask
+	endpoints               []endpointDecision
 	adjacency               []fusedAdjacency
 	vectorName              string
 	collectionName          string
@@ -1160,28 +1160,6 @@ func (q *cypherMultiPathQuery) runStage(i int) error {
 
 func (q *cypherMultiPathQuery) finishStage(i int) error {
 	where := q.stages[i].where
-	if m := q.endpointMask; m != nil {
-		node := q.binding.nodes[m.alias]
-		value, ok := m.entries[node]
-		if ok {
-			if err := q.chargeWork(value.work); err != nil {
-				return err
-			}
-		} else {
-			before := q.work
-			pass, err := q.testPredicate(where, q.bindingRow(q.binding))
-			if err != nil {
-				return err
-			}
-			value = endpointDecision{pass, before - q.work}
-			m.entries[node] = value
-		}
-		if !value.pass {
-			q.rejected++
-			return nil
-		}
-		return q.advanceStage(i)
-	}
 	last := i+1 == len(q.stages)
 	if where.Kind != parser.NodeKindUnknown {
 		row := q.bindingRow(q.binding)

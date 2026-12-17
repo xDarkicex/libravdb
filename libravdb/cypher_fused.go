@@ -52,7 +52,7 @@ func (q *cypherMultiPathQuery) fusedHops(p *cypherMultiPathPlan, node uint64, tr
 		}
 		if depth+1 == len(p.edges) {
 			// No later path in this clause can observe the used relationships.
-			if err := q.visitVertex(0, 0, depth+1, target, nil, nil); err != nil {
+			if err := q.fusedEndpoint(p, target); err != nil {
 				return err
 			}
 			continue
@@ -71,44 +71,80 @@ func (q *cypherMultiPathQuery) fusedHops(p *cypherMultiPathPlan, node uint64, tr
 	return nil
 }
 
-// Evaluate a deterministic terminal comparison once per endpoint in this
-// read epoch. Never apply it to intermediate vertices or another snapshot.
+// Cache only the contribution of a complete legal trail. A prefix can
+// never be merged by vertex: its used relationships constrain future hops.
+// Compact IDs use direct addressing; sparse IDs use bounded tagged slots.
+// Replaying a hit preserves both work limits and COUNT multiplicity.
 type endpointDecision struct {
-	pass bool
-	work int
+	node              uint64
+	work              int
+	counted, rejected bool
 }
-type cypherEndpointMask struct {
-	alias   string
-	entries map[uint64]endpointDecision
+
+func (q *cypherMultiPathQuery) fusedEndpoint(p *cypherMultiPathPlan, node uint64) error {
+	if len(q.endpoints) == 0 {
+		return q.visitVertex(0, 0, len(p.edges), node, nil, nil)
+	}
+	slot := &q.endpoints[node%uint64(len(q.endpoints))]
+	if slot.node == node && slot.work > 0 && slot.work <= q.work {
+		if err := q.chargeWork(slot.work); err != nil {
+			return err
+		}
+		if slot.counted {
+			q.matchCount++
+		}
+		if slot.rejected {
+			q.rejected++
+		}
+		return nil
+	}
+	before, count, rejected := q.work, q.matchCount, q.rejected
+	if err := q.visitVertex(0, 0, len(p.edges), node, nil, nil); err != nil {
+		return err
+	}
+	*slot = endpointDecision{node, before - q.work, count != q.matchCount, rejected != q.rejected}
+	return nil
 }
 
 func (q *cypherMultiPathQuery) prepareEndpointMask() {
-	if (!q.countStar && q.idStream == nil) || len(q.stages) != 1 {
+	if (!q.countStar && (q.idStream == nil || q.idStream.distinctIDs == nil)) || q.explain != nil {
 		return
 	}
 	s := &q.stages[0]
-	if len(s.paths) != 1 || s.where.Kind != parser.NodeKindBinaryExpr {
-		return
-	}
 	p := &s.paths[0]
-	if !q.canFuse(p) || len(p.edges) < 3 {
+	if len(p.edges) < 3 || len(q.wideVertices) > 0 {
 		return
 	}
-	expr := q.doc.BinaryExprs[s.where.ID]
-	if expr.Left.Kind != parser.NodeKindIdentifier || expr.Right.Kind != parser.NodeKindNumber {
+	v := p.vertices[len(p.edges)]
+	// A repeated alias depends on the start. Property expressions may
+	// reference other bindings, and ordinary graph labels may change.
+	if v.alias == "" || v.alias == p.vertices[0].alias || len(v.dynamic)+len(v.properties) > 0 {
 		return
 	}
-	switch lexer.Kind(expr.Operator) {
-	case lexer.KindGreaterEqual, lexer.KindGreaterThan, lexer.KindLessEqual, lexer.KindLessThan, lexer.KindEquals, lexer.KindNotEqual:
-	default:
-		return
+	for _, label := range v.labels {
+		if !q.tableLabels[label] {
+			return
+		}
 	}
-	id := q.doc.Identifiers[expr.Left.ID]
-	alias := p.vertices[len(p.edges)].alias
-	if alias == "" || sourceSpan(q.src, id.QualStart, id.QualEnd) != alias {
-		return
+	if s.where.Kind != parser.NodeKindUnknown {
+		if s.where.Kind != parser.NodeKindBinaryExpr {
+			return
+		}
+		expr := q.doc.BinaryExprs[s.where.ID]
+		if expr.Left.Kind != parser.NodeKindIdentifier || expr.Right.Kind != parser.NodeKindNumber {
+			return
+		}
+		switch lexer.Kind(expr.Operator) {
+		case lexer.KindGreaterEqual, lexer.KindGreaterThan, lexer.KindLessEqual, lexer.KindLessThan, lexer.KindEquals, lexer.KindNotEqual:
+		default:
+			return
+		}
+		id := q.doc.Identifiers[expr.Left.ID]
+		if sourceSpan(q.src, id.QualStart, id.QualEnd) != v.alias {
+			return
+		}
 	}
-	q.endpointMask = &cypherEndpointMask{alias: alias, entries: make(map[uint64]endpointDecision)}
+	q.endpoints = make([]endpointDecision, min(len(q.records), 512))
 }
 
 // A bounded, query-local cache shares adjacency reads across starts and
