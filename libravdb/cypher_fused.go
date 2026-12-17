@@ -60,7 +60,9 @@ func (q *cypherMultiPathQuery) fusedHops(p *cypherMultiPathPlan, node uint64, tr
 		if err := q.charge(); err != nil {
 			return err
 		}
-		if _, ok := q.records[target]; !ok {
+		if _, ok, err := q.graphRecord(target); err != nil {
+			return err
+		} else if !ok {
 			continue
 		}
 		trail[depth] = id
@@ -99,7 +101,11 @@ func (q *cypherMultiPathQuery) fusedEndpoint(p *cypherMultiPathPlan, node uint64
 		return nil
 	}
 	before, count, rejected := q.work, q.matchCount, q.rejected
-	if err := q.visitVertex(0, 0, len(p.edges), node, nil, nil); err != nil {
+	if q.lookup != nil {
+		if err := q.consumeAnchorEndpoint(p.vertices[len(p.edges)].alias, node); err != nil {
+			return err
+		}
+	} else if err := q.visitVertex(0, 0, len(p.edges), node, nil, nil); err != nil {
 		return err
 	}
 	*slot = endpointDecision{node, before - q.work, count != q.matchCount, rejected != q.rejected}
@@ -144,7 +150,7 @@ func (q *cypherMultiPathQuery) prepareEndpointMask() {
 			return
 		}
 	}
-	q.endpoints = make([]endpointDecision, min(len(q.records), 512))
+	q.endpoints = make([]endpointDecision, min(q.graphReadSize(), 512))
 }
 
 // A bounded, query-local cache shares adjacency reads across starts and

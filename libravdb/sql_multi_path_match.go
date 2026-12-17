@@ -113,6 +113,7 @@ type cypherMultiPathQuery struct {
 	stages                  []cypherMultiPathStage
 	nodes                   []uint64
 	records                 map[uint64]Record
+	lookup                  *anchoredGraphRead
 	byRecordID              map[string]uint64
 	duplicateIDs            map[string][]uint64
 	wideVertices            map[uint64]int
@@ -203,6 +204,9 @@ func (db *Database) executeCypherMultiPath(ctx context.Context, src []byte, doc 
 		} else if pinnedSnapshot && epoch.SnapshotLSN() != pinnedLSN {
 			return nil, ErrEpochSnapshotMismatch
 		}
+		if ownsEpoch && !pinnedSnapshot && q.explain == nil {
+			q.lookup = q.anchorLookup(collection, epoch)
+		}
 		if err := q.prepareGraph(collection, epoch); err != nil {
 			return nil, err
 		}
@@ -231,6 +235,12 @@ func (db *Database) executeCypherMultiPath(ctx context.Context, src []byte, doc 
 	}
 	q.prepareEndpointMask()
 	if err := q.runPipeline(); err != nil {
+		if err == errRetryGraphScan && q.lookup != nil {
+			// An intervening commit invalidated the live reverse index.
+			// Reuse the pinned epoch. A borrowed epoch always takes the scan.
+			q.edgeVisits, q.rejected = 0, 0
+			return db.executeCypherMultiPath(epoch.Context(ctx), src, doc, params, legacy)
+		}
 		return nil, err
 	}
 	return q.finishReturn()
@@ -314,6 +324,9 @@ func (q *cypherMultiPathQuery) prepareGraph(collection *Collection, epoch *Epoch
 		if q.byRecordID != nil {
 			break
 		}
+	}
+	if q.lookup != nil {
+		return q.loadAnchor()
 	}
 	if err := q.loadVertices(epoch, collection); err != nil {
 		return err
@@ -1275,7 +1288,10 @@ func (q *cypherMultiPathQuery) visitVertex(stageIndex, pathIndex, position int, 
 	}
 	path := &q.stages[stageIndex].paths[pathIndex]
 	vertex := path.vertices[position]
-	record, exists := q.records[node]
+	record, exists, err := q.graphRecord(node)
+	if err != nil {
+		return err
+	}
 	if !exists || q.nullAlias(vertex.alias) {
 		return nil
 	}
@@ -1305,8 +1321,8 @@ func (q *cypherMultiPathQuery) visitVertex(stageIndex, pathIndex, position int, 
 		return q.emitNamedPath(stageIndex, pathIndex, used, trail)
 	}
 	if position == 0 && q.canFuse(path) {
-		if q.adjacency == nil && len(path.edges) >= 3 && len(q.records) > 0 {
-			q.adjacency = make([]fusedAdjacency, min(len(q.records), 256))
+		if q.adjacency == nil && len(path.edges) >= 3 && q.graphReadSize() > 0 {
+			q.adjacency = make([]fusedAdjacency, min(q.graphReadSize(), 256))
 		}
 		var ids [maxFusedHops]cypherRelationshipID
 		return q.fusedHops(path, node, &ids, 0)

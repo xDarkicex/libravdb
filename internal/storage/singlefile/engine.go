@@ -1425,6 +1425,10 @@ func (e *Engine) fail(err error) {
 func (e *Engine) ResolveNodeID(ctx context.Context, id uint64) (string, string, error) {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
+	return e.resolveNodeIDLocked(id)
+}
+
+func (e *Engine) resolveNodeIDLocked(id uint64) (string, string, error) {
 	if e.reverseDir == nil {
 		return "", "", storage.ErrUnknownGraphNodeID
 	}
@@ -1453,6 +1457,38 @@ func (e *Engine) ResolveNodeID(ctx context.Context, id uint64) (string, string, 
 		return "", "", storage.ErrUnknownGraphNodeID
 	}
 	return name, recordID, nil
+}
+
+// CurrentGraphRecord resolves either an anchor ID (node == 0) or a traversed
+// node. Check the catalog, identity, and payload under one read lock. A false
+// result requires the caller to use the historical reader. Node zero with
+// ok=true denotes an absent anchor.
+func (e *Engine) CurrentGraphRecord(collection, id string, node, snapshot uint64) (storage.TemporalRecord, uint64, uint64, bool) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	var empty storage.TemporalRecord
+	if len(e.commitCatalog) == 0 || e.commitCatalog[len(e.commitCatalog)-1].LSN != snapshot || snapshot < e.oldestRetainedLSN {
+		return empty, 0, 0, false
+	}
+	col := e.state.Collections[collection]
+	if col == nil || col.Deleted {
+		return empty, 0, 0, false
+	}
+	if node != 0 {
+		name, key, err := e.resolveNodeIDLocked(node)
+		if err != nil || name != collection {
+			return empty, 0, 0, false
+		}
+		id = key
+	}
+	r := col.Records[id]
+	if r == nil || r.Deleted {
+		return empty, 0, col.LiveCount, node == 0
+	}
+	if r.CreatedLSN > snapshot || r.GraphNodeID == 0 || (node != 0 && r.GraphNodeID != node) {
+		return empty, 0, 0, false
+	}
+	return storage.TemporalRecord{ID: id, Vector: r.Vector, Metadata: r.Metadata, Ordinal: r.Ordinal, Version: r.Version}, r.GraphNodeID, col.LiveCount, true
 }
 
 func (e *Engine) GetNodeID(ctx context.Context, collection, id string) (uint64, error) {
