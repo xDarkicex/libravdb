@@ -9,7 +9,7 @@ require (
 	github.com/prometheus/client_golang v1.17.0
 	github.com/xDarkicex/apexJSON/v2 v2.1.0
 	github.com/xDarkicex/lexer v0.1.18
-	github.com/xDarkicex/memory v1.2.9
+	github.com/xDarkicex/memory v1.3.0
 	go.uber.org/goleak v1.3.0
 	golang.org/x/sys v0.46.0
 	golang.org/x/text v0.29.0

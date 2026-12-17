@@ -281,8 +281,8 @@ github.com/xDarkicex/lexer v0.1.17 h1:K6rbgCA9lsxKsTb2wD3YZSALRvBdetdVbUWBwDt41t
 github.com/xDarkicex/lexer v0.1.17/go.mod h1:qCiyjrL4pD0LFBduHw9l7mmuZk10ERpdgOXdO+50dCc=
 github.com/xDarkicex/lexer v0.1.18 h1:cjdiC6dKn56d+Wiso6Qx7jZUkVw8XtuMisTnVF6dP7k=
 github.com/xDarkicex/lexer v0.1.18/go.mod h1:qCiyjrL4pD0LFBduHw9l7mmuZk10ERpdgOXdO+50dCc=
-github.com/xDarkicex/memory v1.2.9 h1:qFCugJbwf47bA/gcua5AfscR+6950qeipefjkljDtUw=
-github.com/xDarkicex/memory v1.2.9/go.mod h1:ucTTiUZMrWXY/nDFkyLMlQ7BnO3qCmG2P2BMJKOSdGc=
+github.com/xDarkicex/memory v1.3.0 h1:2V3Kx9WmRltizILjfwI/8W9MtPhK8Swwy3FMpXw32pY=
+github.com/xDarkicex/memory v1.3.0/go.mod h1:ucTTiUZMrWXY/nDFkyLMlQ7BnO3qCmG2P2BMJKOSdGc=
 github.com/yuin/goldmark v1.1.25/go.mod h1:3hX8gzYuyVAZsxl0MRgGTJEmQBFcNTphYh9decYSb74=
 github.com/yuin/goldmark v1.1.27/go.mod h1:3hX8gzYuyVAZsxl0MRgGTJEmQBFcNTphYh9decYSb74=
 github.com/yuin/goldmark v1.1.32/go.mod h1:3hX8gzYuyVAZsxl0MRgGTJEmQBFcNTphYh9decYSb74=
