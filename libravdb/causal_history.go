@@ -65,8 +65,13 @@ func indexedLineage(ctx context.Context, adj map[string][]temporalEvent, origin 
 // causalDAG consumes distinct declared dependencies, independent of time.
 // Only predecessors reachable from this origin contribute to indegrees.
 func causalDAG(ctx context.Context, rows []virtualSQLRow, origin string, b *mixedGraphRead) ([]virtualSQLRow, error) {
-	adj := make(map[string][]string)
-	seen := make(map[[2]string]bool)
+	// Bound speculative allocations for rejected, removed or disconnected
+	// input. A one-edge slice per source shares a slab; a second edge grows
+	// that source independently without overwriting the next source.
+	hint := max(0, min(len(rows), b.work, 4096))
+	first := make([]string, hint)
+	adj := make(map[string][]string, hint)
+	seen := make(map[[2]string]struct{}, hint)
 	for _, r := range rows {
 		if err := b.charge(ctx, 1); err != nil {
 			return nil, err
@@ -88,43 +93,58 @@ func causalDAG(ctx context.Context, rows []virtualSQLRow, origin string, b *mixe
 			return nil, fmt.Errorf("expected text cause_id")
 		}
 		key := [2]string{src, dst}
-		if seen[key] {
+		if _, exists := seen[key]; exists {
 			return nil, fmt.Errorf("duplicate dependency %q -> %q", src, dst)
 		}
-		seen[key] = true
-		adj[src] = append(adj[src], dst)
+		seen[key] = struct{}{}
+		edges := adj[src]
+		if edges == nil && len(first) > 0 {
+			edges = first[:0:1]
+			first = first[1:]
+		}
+		adj[src] = append(edges, dst)
 	}
 	type state struct {
 		degree                  int
 		paths, minHops, maxHops int64
 	}
-	root := &state{paths: 1}
-	nodes := map[string]*state{origin: root}
-	queue := []string{origin}
+	// Only reachable vertices enter the state array. Use stable indices
+	// across growth. Direct dependencies are already known to be unique,
+	// so a high-degree origin gives a lower bound on reachable states.
+	capacity := min(hint, max(256, len(adj[origin]))) + 1
+	states := make([]state, 1, capacity)
+	states[0].paths = 1
+	nodes := make(map[string]int, capacity)
+	nodes[origin] = 0
+	queue := make([]string, 1, capacity)
+	queue[0] = origin
 	for i := 0; i < len(queue); i++ {
 		for _, dst := range adj[queue[i]] {
 			if err := b.charge(ctx, 1); err != nil {
 				return nil, err
 			}
-			if nodes[dst] == nil {
-				nodes[dst] = &state{minHops: math.MaxInt64}
+			index, found := nodes[dst]
+			if !found {
+				index = len(states)
+				nodes[dst] = index
+				states = append(states, state{minHops: math.MaxInt64})
 				queue = append(queue, dst)
 			}
-			nodes[dst].degree++
+			states[index].degree++
 		}
 	}
-	if root.degree > 0 {
+	if states[0].degree > 0 {
 		return nil, fmt.Errorf("cycle in reachable causal DAG")
 	}
 	queue = queue[:1]
 	for i := 0; i < len(queue); i++ {
 		src := queue[i]
-		p := nodes[src]
+		p := &states[nodes[src]]
 		for _, dst := range adj[src] {
 			if err := b.charge(ctx, 1); err != nil {
 				return nil, err
 			}
-			q := nodes[dst]
+			q := &states[nodes[dst]]
 			var err error
 			q.paths, err = addWalkCount(q.paths, p.paths)
 			if err != nil {
@@ -146,7 +166,7 @@ func causalDAG(ctx context.Context, rows []virtualSQLRow, origin string, b *mixe
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		p := nodes[id]
+		p := &states[nodes[id]]
 		out = append(out, virtualSQLRow{ID: id, Values: map[string]any{"origin": origin, "target": id, "min_hops": p.minHops, "max_hops": p.maxHops, "path_count": p.paths}})
 	}
 	return out, nil

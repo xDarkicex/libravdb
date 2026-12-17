@@ -1,6 +1,7 @@
 package libravdb
 
 import (
+	"errors"
 	"fmt"
 	"path/filepath"
 	"sort"
@@ -239,6 +240,20 @@ func TestFusedReference(t *testing.T) {
 			if got, want := query(sql), query(strings.Replace(sql, "()", "(z)", 1)); got != want {
 				t.Fatalf("snapshot=%d %s got %.150s want %.150s", snapshot, sql, got, want)
 			}
+		}
+	}
+}
+
+func TestFusedBudgetAfterLimit(t *testing.T) {
+	db := expansionDB(t)
+	db.config.cypherMultiPathWork = 2000
+	for _, sql := range []string{
+		"MATCH (s:User {id:'u0'})-->()-->()-->()-->(n:User) RETURN DISTINCT n.id LIMIT 1",
+		"MATCH (s:User {id:'u0'})-->()-->()-->()-->(n:User) WHERE n.age >= 18 RETURN count(*) AS total",
+	} {
+		r, err := db.Query(t.Context(), sql)
+		if r != nil || !errors.Is(err, ErrCypherMultiPathWorkBudget) {
+			t.Fatalf("expected no results and exhausted budget, got %v %v", r, err)
 		}
 	}
 }
