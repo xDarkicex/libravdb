@@ -126,6 +126,36 @@ func checkScale(t testing.TB, r *SearchResults, n, seed, h int, filter bool) {
 		delete(want, id)
 	}
 }
+
+// Run separately so validation does not affect the timed query distribution.
+func TestGraphScaleSeeds(t *testing.T) {
+	if os.Getenv("LIBRA_SCALE_N") == "" {
+		t.Skip("set LIBRA_SCALE_N for the large matched fixture")
+	}
+	n := scaleSize(t)
+	db := scaleDB(t, n)
+	iterations := 100
+	if n == 100000 {
+		iterations = 30
+	}
+	for h := 0; h <= 4; h++ {
+		for _, filter := range []bool{false, true} {
+			if h == 0 && filter {
+				continue
+			}
+			sql := expansionQuery(h, filter)
+			for i := range iterations {
+				seed := i * 7919 % n
+				r, err := db.QueryWithParams(t.Context(), sql, QueryParams{"id": fmt.Sprintf("u%d", seed)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				checkScale(t, r, n, seed, h, filter)
+			}
+		}
+	}
+}
+
 func BenchmarkGraphScale(b *testing.B) {
 	n := scaleSize(b)
 	db := scaleDB(b, n)
