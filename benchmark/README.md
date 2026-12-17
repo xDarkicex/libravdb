@@ -1,0 +1,16 @@
+# Cross-platform benchmark reports
+
+From the repository root, with Go 1.25.7 and the project's dependencies installed:
+
+```sh
+./benchmark/run_bench.sh -samples 20 -scale 32
+# Longer runs: ./benchmark/run_bench.sh -samples 10000 -scale 1000
+```
+
+On Windows, run `./benchmark/run_bench.ps1 -samples 20 -scale 32` in PowerShell. The entrypoints build and run the Go command. Each run creates a temporary single-file database, seeds deterministic records and edges, and writes a standalone report under `benchmark/<os>/runs/`. The database is removed when the command exits; its path and size are captured in the report. The existing Go benchmark suite and `run_benchmarks.sh` remain separate.
+
+The smoke defaults are intentionally small, single-client measurements, not a capacity comparison. All times are microseconds. Each successful operation is timed individually using Go's monotonic clock; throughput is completed operations divided by elapsed wall time for that workload. Percentiles use the exact nearest-rank order statistic, rank `ceil(p * N)`, over all recorded samples. No histogram or approximation is used. At 20 samples both p99 and p99.9 are the maximum: use thousands of samples and repeated runs to study tails. A p99 of 100 µs means at least 99% of the measured operations were at or below that sample value; p99.9 describes the slowest 0.1%. These are observations, not guarantees. Durability, fixture size, caching, contention, and hardware affect comparisons.
+
+The snapshot collector is best effort; `N/A` indicates an unavailable tool, counter, permission, or short run without an intermediate sample. Linux aggregate counters are cumulative; compare samples or pre/post values to assess contention. The Windows process CPU counter is cumulative process CPU time, not instantaneous usage. Collection itself can perturb small runs. Workload errors appear below the table with `N/A` measurements. Timing includes API/query execution, but excludes fixture construction. The total duration includes setup and collection.
+
+To add a workload, add an entry to the workload list in `cmd/report/main.go`. Give it a subsystem, operation and parameters, and a function performing one real operation and returning any error. Seed any required deterministic data before the timed section; use unique IDs for repeated writes. Check errors and results as appropriate. Each operation's samples feed the same percentile and throughput calculation. The `-samples` and `-scale` flags control repetitions and initial fixture size. Longer runs retain all raw samples in memory for exact quantiles.
