@@ -950,7 +950,23 @@ func estimateStateSize(state *persistedState) int {
 	size := 1 + 8 + 8 + 4 + len(state.TombstonedGraphNodeIDs)*8 + 4 + len(state.CommitCatalog)*16 + 8 // version + IDs + tombstones + catalog + collection count
 	// Long record IDs and retained versions otherwise force repeated
 	// growth and copying of the entire snapshot buffer during commit.
-	size += 12 + len(state.ChangeCommits)*32 + len(state.ChangeRows.Operations)*18
+	size += 12 + len(state.ChangeCommits)*32 + state.ChangeRows.count()*18
+	for j, b := range state.ChangeRows.blocks {
+		// A background snapshot may share the last block with an active
+		// writer. Inspect only cells visible at capture time.
+		for i := range min(changeBlockRows, state.ChangeRows.tail-j*changeBlockRows) {
+			size += len(b.IDs[i]) + len(b.Collections[i])
+			if b.Sources[i] != 0 {
+				size += 8
+			}
+			if b.Targets[i] != 0 {
+				size += 8
+			}
+			if b.Kinds[i] != 0 {
+				size++
+			}
+		}
+	}
 	for _, id := range state.ChangeRows.IDs {
 		size += len(id)
 	}

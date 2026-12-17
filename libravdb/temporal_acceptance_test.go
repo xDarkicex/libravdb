@@ -85,6 +85,19 @@ func TestTemporalAcceptance_FullPipeline(t *testing.T) {
 	t1 := snap1.Timestamp
 	snap1.Close()
 
+	// AS OF TIMESTAMP selects the last commit on a tied clock tick.
+	// Each of these three expected states needs its own wall-clock tick.
+	waitPast := func(ts time.Time) {
+		t.Helper()
+		deadline := time.Now().Add(time.Second)
+		for !time.Now().After(ts) {
+			if time.Now().After(deadline) {
+				t.Fatalf("clock did not advance past %v", ts)
+			}
+			time.Sleep(time.Microsecond)
+		}
+	}
+	waitPast(t1)
 	// Change the customer vector after T1. L2([1,0,0], [3,0,0]) is 4.
 	if err := col.Update(ctx, "C1", []float32{3, 0, 0}, map[string]interface{}{"name": "Alice", "category": "customer"}); err != nil {
 		t.Fatalf("update customer: %v", err)
@@ -96,6 +109,7 @@ func TestTemporalAcceptance_FullPipeline(t *testing.T) {
 	t2 := snap2.Timestamp
 	snap2.Close()
 
+	waitPast(t2)
 	// Remove the qualifying relationship after T2.
 	txn = gr.BeginTxn()
 	if err := txn.RemoveEdge(c1Node, p1Node, 7); err != nil {

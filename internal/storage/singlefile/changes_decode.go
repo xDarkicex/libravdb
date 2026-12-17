@@ -98,12 +98,28 @@ func appendChange(rows *storage.ChangeRows, slab changeColumns, commit changeCom
 	rows.EdgeKinds = append(rows.EdgeKinds, m.Kind)
 }
 
+// A recovered feed has an exact-size flat prefix. Grow past large prefixes
+// in fixed blocks so a single commit never copies the entire retained feed.
+// Only the pointer directory grows. Published cells are never rewritten.
+const changeBlockRows = 256
+const changeFlatLimit = 4096
+
+type changeBlock struct {
+	LSNs, Sources, Targets       [changeBlockRows]uint64
+	Collections, IDs, Operations [changeBlockRows]string
+	Kinds                        [changeBlockRows]uint8
+}
+
 // Only references are retained; hot scalar columns stay separate from strings.
 type changeColumns struct {
 	LSNs, Sources, Targets       []uint64
 	Collections, IDs, Operations []string
 	Kinds                        []uint8
+	blocks                       []*changeBlock
+	tail                         int
 }
+
+func (rows *changeColumns) count() int { return len(rows.Operations) + rows.tail }
 
 func (rows *changeColumns) append(m changeMutation) {
 	rows.LSNs = append(rows.LSNs, m.LSN)
@@ -116,6 +132,20 @@ func (rows *changeColumns) append(m changeMutation) {
 }
 
 func (rows *changeColumns) appendMutations(mutations []changeMutation) {
+	n := len(rows.Operations)
+	if rows.tail != 0 || n >= changeFlatLimit && len(mutations) > cap(rows.Operations)-n {
+		for _, m := range mutations {
+			i := rows.tail % changeBlockRows
+			if i == 0 {
+				rows.blocks = append(rows.blocks, new(changeBlock))
+			}
+			b := rows.blocks[rows.tail/changeBlockRows]
+			b.LSNs[i], b.Sources[i], b.Targets[i] = m.LSN, m.Source, m.Target
+			b.Collections[i], b.IDs[i], b.Operations[i], b.Kinds[i] = m.Collection, m.ID, m.Operation, m.Kind
+			rows.tail++
+		}
+		return
+	}
 	rows.LSNs = slices.Grow(rows.LSNs, len(mutations))
 	rows.Sources = slices.Grow(rows.Sources, len(mutations))
 	rows.Targets = slices.Grow(rows.Targets, len(mutations))
@@ -145,9 +175,20 @@ func (rows changeColumns) snapshot() changeColumns {
 		IDs:         rows.IDs[:n:n],
 		Operations:  rows.Operations[:n:n],
 		Kinds:       rows.Kinds[:n:n],
+		blocks:      rows.blocks[:len(rows.blocks):len(rows.blocks)],
+		tail:        rows.tail,
 	}
 }
-func (rows changeColumns) at(i uint64) changeMutation {
+func (rows *changeColumns) at(i uint64) changeMutation {
+	if i >= uint64(len(rows.Operations)) {
+		i -= uint64(len(rows.Operations))
+		if i >= uint64(rows.tail) {
+			panic("change row outside published range")
+		}
+		b := rows.blocks[i/changeBlockRows]
+		j := i % changeBlockRows
+		return changeMutation{LSN: b.LSNs[j], Source: b.Sources[j], Target: b.Targets[j], Collection: b.Collections[j], ID: b.IDs[j], Operation: b.Operations[j], Kind: b.Kinds[j]}
+	}
 	return changeMutation{LSN: rows.LSNs[i], Source: rows.Sources[i], Target: rows.Targets[i], Collection: rows.Collections[i], ID: rows.IDs[i], Operation: rows.Operations[i], Kind: rows.Kinds[i]}
 }
 

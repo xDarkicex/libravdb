@@ -835,6 +835,11 @@ func (e *EpochTx) listRecords(ctx context.Context, collection string, charge fun
 	recordTx.mu.Lock()
 	ops := append([]txMutation(nil), recordTx.ops...)
 	recordTx.mu.Unlock()
+	// The snapshot already has one record per ID in iteration order.
+	// Rebuilding it through an overlay is only needed for staged mutations.
+	if len(ops) == 0 && len(base) != 0 {
+		return base, nil
+	}
 	byID := make(map[string]Record, len(base)+len(ops))
 	order := make([]string, 0, len(base)+len(ops))
 	for _, rec := range base {

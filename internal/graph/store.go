@@ -659,6 +659,7 @@ type graphStore struct {
 	// Protected by temporalMu for concurrent access from WAL callbacks
 	// and graph queries.
 	temporalMu    sync.Mutex
+	packed        packedAdjacency
 	temporalEdges map[edgeTemporalKey]*edgeTemporalState
 	temporalHeads temporalAdjacency
 	temporalHubs  map[uint64]*temporalHub
@@ -973,6 +974,9 @@ func (g *graphStore) appendPagedEdge(nodeID uint64, edge Edge, properties []byte
 		}
 
 		page.Header.Count++
+		if index == g.index {
+			g.stagePhysical(nodeID, totalCount, edge, true)
+		}
 
 		atomic.AddUint32(&page.Header.Generation, 1)
 		unlockPage(&page.Header.Mutex)
@@ -1079,9 +1083,13 @@ func (g *graphStore) removePagedEdge(nodeID uint64, targetToRemove uint64, kindT
 			return ErrEdgeNotFound
 		}
 
+		removed := *targetEdgePtr
 		*targetEdgePtr = *lastEdgePtr
 
 		page.Header.Count--
+		if index == g.index {
+			g.stagePhysical(nodeID, totalCount, removed, false)
+		}
 		atomic.AddUint32(&page.Header.Generation, 1)
 
 		if totalCount > EdgePageCapacity && (totalCount-1)%EdgePageCapacity == 0 {
@@ -1390,6 +1398,9 @@ func (g *graphStore) temporalStateLocked(key edgeTemporalKey) *edgeTemporalState
 // Only an actual change in visibility affects inbound degree. Replacing
 // a live version closes its interval without changing the degree.
 func (g *graphStore) transitionEdge(s *edgeTemporalState, lsn uint64, adding bool) {
+	if !adding {
+		g.packed.publish(s.key, lsn, false, 0, nil)
+	}
 	i := len(s.Versions) - 1
 	live := i >= 0 && s.Versions[i].EndLSN == 0
 	if live {
@@ -1439,6 +1450,7 @@ func (g *graphStore) recordEdgeCommitLSN(lsn uint64, adds, removes []storage.Gra
 		state := g.temporalStateLocked(key)
 		// Close any currently live version at this LSN, then append a new one.
 		g.transitionEdge(state, lsn, true)
+		g.packed.publish(key, lsn, true, add.Weight, add.Properties)
 		state.Versions = append(state.Versions, edgeTemporalVersion{
 			BeginLSN: lsn, EndLSN: 0, Weight: add.Weight, Properties: append([]byte(nil), add.Properties...),
 		})
@@ -1463,6 +1475,7 @@ func (g *graphStore) RecordEdgeAddLSN(src, tgt uint64, weight float32, kind uint
 	state := g.temporalStateLocked(key)
 	// Close any live version, append new one.
 	g.transitionEdge(state, lsn, true)
+	g.packed.publish(key, lsn, true, weight, properties)
 	state.Versions = append(state.Versions, edgeTemporalVersion{
 		BeginLSN: lsn, EndLSN: 0, Weight: weight, Properties: append([]byte(nil), properties...),
 	})
@@ -1727,6 +1740,9 @@ func (g *graphStore) retirePagedChain(nodeID uint64, index *EdgeTableIndex, pool
 		}
 
 		index.Delete(nodeID)
+		if index == g.index {
+			g.invalidatePhysical(nodeID)
+		}
 
 		if !tryLockPage(&page.Header.Mutex) {
 			// Cleanup must complete before the chain is detached. The Hyaline
@@ -2391,6 +2407,11 @@ func (g *graphStore) Close() error {
 	defer g.pagePoolsMu.Unlock()
 
 	var closeErrs []error
+	g.temporalMu.Lock()
+	if err := g.packed.close(); err != nil {
+		closeErrs = append(closeErrs, err)
+	}
+	g.temporalMu.Unlock()
 	if g.index != nil {
 		if err := g.index.Close(); err != nil {
 			closeErrs = append(closeErrs, fmt.Errorf("close graph index: %w", err))

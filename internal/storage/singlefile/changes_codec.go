@@ -24,7 +24,7 @@ func encodeChanges(state *persistedState, enc *util.BinaryEncoder) error {
 }
 
 func encodeChangeCommit(commit changeCommit, slab changeColumns, enc *util.BinaryEncoder) error {
-	slabLen := uint64(len(slab.Operations))
+	slabLen := uint64(slab.count())
 	if commit.RowStart > slabLen || uint64(commit.RowCount) > slabLen-commit.RowStart {
 		return fmt.Errorf("invalid change row bounds")
 	}
@@ -205,7 +205,7 @@ func decodeChangeCommitInto(dec *util.BinaryDecoder, rows *changeColumns, intern
 	if err != nil {
 		return commit, idOff, err
 	}
-	commit.RowStart = uint64(len(rows.Operations))
+	commit.RowStart = uint64(rows.count())
 	commit.RowCount = rowCount
 	for i := uint32(0); i < rowCount; i++ {
 		var m changeMutation

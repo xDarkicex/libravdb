@@ -254,9 +254,40 @@ type persistedState struct {
 	UndirectedEdgeKinds    map[string]bool                 `json:"undirected_edge_kinds,omitempty"`
 }
 
+// Keep write-side work bounded, even for large or nested documents.
+func (c *persistedCollection) observeGraphRow(vector []float32, metadata map[string]any) {
+	if c.complexGraphRows {
+		return
+	}
+	if len(vector) > 11 || len(metadata) > 4 {
+		c.complexGraphRows = true
+		return
+	}
+	for _, value := range metadata {
+		switch value.(type) {
+		case int, int32, int64, uint32, uint64, float32, float64:
+		default:
+			c.complexGraphRows = true
+			return
+		}
+	}
+	c.complexGraphRows = 80+4*len(vector)+util.EstimateMetadataSize(metadata) > 128
+}
+
+func (e *Engine) NarrowNumericGraphRows(collection string, snapshot uint64) bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	c := e.state.Collections[collection]
+	return c != nil && !c.Deleted && !c.complexGraphRows && len(e.commitCatalog) > 0 && e.commitCatalog[len(e.commitCatalog)-1].LSN == snapshot
+}
+
 type persistedCollection struct {
-	encodedHistory map[string]historySpan  // private background snapshot only
-	Records        map[string]*recordValue `json:"records"`
+	encodedHistory map[string]historySpan // private background snapshot only
+	// Monotone until reopen. Never serialized or used to decide visibility.
+	complexGraphRows bool
+	graphColumns     map[string]*graphColumn
+	graphIDs         graphOrdinals
+	Records          map[string]*recordValue `json:"records"`
 	// HistoricalVersions stores retained record snapshots keyed by record ID.
 	// Versions are appended in LSN order; the most recent version with
 	// endLSN == 0 is the live one (mirrored in Records). Older versions are
@@ -1335,6 +1366,10 @@ func (e *Engine) rebuildReverseDirectoryFromRecords() error {
 			if rec == nil || rec.GraphNodeID == 0 {
 				continue
 			}
+			if !rec.Deleted {
+				col.observeGraphRow(rec.Vector, rec.Metadata)
+				col.indexNumbers(rec.GraphNodeID, rec.Ordinal, rec.Metadata)
+			}
 			// Skip records with no ordinal (e.g. zero-GraphNodeID entries
 			// that were never fully committed).
 			if id == "" {
@@ -1439,6 +1474,10 @@ func (e *Engine) fail(err error) {
 func (e *Engine) ResolveNodeID(ctx context.Context, id uint64) (string, string, error) {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
+	return e.resolveNodeIDLocked(id)
+}
+
+func (e *Engine) resolveNodeIDLocked(id uint64) (string, string, error) {
 	if e.reverseDir == nil {
 		return "", "", storage.ErrUnknownGraphNodeID
 	}
@@ -1467,6 +1506,38 @@ func (e *Engine) ResolveNodeID(ctx context.Context, id uint64) (string, string, 
 		return "", "", storage.ErrUnknownGraphNodeID
 	}
 	return name, recordID, nil
+}
+
+// CurrentGraphRecord resolves either an anchor ID (node == 0) or a traversed
+// node. Check the catalog, identity, and payload under one read lock. A false
+// result requires the caller to use the historical reader. Node zero with
+// ok=true denotes an absent anchor.
+func (e *Engine) CurrentGraphRecord(collection, id string, node, snapshot uint64) (storage.TemporalRecord, uint64, uint64, bool) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	var empty storage.TemporalRecord
+	if len(e.commitCatalog) == 0 || e.commitCatalog[len(e.commitCatalog)-1].LSN != snapshot || snapshot < e.oldestRetainedLSN {
+		return empty, 0, 0, false
+	}
+	col := e.state.Collections[collection]
+	if col == nil || col.Deleted {
+		return empty, 0, 0, false
+	}
+	if node != 0 {
+		name, key, err := e.resolveNodeIDLocked(node)
+		if err != nil || name != collection {
+			return empty, 0, 0, false
+		}
+		id = key
+	}
+	r := col.Records[id]
+	if r == nil || r.Deleted {
+		return empty, 0, col.LiveCount, node == 0
+	}
+	if r.CreatedLSN > snapshot || r.GraphNodeID == 0 || (node != 0 && r.GraphNodeID != node) {
+		return empty, 0, 0, false
+	}
+	return storage.TemporalRecord{ID: id, Vector: r.Vector, Metadata: r.Metadata, Ordinal: r.Ordinal, Version: r.Version}, r.GraphNodeID, col.LiveCount, true
 }
 
 func (e *Engine) GetNodeID(ctx context.Context, collection, id string) (uint64, error) {
@@ -2682,6 +2753,7 @@ func (c *persistedCollection) freeVectorSlot(ordinal uint32) {
 }
 
 func (c *persistedCollection) freeVectorSFLs() {
+	c.freeGraphColumns()
 	for _, sfl := range c.vectorSFLs {
 		if sfl != nil {
 			_ = sfl.Free()
@@ -2775,6 +2847,9 @@ func (e *Engine) applyRecordPutFields(collectionName, id string, ordinal uint32,
 	}
 	current.Vector = owned
 	current.Metadata = metadata
+	collection.invalidateNumber(current.GraphNodeID)
+	collection.observeGraphRow(vector, metadata)
+	collection.indexNumbers(graphNodeID, current.Ordinal, metadata)
 	current.GraphNodeID = graphNodeID
 	current.UpdatedLSN = lsn
 	collection.UpdatedLSN = lsn
@@ -3139,6 +3214,7 @@ func (e *Engine) applyRecordDelete(collectionName, id string, lsn uint64) {
 	}
 	collection.archive(id, archived)
 	current.Deleted = true
+	collection.invalidateNumber(current.GraphNodeID)
 	current.UpdatedLSN = lsn
 	// Clear live vector reference but retain slot for historical reads.
 	current.Vector = nil
@@ -4072,14 +4148,15 @@ func captureSnapshot(e *Engine, immutable bool) *persistedState {
 	}
 	for name, coll := range e.state.Collections {
 		c := &persistedCollection{
-			ID:          coll.ID,
-			Config:      coll.Config,
-			CreatedLSN:  coll.CreatedLSN,
-			UpdatedLSN:  coll.UpdatedLSN,
-			LiveCount:   coll.LiveCount,
-			NextOrdinal: coll.NextOrdinal,
-			Deleted:     coll.Deleted,
-			Records:     make(map[string]*recordValue, len(coll.Records)),
+			complexGraphRows: coll.complexGraphRows,
+			ID:               coll.ID,
+			Config:           coll.Config,
+			CreatedLSN:       coll.CreatedLSN,
+			UpdatedLSN:       coll.UpdatedLSN,
+			LiveCount:        coll.LiveCount,
+			NextOrdinal:      coll.NextOrdinal,
+			Deleted:          coll.Deleted,
+			Records:          make(map[string]*recordValue, len(coll.Records)),
 		}
 		c.Config.CostModelStats = bytes.Clone(coll.Config.CostModelStats)
 		records := make([]recordValue, len(coll.Records))
@@ -5329,10 +5406,27 @@ func (e *Engine) batchFlusher() {
 	}
 }
 
+// A serial graph writer cannot submit its next operation until this one
+// completes. Avoid a timer round trip when it is alone. The flusher still
+// takes the whole queue, syncs it and only then publishes graph updates.
+func (e *Engine) defaultGroupCommitDelay() time.Duration {
+	waiters := atomic.LoadInt32(&e.batchBuffer.pendingWaiters)
+	if waiters == 1 {
+		e.batchBuffer.mu.Lock()
+		entries := e.batchBuffer.entries
+		graphOnly := len(entries) == 1 && entries[0].graphWork > 0 && entries[0].count() == 0
+		e.batchBuffer.mu.Unlock()
+		if graphOnly {
+			return 0
+		}
+	}
+	return adaptiveGroupCommitWindow(waiters)
+}
+
 func (e *Engine) waitForGroupCommit() {
 	target := e.groupCommitTarget
 	if target <= 0 {
-		delay := adaptiveGroupCommitWindow(atomic.LoadInt32(&e.batchBuffer.pendingWaiters))
+		delay := e.defaultGroupCommitDelay()
 		if delay > 0 {
 			time.Sleep(delay)
 		}

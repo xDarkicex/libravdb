@@ -148,7 +148,11 @@ func (e cypherValueEvaluator) compareOrAdd(expr parser.BinaryExpr, row virtualSQ
 	if err != nil || left == nil || right == nil {
 		return nil, err
 	}
-	op := lexer.Kind(expr.Operator)
+	return e.compareOrAddValues(lexer.Kind(expr.Operator), left, right)
+}
+
+// Both inputs have already been resolved and are non-null.
+func (e cypherValueEvaluator) compareOrAddValues(op lexer.Kind, left, right any) (any, error) {
 	switch op {
 	case lexer.KindEquals, lexer.KindNotEqual:
 		equal, known := cypherEqual(left, right)

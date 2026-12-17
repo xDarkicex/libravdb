@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sync/atomic"
 	"testing"
 
 	"github.com/xDarkicex/libravdb/internal/storage"
@@ -48,6 +49,71 @@ func TestEdgeBlockColumnsAndChangeOrder(t *testing.T) {
 	c.ends[0] = 255
 	if _, err := decodeEdgeBlock(f.Payload); err == nil {
 		t.Fatal("accepted invalid property offset")
+	}
+}
+
+func TestGraphGroupDelay(t *testing.T) {
+	e := new(Engine)
+	graph := batchEntry{graphWork: 1}
+	for _, tc := range []struct {
+		name      string
+		queue     []batchEntry
+		immediate bool
+	}{
+		{"isolated graph", []batchEntry{graph}, true},
+		{"record", []batchEntry{{}}, false},
+		{"graph writers", []batchEntry{graph, graph}, false},
+		{"mixed writers", []batchEntry{graph, {}}, false},
+	} {
+		e.batchBuffer.entries = tc.queue
+		e.batchBuffer.pendingWaiters = int32(len(tc.queue))
+		want := adaptiveGroupCommitWindow(e.batchBuffer.pendingWaiters)
+		if tc.immediate {
+			want = 0
+		}
+		if got := e.defaultGroupCommitDelay(); got != want {
+			t.Errorf("%s: got %v want %v", tc.name, got, want)
+		}
+	}
+}
+
+func TestIsolatedGraphSyncBoundary(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(map[bool]string{false: "success", true: "error"}[fail], func(t *testing.T) {
+			db, err := New(filepath.Join(t.TempDir(), "single-edge.db"), WithWALSync(true))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			e := db.(*Engine)
+			var synced atomic.Bool
+			var published atomic.Uint64
+			fault := errors.New("single-edge sync failure")
+			e.walSyncFn = func(f *os.File) error {
+				if fail {
+					return fault
+				}
+				if err := f.Sync(); err != nil {
+					return err
+				}
+				synced.Store(true)
+				return nil
+			}
+			defer func() { e.walSyncFn = nil }()
+			lsn, err := e.AppendGraphEdges(t.Context(), []storage.GraphEdgeOp{{Collection: "g", Src: 1, Tgt: 2}}, nil, nil, func(n uint64) {
+				if !synced.Load() {
+					t.Error("graph visible before successful sync")
+				}
+				published.Store(n)
+			})
+			if fail {
+				if !errors.Is(err, fault) || lsn != 0 || published.Load() != 0 {
+					t.Fatalf("lsn %d published %d err %v", lsn, published.Load(), err)
+				}
+			} else if err != nil || lsn == 0 || published.Load() != lsn {
+				t.Fatalf("lsn %d published %d err %v", lsn, published.Load(), err)
+			}
+		})
 	}
 }
 
