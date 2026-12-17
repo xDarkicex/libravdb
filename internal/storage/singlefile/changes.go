@@ -139,7 +139,7 @@ func (e *Engine) publishChanges(staged stagedChangeCommit) {
 		Timestamp: staged.Timestamp,
 		LSN:       staged.LSN,
 		Nonce:     staged.Nonce,
-		RowStart:  uint64(len(e.state.ChangeRows.Operations)),
+		RowStart:  uint64(e.state.ChangeRows.count()),
 		RowCount:  uint32(len(staged.Rows)),
 	}
 	if len(commits) > 0 {
@@ -391,8 +391,16 @@ func (e *Engine) GraphCommitLSNs(ctx context.Context, after, through uint64, kin
 						return nil, 0, err
 					}
 				}
-				op := rows.Operations[i]
-				if (op != "edge_add" && op != "edge_remove") || rows.Kinds[i] == kind {
+				var op string
+				var edgeKind uint8
+				if i < uint64(len(rows.Operations)) {
+					op, edgeKind = rows.Operations[i], rows.Kinds[i]
+				} else {
+					j := i - uint64(len(rows.Operations))
+					b := rows.blocks[j/changeBlockRows]
+					op, edgeKind = b.Operations[j%changeBlockRows], b.Kinds[j%changeBlockRows]
+				}
+				if (op != "edge_add" && op != "edge_remove") || edgeKind == kind {
 					relevant = true
 					break
 				}
