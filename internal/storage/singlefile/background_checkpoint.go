@@ -3,6 +3,7 @@ package singlefile
 import (
 	"fmt"
 	"log"
+	"os"
 
 	"github.com/xDarkicex/libravdb/internal/util"
 	"github.com/xDarkicex/memory"
@@ -31,10 +32,21 @@ type checkpointPoint struct {
 	state                  *persistedState
 	generation, lsn, epoch uint64
 	offset                 int64
+	bulk, bytes            uint64
+	ops                    int
 }
 
 func (e *Engine) checkpointPointLocked() checkpointPoint {
-	return checkpointPoint{e.state, e.changeGeneration, e.lastLSN.Load(), e.metaEpoch, e.walAppliedOffset}
+	return checkpointPoint{e.state, e.changeGeneration, e.lastLSN.Load(), e.metaEpoch, e.walAppliedOffset, e.bulkGeneration, e.dirtyBytes, e.dirtyOps}
+}
+
+// Every generation since capture must be a local, WAL-backed bulk commit.
+// Exact byte accounting excludes interleaved peer appends or file relocation.
+func (p checkpointPoint) extends(base checkpointPoint) bool {
+	return p.state == base.state && p.epoch == base.epoch &&
+		p.generation > base.generation && p.generation-base.generation == p.bulk-base.bulk &&
+		p.lsn > base.lsn && p.ops > base.ops && p.bytes > base.bytes &&
+		p.offset > base.offset && uint64(p.offset-base.offset) == p.bytes-base.bytes
 }
 
 func (e *Engine) backgroundCheckpoint(done chan struct{}) {
@@ -53,7 +65,11 @@ func (e *Engine) backgroundCheckpoint(done chan struct{}) {
 			return
 		}
 		point := e.checkpointPointLocked()
+		if e.state.checkpointIdentity == nil {
+			e.state.checkpointIdentity = new(byte)
+		}
 		snapshot := captureSnapshot(e, true)
+		snapshot.checkpointIdentity = e.state.checkpointIdentity
 		hook := e.checkpointCapturedFn
 		e.mu.Unlock()
 		if hook != nil {
@@ -73,6 +89,7 @@ func (e *Engine) backgroundCheckpoint(done chan struct{}) {
 }
 
 func (e *Engine) encodeAndPublish(point checkpointPoint, snapshot *persistedState) error {
+	e.historyImage.prepare(snapshot, point)
 	size := estimateStateSize(snapshot)
 	if size <= 0 || uint64(size) > maxChunkSize {
 		return fmt.Errorf("invalid background snapshot estimate %d", size)
@@ -82,6 +99,9 @@ func (e *Engine) encodeAndPublish(point checkpointPoint, snapshot *persistedStat
 		return err
 	}
 	defer func() {
+		if arena == nil {
+			return
+		}
 		if err := arena.Free(); err != nil {
 			log.Printf("singlefile: free checkpoint arena: %v", err)
 		}
@@ -97,16 +117,58 @@ func (e *Engine) encodeAndPublish(point checkpointPoint, snapshot *persistedStat
 	if uint64(len(data)) > maxChunkSize {
 		return fmt.Errorf("background snapshot too large")
 	}
+	// Encoding has finished reading the previous image. Only keep native
+	// buffers that did not spill to the Go heap during encoding.
+	e.historyImage.release()
+	if size <= 128<<20 && len(data) > 0 && &data[0] == &buf[:cap(buf)][0] {
+		e.historyImage.retain(snapshot, point, arena)
+		arena = nil
+	}
 	return e.publishIfCurrent(point, data)
 }
 
-// Never advance a checkpoint across a competing local or external write.
-// Leave the dirty counters intact when the image has become obsolete.
+// Publish through the captured LSN only. A peer write still invalidates it.
 func (e *Engine) publishIfCurrent(point checkpointPoint, data []byte) error {
+	// Stage the largest write in a private file before taking the commit
+	// lock. Only the fully validated, synced replacement can become live.
+	var staged *os.File
+	if point.offset > 2*(int64(len(data))+4*pageSize+16) {
+		e.mu.RLock()
+		canStage := e.checkpointPointLocked().extends(point) && e.backgroundEligibleLocked() && !e.closed.Load()
+		if canStage {
+			var err error
+			staged, err = createCompactionFile(e.file, e.path)
+			e.mu.RUnlock()
+			if err != nil {
+				return err
+			}
+			if err := writeFullAt(staged, data, 4*pageSize+16); err != nil {
+				staged.Close()
+				os.Remove(staged.Name())
+				return err
+			}
+		} else {
+			e.mu.RUnlock()
+		}
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if point != e.checkpointPointLocked() || e.ctx.Err() != nil || e.closed.Load() || e.fileChanged || e.writesDisabled.Load() || !e.dirty {
+	defer func() {
+		if staged != nil && e.file != staged {
+			staged.Close()
+			os.Remove(staged.Name())
+		}
+	}()
+	if e.ctx.Err() != nil || e.closed.Load() || e.fileChanged || e.writesDisabled.Load() || !e.dirty {
 		return nil
+	}
+	current := e.checkpointPointLocked()
+	var prefix *checkpointPoint
+	if current != point {
+		if !current.extends(point) || !e.backgroundEligibleLocked() {
+			return nil
+		}
+		prefix = &point
 	}
 	if err := lockFileExclusive(e.file); err != nil {
 		return err
@@ -116,10 +178,19 @@ func (e *Engine) publishIfCurrent(point checkpointPoint, data []byte) error {
 	if err != nil {
 		return err
 	}
-	if !same || size != point.offset {
+	if !same || size != current.offset {
 		return nil
 	}
-	if err := e.publishCheckpointLocked(data); err != nil {
+	// Bound obsolete snapshot space even under continuous writes. A
+	// compact image replaces the append, avoiding a second snapshot write.
+	if prefix != nil && point.offset > 2*(int64(len(data))+4*pageSize+16) {
+		if err := e.compactThroughLocked(data, prefix, staged); err != nil {
+			e.compactionErrors++
+			return err
+		}
+		return nil
+	}
+	if err := e.publishCheckpointLocked(data, prefix); err != nil {
 		// A partial append or publication must not be followed by new writes.
 		e.disableWrites()
 		return err

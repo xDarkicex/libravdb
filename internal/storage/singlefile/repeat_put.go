@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"reflect"
 	"sync"
 
 	"github.com/xDarkicex/libravdb/internal/index"
@@ -98,12 +99,27 @@ func sortedPutPrefix(ops []storage.TxOperation) int {
 
 // Compare under the refreshed commit lock, while the caller assigns LSNs
 // and constructs frames. All workers join before publication or unlock.
-func (e *Engine) comparePuts(ops []storage.TxOperation, wg *sync.WaitGroup) []*recordValue {
+func (e *Engine) comparePuts(ops []storage.TxOperation, wg *sync.WaitGroup, check *RepeatCheck) []*recordValue {
 	n := sortedPutPrefix(ops)
 	if n == 0 {
 		return nil
 	}
-	refs := make([]*recordValue, n)
+	var refs []*recordValue
+	// Keep at most one idle pointer array per engine (512 KiB on amd64).
+	// Concurrent checks each own their array until commit or abort.
+	if check != nil && n <= 65536 {
+		buf := e.repeatScratch.Swap(nil)
+		if buf == nil {
+			buf = new([]*recordValue)
+		}
+		if cap(*buf) < n {
+			*buf = make([]*recordValue, n)
+		}
+		check.buffer = buf
+		refs = (*buf)[:n]
+	} else {
+		refs = make([]*recordValue, n)
+	}
 	workers := putWorkers(n)
 	for i := range workers {
 		wg.Go(func() {
@@ -127,7 +143,9 @@ func (e *Engine) repeatBase(op *storage.TxOperation) *recordValue {
 	if r == nil || r.Deleted || r.UpdatedLSN == 0 || r.Version == 0 || r.Ordinal != op.Ordinal || r.GraphNodeID != op.GraphNodeID || len(r.Vector) != 0 {
 		return nil
 	}
-	if !sameFields(r.Metadata, op.Metadata) {
+	// A matching merge can hand back the immutable base itself. Check
+	// identity against the refreshed record, never a cached version number.
+	if reflect.ValueOf(r.Metadata).UnsafePointer() != reflect.ValueOf(op.Metadata).UnsafePointer() && !sameFields(r.Metadata, op.Metadata) {
 		return nil
 	}
 	return r
@@ -189,8 +207,60 @@ func (e *Engine) replayPut(data []byte) (recordPutPayload, error) {
 	return p, nil
 }
 
-// MergeMetadataRows fills private headers for a batch of metadata updates.
-// The caller owns the input fields. Only omitted fields need cloning.
+// A small map holds eight entries. Count added keys only when the
+// union could outgrow it. Copy single-field patches in one pass.
+func copyUpdateFields(base, patch map[string]any) map[string]any {
+	size := len(base)
+	if len(patch) == 1 {
+		for k, v := range patch {
+			if _, ok := base[k]; !ok {
+				size++
+			}
+			m := make(map[string]any, size)
+			m[k] = v
+			return m
+		}
+	}
+	if size+len(patch) > 8 {
+		for k := range patch {
+			if _, ok := base[k]; !ok {
+				size++
+			}
+		}
+	}
+	m := make(map[string]any, size)
+	for k, v := range patch {
+		m[k] = v
+	}
+	return m
+}
+
+// unchangedPatch checks presence separately from nil. Do not share mutable
+// containers or skip the existing clone semantics for retained nested fields.
+func unchangedPatch(base, patch map[string]any) bool {
+	if len(patch) > len(base) {
+		return false
+	}
+	matched := 0
+	for k, v := range base {
+		switch v.(type) {
+		case nil, string, bool, int, int64, uint64, float32, float64, util.JSONNull:
+		default:
+			return false
+		}
+		if value, ok := patch[k]; ok {
+			if !sameField(v, value) {
+				return false
+			}
+			matched++
+		}
+	}
+	return matched == len(patch)
+}
+
+// MergeMetadataRows fills private headers for the B-tree transaction path.
+// The caller must treat the resulting metadata as immutable. A matching
+// scalar patch can reference the same map as a historical record version.
 // Return false to use normal transaction validation for missing records.
 func (c *Collection) MergeMetadataRows(rows []index.VectorEntry) bool {
 	c.engine.mu.RLock()
@@ -215,16 +285,17 @@ func (c *Collection) MergeMetadataRows(rows []index.VectorEntry) bool {
 					return
 				}
 				row.Version, row.Ordinal = r.Version, r.Ordinal
+				if unchangedPatch(r.Metadata, row.Metadata) {
+					row.Metadata = r.Metadata
+					continue
+				}
 				var merged map[string]any
 				for k, v := range r.Metadata {
 					if _, ok := row.Metadata[k]; ok {
 						continue
 					}
 					if merged == nil {
-						merged = make(map[string]any, len(r.Metadata))
-						for field, value := range row.Metadata {
-							merged[field] = value
-						}
+						merged = copyUpdateFields(r.Metadata, row.Metadata)
 					}
 					merged[k] = cloneMetadataValue(v)
 				}
@@ -254,6 +325,7 @@ type RepeatCheck struct {
 	lsn     uint64
 	offset  int64
 	refs    []*recordValue
+	buffer  *[]*recordValue
 	workers sync.WaitGroup
 }
 
@@ -268,7 +340,7 @@ func (e *Engine) StartRepeatCheck(ops []storage.TxOperation) *RepeatCheck {
 		}
 		p.state, p.lsn, p.offset = e.state, e.lastLSN.Load(), e.walAppliedOffset
 		var wg sync.WaitGroup
-		p.refs = e.comparePuts(ops, &wg)
+		p.refs = e.comparePuts(ops, &wg, p)
 		wg.Wait()
 	})
 	return p
@@ -276,6 +348,17 @@ func (e *Engine) StartRepeatCheck(ops []storage.TxOperation) *RepeatCheck {
 
 // Wait joins comparison workers, including on failed index preparation.
 func (p *RepeatCheck) Wait() { p.workers.Wait() }
+
+// Release returns scratch after commit or abort. The owner must finish all
+// uses of the check before calling Release.
+func (p *RepeatCheck) Release() {
+	p.Wait()
+	if p.buffer != nil {
+		clear(p.refs)
+		p.engine.repeatScratch.CompareAndSwap(nil, p.buffer)
+		p.buffer, p.refs, p.ops = nil, nil, nil
+	}
+}
 
 // Commit transfers the checked slice under CommitOwnedTxDurable's contract.
 func (p *RepeatCheck) Commit(ctx context.Context, ops []storage.TxOperation) (storage.CommitReceipt, error) {

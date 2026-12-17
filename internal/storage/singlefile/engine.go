@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -236,6 +237,7 @@ type walRecord struct {
 }
 
 type persistedState struct {
+	checkpointIdentity     *byte // unique to this loaded state, never serialized
 	SQLCatalogLSN          uint64
 	SQLCatalogData         []byte
 	ChangeFeedVersion      uint32                          `json:"change_feed_version,omitempty"`
@@ -253,7 +255,8 @@ type persistedState struct {
 }
 
 type persistedCollection struct {
-	Records map[string]*recordValue `json:"records"`
+	encodedHistory map[string]historySpan  // private background snapshot only
+	Records        map[string]*recordValue `json:"records"`
 	// HistoricalVersions stores retained record snapshots keyed by record ID.
 	// Versions are appended in LSN order; the most recent version with
 	// endLSN == 0 is the live one (mirrored in Records). Older versions are
@@ -389,6 +392,7 @@ type indexBlockEntry struct {
 
 // Engine is the single-file storage engine.
 type Engine struct {
+	repeatScratch     atomic.Pointer[[]*recordValue]
 	recoveryErr       atomic.Value
 	ctx               context.Context
 	indexProvider     IndexSnapshotProvider
@@ -414,8 +418,10 @@ type Engine struct {
 		pendingWaiters     int32
 	}
 	checkpointDone       chan struct{}
-	checkpointCapturedFn func() // test hook after freezing a background image
+	historyImage         historyImage // exclusively owned by the checkpoint worker
+	checkpointCapturedFn func()       // test hook after freezing a background image
 	changeGeneration     uint64
+	bulkGeneration       uint64 // synced owned metadata batches only, under mu
 	dirtyOps             int
 	compactionErrors     uint64
 	lastTxID             atomic.Uint64
@@ -540,6 +546,14 @@ func (e *Engine) CompactTemporalHistory(retainLSN uint64) (uint64, error) {
 			continue
 		}
 		for id, versions := range col.HistoricalVersions {
+			// A background encoder may hold the old prefix. Never compact
+			// or clear that backing array until the worker has joined.
+			if e.checkpointDone != nil && len(versions) > 8 {
+				if versions[0].EndLSN > retainLSN {
+					continue
+				}
+				versions = slices.Clone(versions)
+			}
 			kept := versions[:0]
 			for _, v := range versions {
 				// Keep version if it may be visible at or after retainLSN.
@@ -3787,12 +3801,16 @@ func (e *Engine) checkpointLocked() error {
 		return err
 	}
 	defer e.endCommit()
-	return e.publishCheckpointLocked(nil)
+	return e.publishCheckpointLocked(nil, nil)
 }
 
 // publishCheckpointLocked runs under both the engine and file locks.
-// A prepared snapshot must still match the exact current generation.
-func (e *Engine) publishCheckpointLocked(prepared []byte) (result error) {
+// An older snapshot is valid only with its complete, synced WAL suffix.
+func (e *Engine) publishCheckpointLocked(prepared []byte, prefix *checkpointPoint) (result error) {
+	applied := e.lastLSN.Load()
+	if prefix != nil {
+		applied = prefix.lsn
+	}
 	// Commit timestamps/LSNs are part of the temporal snapshot contract. Keep
 	// the persisted state copy synchronized before encoding so compaction and
 	// reopen can resolve historical timestamps even after old WAL is removed.
@@ -3935,7 +3953,7 @@ func (e *Engine) publishCheckpointLocked(prepared []byte) (result error) {
 		MetaEpoch:              e.metaEpoch,
 		RootCatalog:            3,
 		RootFreelist:           rootFreelist,
-		LastAppliedLSN:         e.lastLSN.Load(),
+		LastAppliedLSN:         applied,
 		PageCount:              pageCount,
 		CollectionCount:        uint64(e.visibleCollectionCountLocked()),
 		SnapshotOffset:         snapshotOffset,
@@ -3975,7 +3993,7 @@ func (e *Engine) publishCheckpointLocked(prepared []byte) (result error) {
 	}
 
 	// STEP 5: write header (publishes the new metapage as authoritative)
-	header.LastCheckpointLSN = e.lastLSN.Load()
+	header.LastCheckpointLSN = applied
 	header.ActiveMetaPage = nextMetaPage
 	header.WALHeadPage = pageCount
 
@@ -3996,6 +4014,14 @@ func (e *Engine) publishCheckpointLocked(prepared []byte) (result error) {
 
 	e.activeMetaPage = nextMetaPage
 	e.rememberSQLCatalogCheckpoint(meta)
+	if prefix != nil {
+		// Recovery scans all WAL chunks by LSN, including those before
+		// this snapshot. Compacting this image would remove that suffix.
+		e.dirtyBytes -= prefix.bytes
+		e.dirtyOps -= prefix.ops
+		e.checkpoints++
+		return nil
+	}
 	e.dirty = false
 	e.dirtyBytes = 0
 	e.dirtyOps = 0
@@ -4020,15 +4046,13 @@ func (e *Engine) publishCheckpointLocked(prepared []byte) (result error) {
 func captureState(e *Engine) *persistedState { return captureSnapshot(e, false) }
 
 func captureSnapshot(e *Engine, immutable bool) *persistedState {
-	frozenRows := e.state.ChangeRows.snapshot()
-	e.state.ChangeRows = frozenRows
 	cloned := &persistedState{
 		SQLCatalogLSN:          e.state.SQLCatalogLSN,
 		SQLCatalogData:         bytes.Clone(e.catalogData),
 		ChangeFeedVersion:      e.state.ChangeFeedVersion,
 		ChangeStartLSN:         e.state.ChangeStartLSN,
 		ChangeCommits:          append([]changeCommit(nil), e.state.ChangeCommits...),
-		ChangeRows:             frozenRows,
+		ChangeRows:             e.state.ChangeRows.snapshot(),
 		NextCollectionID:       e.state.NextCollectionID,
 		NextGraphNodeID:        e.state.NextGraphNodeID,
 		TombstonedGraphNodeIDs: append([]uint64(nil), e.state.TombstonedGraphNodeIDs...),
@@ -4075,16 +4099,23 @@ func captureSnapshot(e *Engine, immutable bool) *persistedState {
 			}
 			c.Records[id] = r
 		}
-		// History slices can be appended or pruned after releasing e.mu.
-		// Archived payloads themselves are immutable.
+		// Appends only write beyond the frozen length. Short blocks can
+		// be cleared on growth, so copy those even for background work.
+		// Standalone backups outlive the worker fence and copy everything.
 		if len(coll.HistoricalVersions) > 0 {
 			c.HistoricalVersions = make(map[string][]recordVersion, len(coll.HistoricalVersions))
 			total := 0
 			for _, h := range coll.HistoricalVersions {
-				total += len(h)
+				if !immutable || len(h) <= 8 {
+					total += len(h)
+				}
 			}
 			versions := make([]recordVersion, total)
 			for id, history := range coll.HistoricalVersions {
+				if immutable && len(history) > 8 {
+					c.HistoricalVersions[id] = history[:len(history):len(history)]
+					continue
+				}
 				n := copy(versions, history)
 				c.HistoricalVersions[id] = versions[:n:n]
 				versions = versions[n:]
@@ -4400,6 +4431,10 @@ func (e *Engine) collectCommittedGraphWALLocked() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	return e.graphWALThrough(stat.Size())
+}
+
+func (e *Engine) graphWALThrough(end int64) ([]byte, error) {
 	type graphWALChunk struct {
 		raw  []byte
 		txID uint64
@@ -4413,9 +4448,9 @@ func (e *Engine) collectCommittedGraphWALLocked() ([]byte, error) {
 	if offset < int64(3*pageSize) {
 		offset = int64(3 * pageSize)
 	}
-	reader := replayReader{file: e.file, end: stat.Size()}
+	reader := replayReader{file: e.file, end: end}
 	started := false
-	for offset <= stat.Size()-16 {
+	for offset <= end-16 {
 		if err := reader.read(headerBuf[:], offset, false); err != nil {
 			return nil, err
 		}
@@ -4433,7 +4468,7 @@ func (e *Engine) collectCommittedGraphWALLocked() ([]byte, error) {
 		}
 		started = true
 		chunkEnd := offset + 16 + int64(header.PayloadLen)
-		if chunkEnd < offset || chunkEnd > stat.Size() {
+		if chunkEnd < offset || chunkEnd > end {
 			break
 		}
 		if header.Kind == chunkTypeWAL {
@@ -4488,6 +4523,10 @@ func (e *Engine) collectCommittedGraphWALLocked() ([]byte, error) {
 // compactFileLocked implements the actual compaction logic. The caller
 // (compactFile) wraps it to increment compactionErrors on failure.
 func (e *Engine) compactFileLocked(prepared []byte) error {
+	return e.compactThroughLocked(prepared, nil, nil)
+}
+
+func (e *Engine) compactThroughLocked(prepared []byte, prefix *checkpointPoint, staged *os.File) error {
 	e.state.SQLCatalogData = e.catalogData
 	snapshot := prepared
 	var err error
@@ -4537,19 +4576,33 @@ func (e *Engine) compactFileLocked(prepared []byte) error {
 	// represented in the persisted record snapshot. Preserve committed graph
 	// WAL transactions across compaction so a freshly attached graph can
 	// reconstruct its topology after reopen.
-	graphWAL, err := e.collectCommittedGraphWALLocked()
+	applied := e.lastLSN.Load()
+	var graphWAL []byte
+	var suffix int64
+	if prefix != nil {
+		// Keep graph-only frames through the captured LSN, then the exact
+		// bytes of every subsequent transaction (including graph frames).
+		applied = prefix.lsn
+		suffix = e.walAppliedOffset - prefix.offset
+		graphWAL, err = e.graphWALThrough(prefix.offset)
+	} else {
+		graphWAL, err = e.collectCommittedGraphWALLocked()
+	}
 	if err != nil {
 		return fmt.Errorf("compact: preserve graph WAL: %w", err)
 	}
 
-	tmpFile, err := createCompactionFile(e.file, e.path)
-	if err != nil {
-		return fmt.Errorf("compact: create temp file: %w", err)
+	tmpFile := staged
+	if tmpFile == nil {
+		tmpFile, err = createCompactionFile(e.file, e.path)
+		if err != nil {
+			return fmt.Errorf("compact: create temp file: %w", err)
+		}
 	}
 	tmpPath := tmpFile.Name()
 	ok := false
 	defer func() {
-		if !ok {
+		if !ok && staged == nil {
 			tmpFile.Close()
 			os.Remove(tmpPath)
 		}
@@ -4570,6 +4623,7 @@ func (e *Engine) compactFileLocked(prepared []byte) error {
 	if len(graphWAL) > 0 {
 		totalSize += int64(len(graphWAL))
 	}
+	totalSize += suffix
 	pageCount := uint64((totalSize + pageSize - 1) / pageSize)
 
 	// ── Page 0: file header ────────────────────────────────────────────────
@@ -4580,7 +4634,7 @@ func (e *Engine) compactFileLocked(prepared []byte) error {
 		FileID:            origHeader.FileID,
 		CreatedUnixNano:   origHeader.CreatedUnixNano,
 		Creator:           origHeader.Creator,
-		LastCheckpointLSN: e.lastLSN.Load(),
+		LastCheckpointLSN: applied,
 		ActiveMetaPage:    1,
 		WALStartPage:      uint64(graphWALOffset / pageSize),
 		WALHeadPage:       pageCount,
@@ -4605,7 +4659,7 @@ func (e *Engine) compactFileLocked(prepared []byte) error {
 		MetaEpoch:       1,
 		RootCatalog:     3,
 		RootFreelist:    0, // meta A marker
-		LastAppliedLSN:  e.lastLSN.Load(),
+		LastAppliedLSN:  applied,
 		PageCount:       pageCount,
 		CollectionCount: uint64(e.visibleCollectionCountLocked()),
 		SnapshotOffset:  snapshotOffset,
@@ -4643,8 +4697,10 @@ func (e *Engine) compactFileLocked(prepared []byte) error {
 	if err := writeFullAt(tmpFile, chunkHdr[:], int64(snapshotOffset)); err != nil {
 		return fmt.Errorf("compact: write chunk header: %w", err)
 	}
-	if err := writeFullAt(tmpFile, snapshot, int64(snapshotOffset)+16); err != nil {
-		return fmt.Errorf("compact: write snapshot payload: %w", err)
+	if staged == nil {
+		if err := writeFullAt(tmpFile, snapshot, int64(snapshotOffset)+16); err != nil {
+			return fmt.Errorf("compact: write snapshot payload: %w", err)
+		}
 	}
 	if len(e.catalogData) > 0 {
 		catalogPage := make([]byte, pageSize)
@@ -4677,6 +4733,13 @@ func (e *Engine) compactFileLocked(prepared []byte) error {
 	}
 
 	// ── Fsync before rename ───────────────────────────────────────────────
+	if prefix != nil {
+		dst := io.NewOffsetWriter(tmpFile, totalSize-suffix)
+		src := io.NewSectionReader(e.file, prefix.offset, suffix)
+		if _, err := io.CopyN(dst, src, suffix); err != nil {
+			return fmt.Errorf("compact: copy WAL suffix: %w", err)
+		}
+	}
 	if err := validateReplacementMetadata(e.file, tmpFile, e.path); err != nil {
 		return fmt.Errorf("compact: validate replacement: %w", err)
 	}
@@ -4705,9 +4768,14 @@ func (e *Engine) compactFileLocked(prepared []byte) error {
 	}
 	e.walAppliedOffset = stat.Size()
 	e.refreshPending = nil
-	e.dirty = false
-	e.dirtyBytes = 0
-	e.dirtyOps = 0
+	if prefix != nil {
+		e.dirtyBytes -= prefix.bytes
+		e.dirtyOps -= prefix.ops
+	} else {
+		e.dirty = false
+		e.dirtyBytes = 0
+		e.dirtyOps = 0
+	}
 	e.checkpoints++
 
 	if err := syncDatabaseParent(e.path); err != nil {
@@ -6242,7 +6310,7 @@ func (e *Engine) commitTx(ctx context.Context, ops []storage.TxOperation, receip
 	} else if checked {
 		refs = check.refs
 	} else if owned {
-		refs = e.comparePuts(ops, &compare)
+		refs = e.comparePuts(ops, &compare, nil)
 		defer compare.Wait()
 	}
 	var labelNodes map[recordKey]uint64
@@ -6525,7 +6593,13 @@ func (e *Engine) commitTx(ctx context.Context, ops []storage.TxOperation, receip
 	if receipt != nil {
 		receipt.CommitLSN = commitLSN
 	}
-	if check != nil && e.scheduleCheckpointLocked() {
+	// Bulk metadata commits can checkpoint independently of the optional
+	// parallel repeat comparison. A serial batch also has a synced WAL.
+	bulk := owned && len(ops) >= 1024 && ops[0].Type == storage.TxOperationPut
+	if bulk {
+		e.bulkGeneration++
+	}
+	if (check != nil || bulk) && e.scheduleCheckpointLocked() {
 		return nil
 	}
 	return e.maybeCheckpointLocked()
@@ -6920,6 +6994,7 @@ func (e *Engine) Close() error {
 		e.indexProvider = savedProvider
 	}
 
+	e.historyImage.release()
 	// Free all off-heap vector storage. Individual slot deallocation is
 	// unnecessary: Free() releases all mmap'd slabs at once.
 	// Give the users lock back: nobody else has the store open because of

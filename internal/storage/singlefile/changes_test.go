@@ -652,6 +652,30 @@ func TestChangesCaptureStateZeroCopyConcurrentPublishRace(t *testing.T) {
 	}
 }
 
+func TestCheckpointRetainsLiveChangeCapacity(t *testing.T) {
+	e := feedEngine(t)
+	e.mu.Lock()
+	e.state.ChangeRows = allocateChangeColumns(8)
+	e.mu.Unlock()
+	feedWrite(t, e, 2)
+	e.mu.Lock()
+	frozen := captureSnapshot(e, true).ChangeRows
+	live := e.state.ChangeRows
+	e.mu.Unlock()
+	if len(frozen.IDs) != 2 || cap(frozen.IDs) != 2 || cap(live.IDs) != 8 {
+		t.Fatalf("snapshot len/cap %d/%d, writer cap %d", len(frozen.IDs), cap(frozen.IDs), cap(live.IDs))
+	}
+	feedWrite(t, e, 2)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if &live.IDs[0] != &e.state.ChangeRows.IDs[0] || len(e.state.ChangeRows.IDs) != 4 {
+		t.Fatal("writer failed to reuse reserved change rows")
+	}
+	if !reflect.DeepEqual(frozen.IDs, []string{"a", "b"}) {
+		t.Fatalf("snapshot changed after append: %v", frozen.IDs)
+	}
+}
+
 func TestGraphCommitLSNsPaging(t *testing.T) {
 	e := feedEngine(t)
 	start, err := e.LatestCommitLSN()

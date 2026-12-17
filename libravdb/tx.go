@@ -1,6 +1,7 @@
 package libravdb
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -675,7 +676,23 @@ func (tx *transaction) stageUpdate(ctx context.Context, collection, id string, v
 	// validateNotNullConstraints already canonicalized the effective JSON
 	// values. Keep only supplied keys in the delta, so unrelated concurrent
 	// fields survive the commit-time merge.
-	preparedDelta := cloneMetadata(metadata)
+	var preparedDelta map[string]any
+	if len(metadata) != 0 && len(merged) == len(metadata) {
+		// The merge contains every supplied key. Equal sizes mean no
+		// inherited fields can leak into the staged delta. The outer map
+		// is private, but an ordinary merge borrows nested update values.
+		preparedDelta = merged
+		if !replaceMetadata {
+			for k, v := range preparedDelta {
+				switch v.(type) {
+				case map[string]any, []any, []string, []byte:
+					preparedDelta[k] = cloneMetadataValue(v)
+				}
+			}
+		}
+	} else {
+		preparedDelta = cloneMetadata(metadata)
+	}
 	if len(preparedDelta) > 0 {
 		if err := coll.reuseValidatedJSON(preparedDelta, merged, metadata); err != nil {
 			return err
@@ -1375,6 +1392,7 @@ func (db *Database) commitTxWithGraphReceipt(ctx context.Context, ops []txMutati
 		}
 		if bulk {
 			check = native.StartRepeatCheck(combinedOps)
+			defer check.Release()
 		}
 	}
 	preparedDeltas, deltaCollections, err := state.prepareIndexDeltas(ctx, names)
@@ -1998,15 +2016,49 @@ func (s *flatTxCollectionState) apply(ctx context.Context, collection *Collectio
 	return nil
 }
 
-// Large metadata-only update runs have one final row per key. Sort
-// pointers once and build the overlay directly, without a second ID map.
-// Duplicate or mixed operations retain the ordered mutation path.
+// Only numeric sort keys live outside the Go heap. The operation slice
+// keeps the original strings and metadata reachable throughout the merge.
+type metadataOrderKey struct {
+	prefix uint64
+	pos    int
+}
+
+func (c *Collection) orderScratch(count int) []metadataOrderKey {
+	// Bound idle memory to 1 MiB per active collection. Shard views have
+	// transaction lifetimes and cannot retain an arena across commits.
+	if count <= 65536 && c.transactionMu == nil {
+		size := uint64(count) * uint64(unsafe.Sizeof(metadataOrderKey{}))
+		if a := c.metadataOrder; a != nil {
+			a.Reset()
+			if a.Remaining() < size {
+				if a.Free() != nil {
+					return make([]metadataOrderKey, 0, count)
+				}
+				c.metadataOrder = nil
+			}
+		}
+		if c.metadataOrder == nil {
+			a, err := memory.NewArena(size, 64)
+			if err != nil {
+				return make([]metadataOrderKey, 0, count)
+			}
+			c.metadataOrder = a
+		}
+		if keys, err := memory.ArenaSliceUninitialized[metadataOrderKey](c.metadataOrder, count); err == nil {
+			return keys
+		}
+	}
+	return make([]metadataOrderKey, 0, count)
+}
+
+// Large metadata-only update runs have one final row per key. Sort once
+// and build the overlay directly. Mixed or duplicate operations fall back.
 func bulkMetadataUpdates(collection *Collection, name string, ops []txMutation) *flatTxCollectionState {
 	native, ok := collection.storage.(*singlefile.Collection)
 	if !ok || collection.shards != nil || collection.config.IndexType != BTree || collection.config.Dimension != 0 || len(ops) < 1024 {
 		return nil
 	}
-	var run []*txMutation
+	var run []metadataOrderKey
 	for i := range ops {
 		op := &ops[i]
 		if op.collection != name {
@@ -2020,17 +2072,27 @@ func bulkMetadataUpdates(collection *Collection, name string, ops []txMutation) 
 			if count < 1024 {
 				return nil
 			}
-			run = make([]*txMutation, 0, count)
+			run = collection.orderScratch(int(count))
 		}
-		run = append(run, op)
+		var prefix uint64
+		for j := 0; j < min(len(op.id), 8); j++ {
+			prefix |= uint64(op.id[j]) << (56 - 8*j)
+		}
+		run = append(run, metadataOrderKey{prefix, i})
 	}
 	if len(run) == 0 {
 		return nil
 	}
-	slices.SortFunc(run, func(a, b *txMutation) int { return strings.Compare(a.id, b.id) })
+	slices.SortFunc(run, func(a, b metadataOrderKey) int {
+		if a.prefix != b.prefix {
+			return cmp.Compare(a.prefix, b.prefix)
+		}
+		return strings.Compare(ops[a.pos].id, ops[b.pos].id)
+	})
 	rows := make([]index.VectorEntry, len(run))
-	for i, op := range run {
-		if i > 0 && run[i-1].id == op.id {
+	for i, key := range run {
+		op := &ops[key.pos]
+		if i > 0 && rows[i-1].ID == op.id {
 			return nil
 		}
 		rows[i].ID, rows[i].Metadata = op.id, op.metadata
@@ -2039,7 +2101,8 @@ func bulkMetadataUpdates(collection *Collection, name string, ops []txMutation) 
 		return nil
 	}
 	flat := &flatTxCollectionState{bulk: true, entries: make([]flatTxEntry, len(run))}
-	for i, op := range run {
+	for i, key := range run {
+		op := &ops[key.pos]
 		// The only base data needed after merging is existence and the
 		// original CAS version. Ordinals are assigned during preparation.
 		flat.entries[i] = flatTxEntry{id: op.id, base: &rows[i], current: &rows[i], expectedVersion: op.expectedVersion, hasExpectedVersion: op.hasExpectedVersion}

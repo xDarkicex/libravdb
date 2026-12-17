@@ -3352,7 +3352,7 @@ func (c *Collection) conflictRecord(ctx context.Context, id string, lsn uint64) 
 		return Record{}, err
 	}
 	if lsn != 0 {
-		rec, err := c.GetAtLSN(ctx, id, lsn)
+		rec, err := c.borrowAtLSN(ctx, id, lsn)
 		if err != nil || rec == nil {
 			return Record{}, err
 		}
