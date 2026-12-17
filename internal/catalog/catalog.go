@@ -412,7 +412,21 @@ func (c *Catalog) ColumnName(table *TableDef, col *ColumnDef) string {
 	if col.NameLen == 0 || int(col.NameOff)+int(col.NameLen) > len(c.data) {
 		return ""
 	}
-	return string(c.data[int(col.NameOff) : int(col.NameOff)+int(col.NameLen)])
+	// Legacy catalogs encode absolute offsets in 16 bits. Resolve the
+	// correct 64 KiB window by checking the persisted identifier hash.
+	n := int(col.NameLen)
+	for off := int(col.NameOff); off+n <= len(c.data); off += 1 << 16 {
+		name := string(c.data[off : off+n])
+		if HashIdentifier(name) == col.NameHash {
+			return name
+		}
+	}
+	// A previous catalog rebuild may have copied the wrapped bytes while
+	// retaining the correct hash of the physical primary key.
+	if col.NameHash == HashIdentifier("id") && col.Flags&ColFlagPrimaryKey != 0 {
+		return "id"
+	}
+	return string(c.data[int(col.NameOff) : int(col.NameOff)+n])
 }
 
 // ColumnView is a resolved view of a column for introspection.
