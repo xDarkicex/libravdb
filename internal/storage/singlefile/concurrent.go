@@ -330,6 +330,9 @@ func (e *Engine) refreshFromDiskLocked() error {
 	if fileSize == offset {
 		return nil
 	}
+	// A peer may have replaced a collection or changed retained history.
+	// Previous encoded spans no longer prove an append-only prefix.
+	e.state.checkpointIdentity = nil
 	if e.refreshPending == nil {
 		e.refreshPending = make(map[uint64][]walRecord)
 	}

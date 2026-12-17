@@ -160,9 +160,8 @@ func (rows *changeColumns) appendMutations(mutations []changeMutation) {
 }
 
 // snapshot returns a capacity-capped view of the immutable [0:n] prefix of
-// rows. Callers holding e.mu.Lock() assign this view to both e.state.ChangeRows
-// and the captured snapshot so subsequent appends allocate fresh backing arrays
-// without copying retained columns or racing with concurrent snapshot encoding.
+// rows. Only cap the reader. The writer appends beyond n and replaces
+// entire columns on reset, so it can safely reuse the unused capacity.
 func (rows changeColumns) snapshot() changeColumns {
 	n := len(rows.Operations)
 	if n == 0 {
