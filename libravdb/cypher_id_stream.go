@@ -19,6 +19,7 @@ type cypherIDStream struct {
 	top             *bestK[rankedIDRow]
 	scratch         []string
 	seen            int
+	distinctIDs     map[string]struct{}
 }
 
 func qualifiedIDReturn(src []byte, doc *parser.QueryDoc, stmt *parser.SelectStmt) bool {
@@ -50,6 +51,16 @@ func (q *cypherMultiPathQuery) prepareIDReturn() {
 		s.columns = append(s.columns, cypherProjectionName(q.src, q.doc, p))
 	}
 	s.windowed = !q.stmt.Distinct && len(q.stmt.OrderTerms) == 0
+	// A single direct ID in a mandatory fixed chain has no null-extension
+	// or shadowing. Keep the first row per ID before applying SKIP/LIMIT.
+	if q.stmt.Distinct && len(s.aliases) == 1 && len(q.stmt.OrderTerms) == 0 &&
+		len(q.stages) == 1 && len(q.stages[0].paths) == 1 {
+		p := &q.stages[0].paths[0]
+		if q.canFuse(p) && s.aliases[0] == p.vertices[len(p.edges)].alias {
+			s.distinctIDs = make(map[string]struct{})
+			s.windowed = true
+		}
+	}
 	if s.windowed {
 		s.skip = virtualClauseInt(q.doc, q.src, q.stmt.Offset, q.stmt.OffsetExpr, q.params)
 		s.remaining = virtualClauseInt(q.doc, q.src, q.stmt.Limit, q.stmt.LimitExpr, q.params)
@@ -61,12 +72,22 @@ func (q *cypherMultiPathQuery) prepareIDReturn() {
 }
 
 // Called after reserveBinding. Even discarded matches consume work and
-// check cancellation. Keep the full set for DISTINCT and general ordering.
+// check cancellation. Only a direct endpoint ID can stream DISTINCT.
 func (q *cypherMultiPathQuery) streamIDRow(input *virtualSQLRow) error {
 	s := q.idStream
 	if s.top != nil {
 		s.offerIDs(q.binding)
 		return nil
+	}
+	if s.distinctIDs != nil {
+		if s.remaining == 0 {
+			return nil
+		}
+		id := q.binding.vertices[s.aliases[0]].ID
+		if _, seen := s.distinctIDs[id]; seen {
+			return nil
+		}
+		s.distinctIDs[id] = struct{}{}
 	}
 	if s.skip > 0 {
 		s.skip--

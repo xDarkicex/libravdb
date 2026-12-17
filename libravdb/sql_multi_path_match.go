@@ -119,6 +119,10 @@ type cypherMultiPathQuery struct {
 	binding                 cypherMatchBinding
 	rows                    []virtualSQLRow
 	idStream                *cypherIDStream
+	countStar               bool
+	matchCount              int
+	endpointMask            *cypherEndpointMask
+	adjacency               []fusedAdjacency
 	vectorName              string
 	collectionName          string
 	work                    int
@@ -218,6 +222,14 @@ func (db *Database) executeCypherMultiPath(ctx context.Context, src []byte, doc 
 	}
 
 	q.prepareIDReturn()
+	if stmt.ProjectionsCount == 1 && len(q.stages) == 1 && len(q.stages[0].paths) == 1 && q.canFuse(&q.stages[0].paths[0]) && groupedCypherQuery(q.ctx) != nil {
+		ref := doc.Projections[stmt.ProjectionsStart].Expr
+		if ref.Kind == parser.NodeKindAggregateExpr {
+			a := doc.AggregateExprs[ref.ID]
+			q.countStar = a.Func == parser.AggCount && !a.Distinct && a.Expr.Kind == parser.NodeKindUnknown
+		}
+	}
+	q.prepareEndpointMask()
 	if err := q.runPipeline(); err != nil {
 		return nil, err
 	}
@@ -229,7 +241,16 @@ func (q *cypherMultiPathQuery) finishReturn() (*SearchResults, error) {
 	var rows []virtualSQLRow
 	var columns []string
 	var err error
-	if s := q.idStream; s != nil {
+	if q.countStar {
+		// Charge the same final aggregation work as cypherGroupedAggregate.
+		if err := q.chargeWork(q.matchCount); err != nil {
+			return nil, err
+		}
+		ps := doc.Projections[stmt.ProjectionsStart : stmt.ProjectionsStart+1]
+		name := cypherProjectionName(src, doc, ps[0])
+		rows = []virtualSQLRow{{Values: map[string]any{name: int64(q.matchCount)}}}
+		rows, columns, err = db.finishCypherProjection(q.ctx, src, doc, stmt, ps, []string{name}, rows, params, legacy)
+	} else if s := q.idStream; s != nil {
 		rows, columns = s.rows, s.columns
 		if s.top != nil {
 			rows, err = s.finishTop(q.ctx)
@@ -1139,6 +1160,28 @@ func (q *cypherMultiPathQuery) runStage(i int) error {
 
 func (q *cypherMultiPathQuery) finishStage(i int) error {
 	where := q.stages[i].where
+	if m := q.endpointMask; m != nil {
+		node := q.binding.nodes[m.alias]
+		value, ok := m.entries[node]
+		if ok {
+			if err := q.chargeWork(value.work); err != nil {
+				return err
+			}
+		} else {
+			before := q.work
+			pass, err := q.testPredicate(where, q.bindingRow(q.binding))
+			if err != nil {
+				return err
+			}
+			value = endpointDecision{pass, before - q.work}
+			m.entries[node] = value
+		}
+		if !value.pass {
+			q.rejected++
+			return nil
+		}
+		return q.advanceStage(i)
+	}
 	last := i+1 == len(q.stages)
 	if where.Kind != parser.NodeKindUnknown {
 		row := q.bindingRow(q.binding)
@@ -1154,7 +1197,9 @@ func (q *cypherMultiPathQuery) finishStage(i int) error {
 			if match := q.stages[i].match; match != nil {
 				match.matched = true
 			}
-			if q.idStream != nil {
+			if q.countStar {
+				q.matchCount++
+			} else if q.idStream != nil {
 				if err := q.streamIDRow(&row); err != nil {
 					return err
 				}
@@ -1183,6 +1228,10 @@ func (q *cypherMultiPathQuery) advanceStage(i int) error {
 		}
 		if q.onBinding != nil {
 			return q.onBinding(q.binding)
+		}
+		if q.countStar {
+			q.matchCount++
+			return nil
 		}
 		if q.idStream != nil {
 			return q.streamIDRow(nil)
@@ -1276,6 +1325,13 @@ func (q *cypherMultiPathQuery) visitVertex(stageIndex, pathIndex, position int, 
 			trail.start = node
 		}
 		return q.emitNamedPath(stageIndex, pathIndex, used, trail)
+	}
+	if position == 0 && q.canFuse(path) {
+		if q.adjacency == nil && len(path.edges) >= 3 && len(q.records) > 0 {
+			q.adjacency = make([]fusedAdjacency, min(len(q.records), 256))
+		}
+		var ids [maxFusedHops]cypherRelationshipID
+		return q.fusedHops(path, node, &ids, 0)
 	}
 	if position == 0 && trail != nil {
 		trail.start = node
