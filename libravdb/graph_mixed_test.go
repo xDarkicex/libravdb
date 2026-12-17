@@ -70,6 +70,13 @@ func TestGraphMixedScale(t *testing.T) {
 	}
 	bytes[2] = bytes[0] + bytes[1]
 	allocs[2] = allocs[0] + allocs[1]
+	// Preserve the insertion/read pairing before sorting. Emit only after
+	// timing so repeated runs can be pooled without rounding percentiles.
+	if os.Getenv("LIBRA_MIXED_SAMPLES") == "1" {
+		for i := range rounds {
+			fmt.Printf("SAMPLE_NS %d %d\n", times[0][i], times[1][i])
+		}
+	}
 	for op, label := range []string{"insert", "read", "pair"} {
 		s := times[op][:]
 		slices.Sort(s)

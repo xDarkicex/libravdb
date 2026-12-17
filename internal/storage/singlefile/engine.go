@@ -5338,10 +5338,27 @@ func (e *Engine) batchFlusher() {
 	}
 }
 
+// A serial graph writer cannot submit its next operation until this one
+// completes. Avoid a timer round trip when it is alone. The flusher still
+// takes the whole queue, syncs it and only then publishes graph updates.
+func (e *Engine) defaultGroupCommitDelay() time.Duration {
+	waiters := atomic.LoadInt32(&e.batchBuffer.pendingWaiters)
+	if waiters == 1 {
+		e.batchBuffer.mu.Lock()
+		entries := e.batchBuffer.entries
+		graphOnly := len(entries) == 1 && entries[0].graphWork > 0 && entries[0].count() == 0
+		e.batchBuffer.mu.Unlock()
+		if graphOnly {
+			return 0
+		}
+	}
+	return adaptiveGroupCommitWindow(waiters)
+}
+
 func (e *Engine) waitForGroupCommit() {
 	target := e.groupCommitTarget
 	if target <= 0 {
-		delay := adaptiveGroupCommitWindow(atomic.LoadInt32(&e.batchBuffer.pendingWaiters))
+		delay := e.defaultGroupCommitDelay()
 		if delay > 0 {
 			time.Sleep(delay)
 		}
