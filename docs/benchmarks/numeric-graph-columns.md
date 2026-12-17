@@ -8,7 +8,7 @@ The single-file engine maintains up to four contiguous numeric fields for narrow
 
 Updates invalidate old positions. Deletes clear validity. Recovery reconstructs columns from live records. The columns are derived data with no WAL or file format change. Large sparse IDs, missing keys, unrepresentable integers, complex metadata and stale snapshots can fall back to existing readers. Batches copy values under one engine read lock. Trail validity, ordering, projection and work charging are still enforced individually. A rejected lane can avoid fetching a record. Matches still fetch the public ID.
 
-The generated AVX2 kernel compares eight signed 64-bit values, producing greater-than and equality masks. The six comparison operators combine those two masks and intersect them with lane validity. Integer comparisons never subtract or round through float64. Mixed or floating-point batches use existing Cypher scalar semantics. CPUs without AVX2 use portable integer masks. Regenerate with `go generate -run generate_masks ./internal/util/simd`.
+The generated AVX2 kernel compares eight signed 64-bit values, producing greater-than and equality masks. The six comparison operators combine those two masks and intersect them with lane validity. Integer comparisons never subtract or round through float64. Mixed or floating-point batches use existing Cypher scalar semantics. ARM64 uses NEON for signed comparisons and packs the two masks with lane weights and pairwise sums. Other architectures and amd64 CPUs without AVX2 use portable integer masks. Regenerate with `go generate -run generate_masks ./internal/util/simd`.
 
 ## Application measurements
 
@@ -61,3 +61,31 @@ The scalar A, AVX2 A, AVX2 B, scalar B sequence used one Linux binary. Set GODEB
 On native Windows amd64, three 500 ms runs of `go test ./internal/util/simd -run '^$' -bench BenchmarkIntegerMasks -benchmem -benchtime=500ms -count=3` gave median 5.779 ns per scalar block and 1.965 ns per dispatched AVX2 block, both with zero heap allocations. This excludes data gathering and database work.
 
 For long runs use LIBRA_SCALE_LONG=1 with FOUR_HOP_ONLY=1 and -benchtime=10000x. All 20,000 final LibraVDB queries passed the independent trail oracle. FalkorDB returned endpoints reachable only by walks with repeated edges for 10 unfiltered and 8 filtered seeds. Tests also cover 39,366 integer mask patterns, multibatch adjacency, partial tails, repeated edges, mixed types, missing keys, exact integer boundaries, sparse IDs, growth, deletion, snapshot mismatch and widening.
+
+## Apple M2 ARM64 masks (issue #47)
+
+On macOS arm64 with Go 1.25.7, the median time to compare eight integers fell from 8.394 ns on master (`a733e20`) to 2.739 ns with NEON, a 3.06× speedup. The scalar control measured 8.404 and 8.472 ns respectively. All four cases used 0 B/op and 0 allocs/op. These are medians of ten runs per case.
+
+The same 100,000-user, 600,000-edge database served both versions. Each row gives the median of the per-run measurements for the filtered four-hop query, with 10,000 reads per run. Latencies are in µs.
+
+| Series | p50 | p95 | p99 | p99.9 | B/op | allocs/op |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Master, initial 3 runs | 92 | 135 | 307 | 429 | 105505 | 521 |
+| NEON, initial 3 runs | 98 | 155 | 339 | 477 | 105505 | 521 |
+| Master, alternating 6 runs | 98.5 | 158 | 307 | 438.5 | 105510 | 521 |
+| NEON, alternating 6 runs | 98 | 158 | 314 | 454 | 105510 | 521 |
+
+The comparisons above held memory at v1.2.9. After upgrading to v1.3.0, three additional NEON runs on the same fixture yielded median p50/p95/p99/p99.9 of 93/147/317/445 µs, 105505 B/op and 521 allocs/op. This was a separate verification run.
+
+The initial series ran master first. To check for order effects, we then reopened the fixture in a fresh process for every run and repeated master, NEON, NEON, master three times. Median and p95 were nearly identical in that series. NEON had slightly higher p99 and p99.9, with overlapping run ranges (p99.9 was 388–529 µs on master and 415–479 µs on NEON). The kernel gain supports enabling NEON on ARM64. These runs show no clear whole-query speedup.
+
+Both builds passed the independent trail oracle for 10,000 filtered and 10,000 unfiltered queries each. A temporary test overlay hashed the newline-delimited filtered IDs in return order across all seeds. Both SHA-256 digests were `6bf4ee9dbca455e896da975399ad26cffe02ac01d6d1d48ca40ac2f9b33f8f81`.
+
+To repeat the measurements, set the fixture directory once and reuse it across builds. Run the oracle separately from timing.
+
+```sh
+export LIBRA_SCALE_DIR="$(mktemp -d)" LIBRA_SCALE_N=100000 FOUR_HOP_ONLY=1 LIBRA_SCALE_LONG=1
+go test ./internal/util/simd -run TestIntegerMasks -bench BenchmarkIntegerMasks -benchmem -count=10
+go test ./libravdb -run '^$' -bench '^BenchmarkGraphScale$/h4_filtertrue' -benchtime=10000x -benchmem -count=3
+go test ./libravdb -run '^TestGraphScaleSeeds$' -count=1
+```

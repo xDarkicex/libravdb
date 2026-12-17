@@ -47,3 +47,12 @@ func TestIntegerMasks(t *testing.T) {
 		}
 	}
 }
+
+func TestIntegerMasksMixedExtremes(t *testing.T) {
+	const limit = 1<<53 + 1
+	data := [8]int64{math.MaxInt64, math.MinInt64, limit, limit - 1, limit + 1, -1, limit, math.MaxInt64}
+	gt, eq := CompareInt64(&data, limit)
+	if gt != 0b10010001 || eq != 0b01000100 {
+		t.Fatalf("got gt=%08b eq=%08b, want gt=10010001 eq=01000100", gt, eq)
+	}
+}
