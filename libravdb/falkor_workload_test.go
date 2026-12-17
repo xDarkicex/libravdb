@@ -4,10 +4,13 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/xDarkicex/libravdb/internal/storage"
 )
 
 var expansionClock = func() int64 { return time.Now().UnixNano() }
@@ -240,6 +243,162 @@ func TestFusedReference(t *testing.T) {
 			if got, want := query(sql), query(strings.Replace(sql, "()", "(z)", 1)); got != want {
 				t.Fatalf("snapshot=%d %s got %.150s want %.150s", snapshot, sql, got, want)
 			}
+		}
+	}
+}
+
+func TestPreparedAnchorNumericParity(t *testing.T) {
+	for _, mode := range []string{"integer", "float", "fallback"} {
+		t.Run(mode, func(t *testing.T) { checkAnchorNumericParity(t, mode) })
+	}
+}
+
+func checkAnchorNumericParity(t *testing.T, mode string) {
+	db := expansionDB(t)
+	ctx := t.Context()
+	col, err := db.GetCollection("User")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Neighbouring integers above 2^53 compare equal after rounding to float64.
+	values := []any{int64(1 << 53), int64(1<<53 + 1)}
+	if mode != "integer" {
+		values = append(values, float64(18.25))
+	}
+	if mode == "fallback" {
+		values = append(values, "18")
+	}
+	for i, v := range values {
+		if err := col.Update(ctx, fmt.Sprintf("u%d", i), nil, map[string]any{"age": v}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Force multiple mask windows and a partial last window. Reusing the
+	// self-loop on the last hop must still be rejected before consuming a bit.
+	if _, err := db.Query(ctx, "INSERT INTO GRAPH_EDGES VALUES ('u0','Friend','u0'),('u0','Friend','u7'),('u0','Friend','u8'),('u0','Friend','u9')"); err != nil {
+		t.Fatal(err)
+	}
+	for _, predicate := range []string{"age = 9007199254740993", "age <> 18", "age < 18.25", "age <= 18", "age > 9007199254740992", "age >= 18", "age > 9999999999999999", "absent >= 1", "AGE >= 18"} {
+		for _, projection := range []string{"DISTINCT n.id AS target LIMIT 100", "DISTINCT n.id SKIP 3 LIMIT 7", "count(*) AS total"} {
+			sql := "MATCH (s:User {id:'u0'})-->()-->()-->()-->(n:User) WHERE n." + predicate + " RETURN " + projection
+			got, err := db.Query(ctx, sql)
+			if err != nil {
+				t.Fatalf("%s: %v", sql, err)
+			}
+			// Bind one intermediate to force independent evaluation and projection.
+			want, err := db.Query(ctx, strings.Replace(sql, "()", "(z)", 1))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Total != want.Total || !reflect.DeepEqual(got.Columns, want.Columns) || !reflect.DeepEqual(got.ColumnTypes, want.ColumnTypes) || !reflect.DeepEqual(got.Results, want.Results) {
+				t.Fatalf("%s: live %d, general %d", sql, got.Total, want.Total)
+			}
+		}
+	}
+}
+
+func TestFusedRowBoundInvalidation(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "numeric.lvdb")
+	open := func() *Database {
+		db, err := Open(WithStoragePath(path), WithDurability(DurabilitySynchronous))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return db
+	}
+	check := func(db *Database, want bool) uint64 {
+		lsn, err := db.LatestCommitLSN(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reader := db.storage.(interface{ NarrowNumericGraphRows(string, uint64) bool })
+		if reader.NarrowNumericGraphRows("User", lsn) != want {
+			t.Fatalf("unexpected row bound at %d, wanted %v", lsn, want)
+		}
+		return lsn
+	}
+	db := open()
+	if _, err := db.Query(ctx, "CREATE GRAPH TABLE User (id TEXT PRIMARY KEY, age INT)"); err != nil {
+		t.Fatal(err)
+	}
+	c, err := db.GetCollection("User")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = c.Insert(ctx, "x", nil, map[string]any{"age": int64(12)}); err != nil {
+		t.Fatal(err)
+	}
+	check(db, true)
+	if err = db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db = open()
+	old := check(db, true)
+	_, node, _, found := db.storage.(graphPointReader).CurrentGraphRecord("User", "x", 0, old)
+	if !found || node == 0 {
+		t.Fatal("missing recovered node")
+	}
+	var batch storage.GraphNumbers
+	batch.Nodes[0] = node
+	columns := db.storage.(storage.GraphNumberReader)
+	columns.ReadGraphNumbers("User", "age", old, &batch, 1)
+	if batch.Valid != 1 || batch.Floats != 0 || batch.Values[0] != 12 || batch.IDs[0] != "x" {
+		t.Fatal("missing recovered integer", batch)
+	}
+	c, err = db.GetCollection("User")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = c.Update(ctx, "x", nil, map[string]any{"age": int64(13), "extra": strings.Repeat("x", 512)}); err != nil {
+		t.Fatal(err)
+	}
+	current := check(db, false)
+	columns.ReadGraphNumbers("User", "age", current, &batch, 1)
+	if batch.Valid != 0 {
+		t.Fatal("stale column after widening")
+	}
+	if db.storage.(interface{ NarrowNumericGraphRows(string, uint64) bool }).NarrowNumericGraphRows("User", old) {
+		t.Fatal("stale row bound")
+	}
+	if err = db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db = open()
+	defer db.Close()
+	check(db, false)
+}
+
+func TestFusedExactLimitBudget(t *testing.T) {
+	db := expansionDB(t)
+	ctx := t.Context()
+	lsn, err := db.LatestCommitLSN(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, where := range []string{"", " WHERE n.age >= 18"} {
+		sql := "MATCH (s:User {id:'u0'})-->()-->()-->()-->(n:User)" + where + " RETURN DISTINCT n.id LIMIT 1"
+		boundary := func(scan bool) int {
+			return sort.Search(10000, func(n int) bool {
+				db.config.cypherMultiPathWork = n + 1
+				var r *SearchResults
+				var err error
+				if scan {
+					r, err = db.QueryAtLSN(ctx, lsn, sql, nil, nil)
+				} else {
+					r, err = db.Query(ctx, sql)
+				}
+				if errors.Is(err, ErrCypherMultiPathWorkBudget) && r == nil {
+					return false
+				}
+				if err != nil || r == nil {
+					t.Fatal(n, err)
+				}
+				return true
+			})
+		}
+		if want, got := boundary(true), boundary(false); want != got || want == 10000 {
+			t.Fatalf("%s scan %d, live %d", where, want, got)
 		}
 	}
 }

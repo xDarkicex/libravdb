@@ -2,10 +2,15 @@ package libravdb
 
 import (
 	"errors"
+	"math"
+	"strings"
 
+	"github.com/xDarkicex/lexer"
 	"github.com/xDarkicex/lexer/parser"
+	"github.com/xDarkicex/libravdb/internal/graph"
 	"github.com/xDarkicex/libravdb/internal/storage"
 	"github.com/xDarkicex/libravdb/internal/util"
+	"github.com/xDarkicex/libravdb/internal/util/simd"
 )
 
 type graphPointReader interface {
@@ -13,11 +18,33 @@ type graphPointReader interface {
 }
 
 type anchoredGraphRead struct {
-	reader   graphPointReader
-	snapshot uint64
-	count    uint64
-	node     uint64
-	anchor   storage.TemporalRecord
+	numbers           storage.GraphNumberReader
+	lanes             storage.GraphNumbers
+	filterKey         string
+	filterLiteral     any
+	filterOp          lexer.Kind
+	narrow, estimated bool
+	reader            graphPointReader
+	snapshot          uint64
+	count             uint64
+	node              uint64
+	anchor            storage.TemporalRecord
+}
+
+// Only prepare ordinary qualified metadata comparisons. A failed literal
+// parse must still be reported lazily, only when the endpoint is visited.
+func (q *cypherMultiPathQuery) prepareAnchorFilter(key string, expr parser.BinaryExpr) {
+	if groupedCypherQuery(q.ctx) == nil || key == "" || strings.ContainsAny(key, "$@[") ||
+		strings.EqualFold(key, "null") || strings.EqualFold(key, "true") || strings.EqualFold(key, "false") {
+		return
+	}
+	value, ok, err := q.db.virtualExprValue(q.ctx, q.src, q.doc, expr.Right, virtualSQLRow{}, q.params, q.legacy)
+	if err != nil || !ok || value == nil {
+		return
+	}
+	a := q.lookup
+	a.filterKey, a.filterOp, a.filterLiteral = key, lexer.Kind(expr.Operator), value
+	a.numbers, _ = a.reader.(storage.GraphNumberReader)
 }
 
 var errRetryGraphScan = errors.New("graph point read no longer current")
@@ -71,7 +98,7 @@ func (q *cypherMultiPathQuery) anchorLookup(c *Collection, epoch *EpochTx) *anch
 	if !ok {
 		return nil
 	}
-	return &anchoredGraphRead{reader, snapshot, count, node, rec}
+	return &anchoredGraphRead{reader: reader, snapshot: snapshot, count: count, node: node, anchor: rec}
 }
 
 func (q *cypherMultiPathQuery) graphReadSize() int {
@@ -132,11 +159,63 @@ func (q *cypherMultiPathQuery) noteRecordWidth(node uint64, r Record) {
 	}
 }
 
+// Read ahead without committing any traversal decisions. Unknown lanes
+// (including invalidated snapshots) use the ordinary point reader.
+func (q *cypherMultiPathQuery) numericMask(views []graph.EdgeView) (valid, pass uint8) {
+	a := q.lookup
+	for i, v := range views {
+		a.lanes.Nodes[i] = v.Edge.Target
+	}
+	a.numbers.ReadGraphNumbers(q.collectionName, a.filterKey, a.snapshot, &a.lanes, len(views))
+	b := &a.lanes
+	valid = b.Valid
+	if valid == 0 {
+		return
+	}
+	if limit, ok := cypherInteger(a.filterLiteral); ok && b.Floats == 0 {
+		gt, eq := simd.CompareInt64(&b.Values, limit)
+		switch a.filterOp {
+		case lexer.KindGreaterThan:
+			pass = gt
+		case lexer.KindGreaterEqual:
+			pass = gt | eq
+		case lexer.KindLessThan:
+			pass = ^(gt | eq)
+		case lexer.KindLessEqual:
+			pass = ^gt
+		case lexer.KindEquals:
+			pass = eq
+		case lexer.KindNotEqual:
+			pass = ^eq
+		default:
+			return 0, 0
+		}
+		return valid, pass & valid
+	}
+	for i, x := range b.Values[:len(views)] {
+		bit := uint8(1) << i
+		if valid&bit == 0 {
+			continue
+		}
+		var value any = x
+		if b.Floats&bit != 0 {
+			value = math.Float64frombits(uint64(x))
+		}
+		match, err := (cypherValueEvaluator{}).compareOrAddValues(a.filterOp, value, a.filterLiteral)
+		if err != nil {
+			valid &^= bit
+		} else if match == true {
+			pass |= bit
+		}
+	}
+	return
+}
+
 // prepareEndpointMask has ruled out correlated endpoints, non-table labels,
 // aliases shared with the start, and predicates other than a single terminal
 // comparison. The point reader validates table membership under its lock.
 // Keep a terminal binding only for the duration of the projection.
-func (q *cypherMultiPathQuery) consumeAnchorEndpoint(alias string, node uint64) error {
+func (q *cypherMultiPathQuery) consumeAnchorEndpoint(alias string, node uint64, known, pass bool, id string) error {
 	if err := q.charge(); err != nil {
 		return err
 	}
@@ -144,16 +223,38 @@ func (q *cypherMultiPathQuery) consumeAnchorEndpoint(alias string, node uint64) 
 		return nil
 	}
 	a := q.lookup
-	tr, _, _, ok := a.reader.CurrentGraphRecord(q.collectionName, "", node, a.snapshot)
-	if !ok {
-		return errRetryGraphScan
+	where := q.stages[0].where
+	if known {
+		if !pass {
+			q.rejected++
+			return nil
+		}
+		where = parser.NodeRef{}
 	}
-	r := Record{ID: tr.ID, Metadata: tr.Metadata, Vector: tr.Vector, Ordinal: tr.Ordinal, Version: tr.Version}
+	r := Record{ID: id}
+	if id == "" || where.Kind != parser.NodeKindUnknown {
+		tr, _, _, ok := a.reader.CurrentGraphRecord(q.collectionName, "", node, a.snapshot)
+		if !ok {
+			return errRetryGraphScan
+		}
+		r = Record{ID: tr.ID, Metadata: tr.Metadata, Vector: tr.Vector, Ordinal: tr.Ordinal, Version: tr.Version}
+	}
+	if where.Kind != parser.NodeKindUnknown && a.filterLiteral != nil {
+		if value := r.Metadata[a.filterKey]; value != nil {
+			if _, numeric := cypherNumber(value); numeric {
+				pass, err := (cypherValueEvaluator{}).compareOrAddValues(a.filterOp, value, a.filterLiteral)
+				if err != nil || pass != true {
+					q.rejected++
+					return err
+				}
+				where = parser.NodeRef{}
+			}
+		}
+	}
 	q.binding.nodes[alias] = node
 	q.binding.vertices[alias] = r
 	defer delete(q.binding.nodes, alias)
 	defer delete(q.binding.vertices, alias)
-	where := q.stages[0].where
 	if where.Kind != parser.NodeKindUnknown {
 		expr := q.doc.BinaryExprs[where.ID]
 		id := q.doc.Identifiers[expr.Left.ID]

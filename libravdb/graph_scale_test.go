@@ -85,6 +85,11 @@ func scaleDB(t testing.TB, n int) *Database {
 // Any 100 distinct valid endpoints are legal without ORDER BY.
 func checkScale(t testing.TB, r *SearchResults, n, seed, h int, filter bool) {
 	t.Helper()
+	checkScaleEdges(t, r, n, seed, h, filter, nil, 100)
+}
+
+func checkScaleEdges(t testing.TB, r *SearchResults, n, seed, h int, filter bool, added map[int]bool, limit int) {
+	t.Helper()
 	if h == 0 {
 		if len(r.Results) != 1 || r.Results[0].ID != fmt.Sprintf("u%d", seed) {
 			t.Fatal("point read mismatch")
@@ -101,8 +106,12 @@ func checkScale(t testing.TB, r *SearchResults, n, seed, h int, filter bool) {
 			}
 			return
 		}
+		degree := 6
+		if added[v] {
+			degree++
+		}
 	next:
-		for j := 1; j <= 6; j++ {
+		for j := 1; j <= degree; j++ {
 			w := (7*v + j) % n
 			e := [2]int{v, w}
 			for _, prior := range path[:d] {
@@ -115,8 +124,8 @@ func checkScale(t testing.TB, r *SearchResults, n, seed, h int, filter bool) {
 		}
 	}
 	visit(seed, 0)
-	if len(r.Results) != min(100, len(want)) {
-		t.Fatalf("n=%d seed=%d h=%d filter=%t got %d want %d", n, seed, h, filter, len(r.Results), min(100, len(want)))
+	if len(r.Results) != min(limit, len(want)) {
+		t.Fatalf("n=%d seed=%d h=%d filter=%t got %d want %d", n, seed, h, filter, len(r.Results), min(limit, len(want)))
 	}
 	for _, x := range r.Results {
 		id := fmt.Sprint(x.Metadata["id"])
@@ -138,7 +147,14 @@ func TestGraphScaleSeeds(t *testing.T) {
 	if n == 100000 {
 		iterations = 30
 	}
-	for h := 0; h <= 4; h++ {
+	first := 0
+	if os.Getenv("FOUR_HOP_ONLY") == "1" {
+		first, iterations = 4, 1000
+		if os.Getenv("LIBRA_SCALE_LONG") == "1" {
+			iterations = 10000
+		}
+	}
+	for h := first; h <= 4; h++ {
 		for _, filter := range []bool{false, true} {
 			if h == 0 && filter {
 				continue
@@ -188,6 +204,9 @@ func BenchmarkGraphScale(b *testing.B) {
 				}
 				b.StopTimer()
 				sort.Slice(samples, func(i, j int) bool { return samples[i] < samples[j] })
+				if b.N >= 1000 {
+					b.ReportMetric(float64(samples[(b.N*999-1)/1000])/1000, "p99.9-us")
+				}
 				for _, p := range []int{50, 95, 99} {
 					b.ReportMetric(float64(samples[(b.N*p-1)/100])/1000, fmt.Sprintf("p%d-us", p))
 				}

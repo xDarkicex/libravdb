@@ -252,8 +252,39 @@ type persistedState struct {
 	UndirectedEdgeKinds    map[string]bool                 `json:"undirected_edge_kinds,omitempty"`
 }
 
+// Keep write-side work bounded, even for large or nested documents.
+func (c *persistedCollection) observeGraphRow(vector []float32, metadata map[string]any) {
+	if c.complexGraphRows {
+		return
+	}
+	if len(vector) > 11 || len(metadata) > 4 {
+		c.complexGraphRows = true
+		return
+	}
+	for _, value := range metadata {
+		switch value.(type) {
+		case int, int32, int64, uint32, uint64, float32, float64:
+		default:
+			c.complexGraphRows = true
+			return
+		}
+	}
+	c.complexGraphRows = 80+4*len(vector)+util.EstimateMetadataSize(metadata) > 128
+}
+
+func (e *Engine) NarrowNumericGraphRows(collection string, snapshot uint64) bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	c := e.state.Collections[collection]
+	return c != nil && !c.Deleted && !c.complexGraphRows && len(e.commitCatalog) > 0 && e.commitCatalog[len(e.commitCatalog)-1].LSN == snapshot
+}
+
 type persistedCollection struct {
-	Records map[string]*recordValue `json:"records"`
+	// Monotone until reopen. Never serialized or used to decide visibility.
+	complexGraphRows bool
+	graphColumns     map[string]*graphColumn
+	graphIDs         graphOrdinals
+	Records          map[string]*recordValue `json:"records"`
 	// HistoricalVersions stores retained record snapshots keyed by record ID.
 	// Versions are appended in LSN order; the most recent version with
 	// endLSN == 0 is the live one (mirrored in Records). Older versions are
@@ -1320,6 +1351,10 @@ func (e *Engine) rebuildReverseDirectoryFromRecords() error {
 		for id, rec := range col.Records {
 			if rec == nil || rec.GraphNodeID == 0 {
 				continue
+			}
+			if !rec.Deleted {
+				col.observeGraphRow(rec.Vector, rec.Metadata)
+				col.indexNumbers(rec.GraphNodeID, rec.Ordinal, rec.Metadata)
 			}
 			// Skip records with no ordinal (e.g. zero-GraphNodeID entries
 			// that were never fully committed).
@@ -2704,6 +2739,7 @@ func (c *persistedCollection) freeVectorSlot(ordinal uint32) {
 }
 
 func (c *persistedCollection) freeVectorSFLs() {
+	c.freeGraphColumns()
 	for _, sfl := range c.vectorSFLs {
 		if sfl != nil {
 			_ = sfl.Free()
@@ -2797,6 +2833,9 @@ func (e *Engine) applyRecordPutFields(collectionName, id string, ordinal uint32,
 	}
 	current.Vector = owned
 	current.Metadata = metadata
+	collection.invalidateNumber(current.GraphNodeID)
+	collection.observeGraphRow(vector, metadata)
+	collection.indexNumbers(graphNodeID, current.Ordinal, metadata)
 	current.GraphNodeID = graphNodeID
 	current.UpdatedLSN = lsn
 	collection.UpdatedLSN = lsn
@@ -3161,6 +3200,7 @@ func (e *Engine) applyRecordDelete(collectionName, id string, lsn uint64) {
 	}
 	collection.archive(id, archived)
 	current.Deleted = true
+	collection.invalidateNumber(current.GraphNodeID)
 	current.UpdatedLSN = lsn
 	// Clear live vector reference but retain slot for historical reads.
 	current.Vector = nil
@@ -4084,14 +4124,15 @@ func captureSnapshot(e *Engine, immutable bool) *persistedState {
 	}
 	for name, coll := range e.state.Collections {
 		c := &persistedCollection{
-			ID:          coll.ID,
-			Config:      coll.Config,
-			CreatedLSN:  coll.CreatedLSN,
-			UpdatedLSN:  coll.UpdatedLSN,
-			LiveCount:   coll.LiveCount,
-			NextOrdinal: coll.NextOrdinal,
-			Deleted:     coll.Deleted,
-			Records:     make(map[string]*recordValue, len(coll.Records)),
+			complexGraphRows: coll.complexGraphRows,
+			ID:               coll.ID,
+			Config:           coll.Config,
+			CreatedLSN:       coll.CreatedLSN,
+			UpdatedLSN:       coll.UpdatedLSN,
+			LiveCount:        coll.LiveCount,
+			NextOrdinal:      coll.NextOrdinal,
+			Deleted:          coll.Deleted,
+			Records:          make(map[string]*recordValue, len(coll.Records)),
 		}
 		c.Config.CostModelStats = bytes.Clone(coll.Config.CostModelStats)
 		records := make([]recordValue, len(coll.Records))

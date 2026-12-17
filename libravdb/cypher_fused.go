@@ -6,6 +6,7 @@ import (
 	"github.com/xDarkicex/lexer"
 	"github.com/xDarkicex/lexer/parser"
 	"github.com/xDarkicex/libravdb/internal/graph"
+	"github.com/xDarkicex/libravdb/internal/storage"
 )
 
 // Keep the exact DFS visitation order, including work charges. A short
@@ -33,8 +34,43 @@ func (q *cypherMultiPathQuery) fusedHops(p *cypherMultiPathPlan, node uint64, tr
 	if err != nil {
 		return err
 	}
+	return q.expandFused(p, node, trail, depth, views)
+}
+
+func (q *cypherMultiPathQuery) expandFused(p *cypherMultiPathPlan, node uint64, trail *[maxFusedHops]cypherRelationshipID, depth int, views []graph.EdgeView) error {
+	var batch graph.InlineBatch
+	batched := false
+	// Prefer cached sparse expansion for small, convergent graphs. On large
+	// frontiers batch the preceding level too, without reordering siblings.
+	lastPair := depth+2 == len(p.edges)
+	if q.lookup != nil && len(q.endpoints) != 0 && len(views) > 1 &&
+		(lastPair || (depth+3 == len(p.edges) && len(views) >= 4 && q.graphReadSize() > len(q.adjacency))) {
+		var err error
+		batched, err = q.txn.TryInlineBatch(views, &batch)
+		if err != nil {
+			return err
+		}
+		// A completed unordered DISTINCT stream cannot produce another row.
+		// Bound the remaining two hops by counting even invalid trails. Each
+		// edge and vertex costs one unit, plus at most two for a terminal
+		// binding (64 bytes and at most two 128-byte vertices). If this
+		// overestimate ever matters, replay exactly at the pinned snapshot.
+		if lastPair && batched && q.lookup.narrow && q.idStream.remaining == 0 {
+			units := 2 * len(views)
+			for _, n := range batch.Counts[:len(views)] {
+				units += 4 * int(n)
+			}
+			q.lookup.estimated = true
+			return q.chargeWork(units)
+		}
+	}
 	band := p.edges[depth].traversal
-	for _, v := range views {
+	var valid, pass uint8
+	gather := depth+1 == len(p.edges) && q.lookup != nil && q.lookup.numbers != nil && len(q.endpoints) > 0
+	for i, v := range views {
+		if gather && i&7 == 0 {
+			valid, pass = q.numericMask(views[i:min(i+8, len(views))])
+		}
 		if err := q.charge(); err != nil {
 			return err
 		}
@@ -52,7 +88,12 @@ func (q *cypherMultiPathQuery) fusedHops(p *cypherMultiPathPlan, node uint64, tr
 		}
 		if depth+1 == len(p.edges) {
 			// No later path in this clause can observe the used relationships.
-			if err := q.fusedEndpoint(p, target); err != nil {
+			bit := uint8(1) << (i & 7)
+			var id string
+			if gather && q.lookup.narrow {
+				id = q.lookup.lanes.IDs[i&7]
+			}
+			if err := q.fusedEndpoint(p, target, valid&bit != 0, pass&bit != 0, id); err != nil {
 				return err
 			}
 			continue
@@ -60,12 +101,36 @@ func (q *cypherMultiPathQuery) fusedHops(p *cypherMultiPathPlan, node uint64, tr
 		if err := q.charge(); err != nil {
 			return err
 		}
-		if _, ok, err := q.graphRecord(target); err != nil {
+		if q.lookup != nil && len(q.endpoints) > 0 {
+			// Anonymous vertices require membership only. A tagged hit cannot
+			// merge trails or change their multiplicity.
+			if target == 0 {
+				continue
+			}
+			a := q.lookup
+			slot := &q.endpoints[target%uint64(len(q.endpoints))]
+			if slot.Member != target {
+				if _, _, _, ok := a.reader.CurrentGraphRecord(q.collectionName, "", target, a.snapshot); !ok {
+					return errRetryGraphScan
+				}
+				slot.Member = target
+			}
+		} else if _, ok, err := q.graphRecord(target); err != nil {
 			return err
 		} else if !ok {
 			continue
 		}
 		trail[depth] = id
+		if batched {
+			var next [graph.EdgePageInlineCapacity]graph.EdgeView
+			for j := range batch.Counts[i] {
+				next[j].Edge = batch.Rows[i][j]
+			}
+			if err := q.expandFused(p, target, trail, depth+1, next[:batch.Counts[i]]); err != nil {
+				return err
+			}
+			continue
+		}
 		if err := q.fusedHops(p, target, trail, depth+1); err != nil {
 			return err
 		}
@@ -77,38 +142,32 @@ func (q *cypherMultiPathQuery) fusedHops(p *cypherMultiPathPlan, node uint64, tr
 // never be merged by vertex: its used relationships constrain future hops.
 // Compact IDs use direct addressing; sparse IDs use bounded tagged slots.
 // Replaying a hit preserves both work limits and COUNT multiplicity.
-type endpointDecision struct {
-	node              uint64
-	work              int
-	counted, rejected bool
-}
-
-func (q *cypherMultiPathQuery) fusedEndpoint(p *cypherMultiPathPlan, node uint64) error {
+func (q *cypherMultiPathQuery) fusedEndpoint(p *cypherMultiPathPlan, node uint64, known, pass bool, id string) error {
 	if len(q.endpoints) == 0 {
 		return q.visitVertex(0, 0, len(p.edges), node, nil, nil)
 	}
 	slot := &q.endpoints[node%uint64(len(q.endpoints))]
-	if slot.node == node && slot.work > 0 && slot.work <= q.work {
-		if err := q.chargeWork(slot.work); err != nil {
+	if slot.Node == node && slot.Work > 0 && slot.Work <= q.work {
+		if err := q.chargeWork(slot.Work); err != nil {
 			return err
 		}
-		if slot.counted {
+		if slot.Counted {
 			q.matchCount++
 		}
-		if slot.rejected {
+		if slot.Rejected {
 			q.rejected++
 		}
 		return nil
 	}
 	before, count, rejected := q.work, q.matchCount, q.rejected
 	if q.lookup != nil {
-		if err := q.consumeAnchorEndpoint(p.vertices[len(p.edges)].alias, node); err != nil {
+		if err := q.consumeAnchorEndpoint(p.vertices[len(p.edges)].alias, node, known, pass, id); err != nil {
 			return err
 		}
 	} else if err := q.visitVertex(0, 0, len(p.edges), node, nil, nil); err != nil {
 		return err
 	}
-	*slot = endpointDecision{node, before - q.work, count != q.matchCount, rejected != q.rejected}
+	*slot = graph.EndpointDecision{Member: slot.Member, Node: node, Work: before - q.work, Counted: count != q.matchCount, Rejected: rejected != q.rejected}
 	return nil
 }
 
@@ -132,6 +191,7 @@ func (q *cypherMultiPathQuery) prepareEndpointMask() {
 			return
 		}
 	}
+	numeric := true
 	if s.where.Kind != parser.NodeKindUnknown {
 		if s.where.Kind != parser.NodeKindBinaryExpr {
 			return
@@ -149,8 +209,21 @@ func (q *cypherMultiPathQuery) prepareEndpointMask() {
 		if sourceSpan(q.src, id.QualStart, id.QualEnd) != v.alias {
 			return
 		}
+		key := sourceSpan(q.src, id.Start, id.End)
+		numeric = key != "id" && key != q.vectorName
+		if numeric && q.lookup != nil {
+			q.prepareAnchorFilter(key, expr)
+		}
 	}
-	q.endpoints = make([]endpointDecision, min(q.graphReadSize(), 512))
+	if a := q.lookup; numeric && a != nil && q.idStream != nil && q.idStream.distinctIDs != nil && q.idStream.top == nil && q.idStream.remaining > 0 {
+		if r, ok := a.reader.(interface{ NarrowNumericGraphRows(string, uint64) bool }); ok {
+			a.narrow = r.NarrowNumericGraphRows(q.collectionName, a.snapshot)
+			if a.narrow && s.where.Kind == parser.NodeKindUnknown {
+				a.numbers, _ = a.reader.(storage.GraphNumberReader)
+			}
+		}
+	}
+	q.endpoints, q.decisionLease = q.txn.LeaseDecisions(min(q.graphReadSize(), 512))
 }
 
 // A bounded, query-local cache shares adjacency reads across starts and

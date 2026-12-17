@@ -122,7 +122,8 @@ type cypherMultiPathQuery struct {
 	idStream                *cypherIDStream
 	countStar               bool
 	matchCount              int
-	endpoints               []endpointDecision
+	endpoints               []graph.EndpointDecision
+	decisionLease           *graph.FrontierBuf
 	adjacency               []fusedAdjacency
 	vectorName              string
 	collectionName          string
@@ -234,9 +235,13 @@ func (db *Database) executeCypherMultiPath(ctx context.Context, src []byte, doc 
 		}
 	}
 	q.prepareEndpointMask()
+	if q.decisionLease != nil {
+		defer q.txn.ReleaseDecisions(q.decisionLease)
+	}
 	if err := q.runPipeline(); err != nil {
-		if err == errRetryGraphScan && q.lookup != nil {
-			// An intervening commit invalidated the live reverse index.
+		if q.lookup != nil && (err == errRetryGraphScan || (err == ErrCypherMultiPathWorkBudget && q.lookup.estimated)) {
+			// A commit invalidated the live index or a conservative charge
+			// might have exceeded the exact cost of the unobserved suffix.
 			// Reuse the pinned epoch. A borrowed epoch always takes the scan.
 			q.edgeVisits, q.rejected = 0, 0
 			return db.executeCypherMultiPath(epoch.Context(ctx), src, doc, params, legacy)
@@ -261,6 +266,13 @@ func (q *cypherMultiPathQuery) finishReturn() (*SearchResults, error) {
 		rows = []virtualSQLRow{{Values: map[string]any{name: int64(q.matchCount)}}}
 		rows, columns, err = db.finishCypherProjection(q.ctx, src, doc, stmt, ps, []string{name}, rows, params, legacy)
 	} else if s := q.idStream; s != nil {
+		if s.direct != nil {
+			out := &SearchResults{Columns: s.columns, ColumnTypes: virtualProjectionTypes(db, doc, src, stmt, s.columns), Total: len(s.direct), Results: make([]*SearchResult, len(s.direct))}
+			for i := range s.direct {
+				out.Results[i] = &s.direct[i]
+			}
+			return out, nil
+		}
 		rows, columns = s.rows, s.columns
 		if s.top != nil {
 			rows, err = s.finishTop(q.ctx)
