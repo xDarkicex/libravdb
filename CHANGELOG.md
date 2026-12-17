@@ -2,6 +2,18 @@
 
 All releases follow [Go module versioning](https://go.dev/doc/modules/version-numbers). The Go module path is `github.com/xDarkicex/libravdb` (major version 1). Human release numbers are mapped to Go module versions below.
 
+## 1.6.49 - 2026-12-16
+
+### Benchmark reporting ([#48](https://github.com/xDarkicex/libravdb/pull/48))
+
+- Add a single-client benchmark harness for Windows, Linux, and macOS that reports throughput, latency percentiles, and system metrics across 13 workloads.
+- Use the Windows performance counter for precise timing and publish [native Windows 11 results](benchmark/windows/runs/20261217T073102Z_windows-amd64_fec77822.md) with 1,000 samples per workload at scale 1,000.
+
+### ARM64 graph predicates ([#49](https://github.com/xDarkicex/libravdb/pull/49))
+
+- Accelerate signed integer comparisons with NEON on ARM64. Apple M2 measurements showed 3.06× faster mask generation with no clear improvement in whole-query latency.
+- Update `github.com/xDarkicex/memory` to v1.3.0 for portable spin helpers on RISC-V.
+
 ## 1.6.48 - 2026-12-16
 
 ### Metadata and checkpoints ([#45](https://github.com/xDarkicex/libravdb/pull/45))

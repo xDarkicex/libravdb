@@ -1,5 +1,7 @@
 # Cross-platform benchmark reports
 
+[Native Windows 11 results](windows/runs/20261217T073102Z_windows-amd64_fec77822.md) cover all 13 workloads at scale 1,000 with 1,000 samples each.
+
 From the repository root, with Go 1.25.7 and the project's dependencies installed:
 
 ```sh
