@@ -70,7 +70,11 @@ func TestAnchorInvalidationAndOverlay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer epoch.Rollback(ctx)
+	defer func() {
+		if err := epoch.Rollback(ctx); err != nil {
+			t.Errorf("rollback epoch: %v", err)
+		}
+	}()
 	if err := epoch.Insert(ctx, "User", "new", nil, map[string]any{"age": int64(42)}); err != nil {
 		t.Fatal(err)
 	}
