@@ -5,6 +5,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"os/exec"
@@ -21,8 +22,22 @@ import (
 
 type workload struct {
 	subsystem, name, params string
+	fixture                 string
 	run                     func(int) error
 }
+type checkedWriter struct {
+	w   io.Writer
+	err error
+}
+
+func (w *checkedWriter) Write(p []byte) (int, error) {
+	n, err := w.w.Write(p)
+	if err != nil && w.err == nil {
+		w.err = err
+	}
+	return n, err
+}
+
 type result struct {
 	workload workload
 	samples  []int64
@@ -193,28 +208,28 @@ func run() error {
 	start := ts
 	query := func(sql string) func(int) error { return func(int) error { _, e := db.Query(ctx, sql); return e } }
 	workloads := []workload{
-		{"Relational", "Point lookup", "id=n0000", query("SELECT id FROM docs WHERE id = 'n0000'")},
-		{"Relational", "Filtered range scan", "ordinal 0..15", query("SELECT id FROM nodes WHERE ordinal >= 0 AND ordinal < 16")},
-		{"Relational", "Write/update", "existing record", func(i int) error {
+		{"Relational", "Point lookup", "id=n0000", fmt.Sprintf("docs=%d", *scale), query("SELECT id FROM docs WHERE id = 'n0000'")},
+		{"Relational", "Filtered range scan", "ordinal 0..15", fmt.Sprintf("graph-nodes=%d", *scale+*count), query("SELECT id FROM nodes WHERE ordinal >= 0 AND ordinal < 16")},
+		{"Relational", "Write/update", "existing record", fmt.Sprintf("docs=%d", *scale), func(i int) error {
 			return col.Update(ctx, "n0000", []float32{0, 1, 0}, map[string]interface{}{"category": "fixture", "ordinal": 0})
 		}},
-		{"Vector", "Top-K similarity search", "k=5, dim=3", func(int) error { _, e := col.Search(ctx, []float32{1, 1, 0}, 5); return e }},
-		{"Vector", "Filtered vector search", "k=5, category=fixture", query("SELECT id, VECTOR_DISTANCE(vec, '[1,1,0]') AS distance FROM nodes WHERE category = 'fixture' ORDER BY distance LIMIT 5")},
-		{"Vector", "Insert", "dim=3", func(i int) error {
+		{"Vector", "Top-K similarity search", "k=5, dim=3", fmt.Sprintf("vectors=%d", *scale), func(int) error { _, e := col.Search(ctx, []float32{1, 1, 0}, 5); return e }},
+		{"Vector", "Filtered vector search", "k=5, category=fixture", fmt.Sprintf("graph-nodes=%d", *scale+*count), query("SELECT id, VECTOR_DISTANCE(vec, '[1,1,0]') AS distance FROM nodes WHERE category = 'fixture' ORDER BY distance LIMIT 5")},
+		{"Vector", "Insert", "dim=3", fmt.Sprintf("vectors=%d..%d", *scale, *scale+*count-1), func(i int) error {
 			return col.Insert(ctx, fmt.Sprintf("vector-%d", i), []float32{1, 2, 3}, map[string]interface{}{"category": "write"})
 		}},
-		{"Graph", "1-hop traversal", "LINK", query("MATCH (a {id:'g0000'})-[:LINK]->(b) RETURN b.id")},
-		{"Graph", "Multi-hop traversal", "LINK, 2 hops", query("MATCH (a {id:'g0000'})-[:LINK*2..2]->(b) RETURN b.id")},
-		{"Graph", "Edge write", "LINK", func(i int) error {
+		{"Graph", "1-hop traversal", "LINK", fmt.Sprintf("nodes=%d, edges=%d", *scale+*count, *scale-1), query("MATCH (a {id:'g0000'})-[:LINK]->(b) RETURN b.id")},
+		{"Graph", "Multi-hop traversal", "LINK, 2 hops", fmt.Sprintf("nodes=%d, edges=%d", *scale+*count, *scale-1), query("MATCH (a {id:'g0000'})-[:LINK*2..2]->(b) RETURN b.id")},
+		{"Graph", "Edge write", "LINK", fmt.Sprintf("edges=%d..%d", *scale-1, *scale+*count-2), func(i int) error {
 			_, e := db.Query(ctx, fmt.Sprintf("INSERT INTO GRAPH_EDGES VALUES ('g0000','LINK','g%04d')", *scale+i))
 			return e
 		}},
-		{"Temporal", "Point-in-time AS OF", "timestamp snapshot", query(fmt.Sprintf("SELECT id FROM docs AS OF TIMESTAMP '%s' WHERE id = 'n0000'", ts))},
-		{"Temporal", "Time-range scan", "retained snapshot to future", query(fmt.Sprintf("SELECT id FROM VERSIONS OF nodes BETWEEN TIMESTAMP '%s' AND TIMESTAMP '%s'", start, end))},
-		{"Temporal", "Timestamped append", "record with timestamp", func(i int) error {
+		{"Temporal", "Point-in-time AS OF", "timestamp snapshot", fmt.Sprintf("docs=%d", *scale), query(fmt.Sprintf("SELECT id FROM docs AS OF TIMESTAMP '%s' WHERE id = 'n0000'", ts))},
+		{"Temporal", "Time-range scan", "retained snapshot to future", fmt.Sprintf("graph-nodes=%d", *scale+*count), query(fmt.Sprintf("SELECT id FROM VERSIONS OF nodes BETWEEN TIMESTAMP '%s' AND TIMESTAMP '%s'", start, end))},
+		{"Temporal", "Timestamped append", "record with timestamp", fmt.Sprintf("docs=%d", *scale+*count), func(i int) error {
 			return col.Insert(ctx, fmt.Sprintf("event-%d", i), []float32{0, 1, 0}, map[string]interface{}{"event_time": int64(i)})
 		}},
-		{"Hybrid", "Historical vector search", "AS OF + top-k", query(fmt.Sprintf("SELECT id, VECTOR_DISTANCE(embedding, '[1,1,0]') AS distance FROM docs AS OF TIMESTAMP '%s' ORDER BY distance LIMIT 5", ts))},
+		{"Hybrid", "Historical vector search", "AS OF + top-k", fmt.Sprintf("docs=%d", *scale), query(fmt.Sprintf("SELECT id, VECTOR_DISTANCE(embedding, '[1,1,0]') AS distance FROM docs AS OF TIMESTAMP '%s' ORDER BY distance LIMIT 5", ts))},
 	}
 	benchStart := snapshot(root, platform, dir)
 	var mu sync.Mutex
@@ -240,18 +255,24 @@ func run() error {
 	results := make([]result, 0, len(workloads))
 	for _, w := range workloads {
 		r := result{workload: w}
-		t := time.Now()
+		t := startTimer()
 		for i := 0; i < *count; i++ {
-			one := time.Now()
+			one := startTimer()
 			e := w.run(i)
-			elapsed := time.Since(one)
+			elapsed := elapsedSince(one)
+			if elapsed < time.Nanosecond {
+				elapsed = time.Nanosecond
+			}
 			if e != nil {
 				r.err = e
 				break
 			}
 			r.samples = append(r.samples, elapsed.Nanoseconds())
 		}
-		r.elapsed = time.Since(t)
+		r.elapsed = elapsedSince(t)
+		if r.elapsed < time.Nanosecond {
+			r.elapsed = time.Nanosecond
+		}
 		sort.Slice(r.samples, func(i, j int) bool { return r.samples[i] < r.samples[j] })
 		results = append(results, r)
 	}
@@ -280,9 +301,15 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	fmt.Fprintf(f, "# Build / DB metadata\n\n- Commit: `%s` (%s)\n- Go: %s; OS/arch: %s/%s\n- Database: LibraVDB, default durability, flat vector index; deterministic fixture %d records, dimension 3\n- Samples per workload: %d; concurrency: 1\n\n## System & Contention Snapshot\n\n| Metric | Value |\n|---|---|\n", clean(sha), status, runtime.Version(), runtime.GOOS, runtime.GOARCH, *scale, *count)
-	row := func(k, v string) { fmt.Fprintf(f, "| %s | %s |\n", clean(k), clean(v)) }
+	complete := false
+	defer func() {
+		if !complete {
+			_ = os.Remove(output)
+		}
+	}()
+	w := &checkedWriter{w: f}
+	fmt.Fprintf(w, "# Build / DB metadata\n\n- Commit: `%s` (%s)\n- Go: %s; OS/arch: %s/%s\n- Database: LibraVDB, default durability, flat vector index; deterministic fixture at configured scale %d records, dimension 3\n- Samples per workload: %d; concurrency: 1\n\n## System & Contention Snapshot\n\n| Metric | Value |\n|---|---|\n", clean(sha), status, runtime.Version(), runtime.GOOS, runtime.GOARCH, *scale, *count)
+	row := func(k, v string) { fmt.Fprintf(w, "| %s | %s |\n", clean(k), clean(v)) }
 	row("Timestamp UTC", started.UTC().Format(time.RFC3339Nano))
 	row("Timestamp local", started.Format(time.RFC3339Nano))
 	row("Total run duration", duration.String())
@@ -306,19 +333,31 @@ func run() error {
 	row("Workload start aggregate IO counters", benchStart["Aggregate IO counters"])
 	row("Post-run aggregate CPU counters", post["Aggregate CPU counters"])
 	row("Post-run aggregate IO counters", post["Aggregate IO counters"])
-	fmt.Fprint(f, "\n## Workloads\n\n| Subsystem | Workload/Operation | Scale/Params | Concurrency | Ops/sec | p50 (µs) | p95 (µs) | p99 (µs) | p99.9 (µs) |\n|---|---|---|---:|---:|---:|---:|---:|---:|\n")
+	fmt.Fprint(w, "\n## Workloads\n\n| Subsystem | Workload/Operation | Scale/Params | Concurrency | Ops/sec | p50 (µs) | p95 (µs) | p99 (µs) | p99.9 (µs) |\n|---|---|---|---:|---:|---:|---:|---:|---:|\n")
 	for _, r := range results {
 		if r.err != nil {
-			fmt.Fprintf(f, "| %s | %s | %s | 1 | N/A | N/A | N/A | N/A | N/A |\n", r.workload.subsystem, r.workload.name, clean(r.workload.params))
+			fmt.Fprintf(w, "| %s | %s | %s; configured-scale=%d; fixture-start=%s | 1 | N/A | N/A | N/A | N/A | N/A |\n", r.workload.subsystem, r.workload.name, clean(r.workload.params), *scale, clean(r.workload.fixture))
 			continue
 		}
-		fmt.Fprintf(f, "| %s | %s | %s; fixture=%d; n=%d | 1 | %.2f | %.3f | %.3f | %.3f | %.3f |\n", r.workload.subsystem, r.workload.name, clean(r.workload.params), *scale, len(r.samples), float64(len(r.samples))/r.elapsed.Seconds(), percentile(r.samples, .5), percentile(r.samples, .95), percentile(r.samples, .99), percentile(r.samples, .999))
+		fmt.Fprintf(w, "| %s | %s | %s; configured-scale=%d; fixture-start=%s; n=%d | 1 | %.2f | %.3f | %.3f | %.3f | %.3f |\n", r.workload.subsystem, r.workload.name, clean(r.workload.params), *scale, clean(r.workload.fixture), len(r.samples), float64(len(r.samples))/r.elapsed.Seconds(), percentile(r.samples, .5), percentile(r.samples, .95), percentile(r.samples, .99), percentile(r.samples, .999))
 	}
 	for _, r := range results {
 		if r.err != nil {
-			fmt.Fprintf(f, "\n- **%s / %s failed:** %s\n", r.workload.subsystem, r.workload.name, clean(r.err.Error()))
+			fmt.Fprintf(w, "\n- **%s / %s failed:** %s\n", r.workload.subsystem, r.workload.name, clean(r.err.Error()))
 		}
 	}
+	if w.err != nil {
+		_ = f.Close()
+		return w.err
+	}
+	if err = f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err = f.Close(); err != nil {
+		return err
+	}
+	complete = true
 	fmt.Printf("%s\n", output)
 	return nil
 }

@@ -10,7 +10,7 @@ line 'Power / profile' "$(pmset -g batt 2>/dev/null | tr '\n' ';') $(pmset -g 2>
 line 'Memory / swap' "$(vm_stat 2>/dev/null | tr '\n' ';') $(sysctl -n hw.memsize vm.swapusage 2>/dev/null | tr '\n' ';')"
 line 'Page faults / pressure' "$(memory_pressure 2>/dev/null | tail -4 | tr '\n' ';')"
 line 'Disk model' "$(system_profiler SPNVMeDataType 2>/dev/null | head -25 | tr '\n' ';')"
-line 'Filesystem' "$(df -T "${1:-.}" 2>/dev/null | tail -1) $(diskutil info "${1:-.}" 2>/dev/null | grep 'File System Personality')"
+line 'Filesystem' "$(device=$(df -P "${1:-.}" 2>/dev/null | awk 'END {print $1}'); mount=$(df -P "${1:-.}" 2>/dev/null | awk 'END {print $6}'); [ -n "$device" ] && [ -n "$mount" ] && printf '%s mounted at %s; ' "$device" "$mount"; [ -n "$device" ] && diskutil info "$device" 2>/dev/null | grep 'File System Personality')"
 line 'Load average' "$(sysctl -n vm.loadavg 2>/dev/null)"
 line 'CPU usage' "$(top -l 1 -n 0 2>/dev/null | grep 'CPU usage')"
 line 'Top CPU processes' "$(ps -Arc -o comm,%cpu 2>/dev/null | head -6 | tr '\n' ';')"

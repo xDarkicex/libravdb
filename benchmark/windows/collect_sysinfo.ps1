@@ -1,6 +1,6 @@
 param([string]$Path = '.')
 $ErrorActionPreference = 'SilentlyContinue'
-function Line($key, $value) { if (-not $value) { $value = 'N/A' }; "$key`t$(($value | Out-String).Trim() -replace '[\r\n]+', '; ')" }
+function Line($key, $value) { if ($null -eq $value -or (($value -is [string]) -and [string]::IsNullOrWhiteSpace($value))) { $value = 'N/A' }; "$key`t$(($value | Out-String).Trim() -replace '[\r\n]+', '; ')" }
 $os = Get-CimInstance Win32_OperatingSystem
 $cpu = Get-CimInstance Win32_Processor
 Line 'OS' "$($os.Caption) $($os.Version)"
