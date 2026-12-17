@@ -2,6 +2,24 @@
 
 All releases follow [Go module versioning](https://go.dev/doc/modules/version-numbers). The Go module path is `github.com/xDarkicex/libravdb` (major version 1). Human release numbers are mapped to Go module versions below.
 
+## 1.6.48 - 2026-12-16
+
+### Metadata and checkpoints ([#45](https://github.com/xDarkicex/libravdb/pull/45))
+
+- Reduce allocations during metadata merges and exact comparisons in bulk epoch updates.
+- Reuse immutable record history in background checkpoints and bound checkpoint file growth through compaction.
+- Update the SQL lexer to v0.1.18.
+
+### Graph queries and durable writes ([#46](https://github.com/xDarkicex/libravdb/pull/46))
+
+- Resolve anchored Cypher reads on demand and stream endpoint DISTINCT and COUNT(*) for eligible bounded traversals.
+- Batch numeric filters and endpoint lookups. Use AVX2 predicate masks on supported amd64 CPUs and a scalar fallback elsewhere.
+- Track adjacency changes per source and update eligible cached rows incrementally while preserving historical snapshot visibility.
+- Pack causal DAG state and add regression coverage for work limits and BIGINT overflow.
+- Skip the default batching delay for isolated graph writes while retaining synchronous WAL acknowledgment.
+- Append change history in blocks to avoid copying retained rows on the first write after reopening a large database.
+- Add mixed read/write benchmarks against FalkorDB and validate graph results with independent trail enumeration.
+
 ## 1.6.47 - 2026-12-16
 
 ### Epoch upserts and recovery
