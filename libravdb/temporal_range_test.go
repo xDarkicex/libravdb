@@ -87,6 +87,33 @@ func TestTemporalRangeSQLMaterializesVersions(t *testing.T) {
 	if err != nil || parameterized.Total != 2 {
 		t.Fatalf("parameterized temporal range rows=%v err=%v", parameterized, err)
 	}
+	// Reuse the same SQL with different bindings. Each lookup must select its
+	// own history even when the record ID contains a quote.
+	if err := col.Insert(ctx, "O'Brien", []float32{0, 0, 1}, map[string]interface{}{"title": "other"}); err != nil {
+		t.Fatal(err)
+	}
+	const byID = "SELECT id, version, title FROM VERSIONS OF documents BETWEEN TIMESTAMP $start AND TIMESTAMP $end WHERE id = $id ORDER BY version LIMIT 8"
+	until := time.Now().UTC().Add(time.Second).Format(time.RFC3339Nano)
+	for _, tc := range []struct {
+		id     string
+		titles []string
+	}{
+		{"d1", []string{"first", "second"}}, {"O'Brien", []string{"other"}}, {"missing", nil},
+	} {
+		rows, err := db.QueryWithParams(ctx, byID, QueryParams{"start": start.Format(time.RFC3339Nano), "end": until, "id": tc.id})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rows.Results) != len(tc.titles) {
+			t.Fatalf("ID %q: got %d rows, want %d", tc.id, len(rows.Results), len(tc.titles))
+		}
+		for i, row := range rows.Results {
+			if row.ID != tc.id || row.Metadata["title"] != tc.titles[i] {
+				t.Fatalf("ID %q version %d: unexpected row %+v", tc.id, i+1, row)
+			}
+		}
+	}
+
 }
 
 func TestEpochSQLStandardSavepointRoundTrip(t *testing.T) {
