@@ -2,6 +2,12 @@
 
 All releases follow [Go module versioning](https://go.dev/doc/modules/version-numbers). The Go module path is `github.com/xDarkicex/libravdb` (major version 1). Human release numbers are mapped to Go module versions below.
 
+## Unreleased
+
+- Operation metrics now default to off. Use `WithMetrics(true)` and
+  `db.Metrics()` for per-database counters and cumulative durations.
+  The embedded library no longer imports the Prometheus client.
+
 ## 1.6.51 - 2026-12-17
 
 ### Temporal queries

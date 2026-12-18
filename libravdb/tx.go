@@ -268,7 +268,7 @@ func (db *Database) BeginTx(ctx context.Context) (Tx, error) {
 	}
 
 	if db.metrics != nil {
-		db.metrics.TxBegins.Inc()
+		db.metrics.TxBegins.Add(1)
 	}
 
 	tx := &transaction{db: db}
@@ -1056,7 +1056,10 @@ func (tx *transaction) commitWithReceipt(ctx context.Context, receipt *CommitRec
 	tx.closed = true
 	tx.mu.Unlock()
 
-	start := time.Now()
+	var start time.Time
+	if tx.db.metrics != nil {
+		start = time.Now()
+	}
 	graphOps := make([]storage.TxOperation, 0, len(graphDrops)+len(graphHooks))
 	for _, hook := range graphHooks {
 		if hook.txn == nil {
@@ -1115,11 +1118,11 @@ func (tx *transaction) commitWithReceipt(ctx context.Context, receipt *CommitRec
 		tx.mu.Unlock()
 		if tx.db.metrics != nil {
 			if errors.Is(err, ErrVersionConflict) {
-				tx.db.metrics.CASConflicts.Inc()
-				tx.db.metrics.CASAborts.Inc()
+				tx.db.metrics.CASConflicts.Add(1)
+				tx.db.metrics.CASAborts.Add(1)
 			}
 			if errors.Is(err, ErrTxValidation) || errors.Is(err, ErrTxConflict) || errors.Is(err, ErrCollectionNotFound) || errors.Is(err, ErrRecordNotFound) {
-				tx.db.metrics.TxConflicts.Inc()
+				tx.db.metrics.TxConflicts.Add(1)
 			}
 		}
 		return fmt.Errorf("%w: %v", ErrTxCommitFailed, err)
@@ -1130,9 +1133,9 @@ func (tx *transaction) commitWithReceipt(ctx context.Context, receipt *CommitRec
 	tx.mu.Unlock()
 
 	if tx.db.metrics != nil {
-		tx.db.metrics.TxCommits.Inc()
-		tx.db.metrics.TxCommitOps.Observe(float64(len(ops)))
-		tx.db.metrics.TxCommitLatency.Observe(time.Since(start).Seconds())
+		tx.db.metrics.TxCommits.Add(1)
+		tx.db.metrics.TxCommitOps.Add(uint64(len(ops)))
+		tx.db.metrics.TxCommitDuration.Add(uint64(time.Since(start)))
 	}
 
 	return nil
@@ -1165,7 +1168,7 @@ func (tx *transaction) Rollback(ctx context.Context) error {
 	tx.graphHooks = nil
 
 	if tx.db.metrics != nil {
-		tx.db.metrics.TxRollbacks.Inc()
+		tx.db.metrics.TxRollbacks.Add(1)
 	}
 	return nil
 }
@@ -1486,7 +1489,7 @@ func (db *Database) commitTxWithGraphReceipt(ctx context.Context, ops []txMutati
 		}
 	}
 	if hasCAS && db.metrics != nil {
-		db.metrics.CASSuccesses.Inc()
+		db.metrics.CASSuccesses.Add(1)
 	}
 	if err := publishCommittedIndexes(ctx, engine, collections, names, preparedDeltas, newIndexes); err != nil {
 		return err

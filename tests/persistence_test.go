@@ -5,20 +5,14 @@ import (
 	"os"
 	"testing"
 
-	"github.com/xDarkicex/libravdb/internal/obs"
 	"github.com/xDarkicex/libravdb/libravdb"
 )
 
 func TestDataPersistence(t *testing.T) {
-	// Clean up metrics before test
-	obs.ResetForTesting()
 
 	// Clean up test directory
 	os.RemoveAll("./persist_test")
-	defer func() {
-		os.RemoveAll("./persist_test")
-		obs.ResetForTesting() // Clean up metrics after test
-	}()
+	defer os.RemoveAll("./persist_test")
 
 	ctx := context.Background()
 

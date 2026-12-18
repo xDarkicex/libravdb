@@ -85,7 +85,7 @@ func WithCypherMultiPathMatch(maxWork int) Option {
 	}
 }
 
-// WithMetrics enables or disables metrics collection
+// WithMetrics enables per-database counters and durations accessible via Database.Metrics. Collection is disabled by default.
 func WithMetrics(enabled bool) Option {
 	return func(c *Config) error {
 		c.MetricsEnabled = enabled
