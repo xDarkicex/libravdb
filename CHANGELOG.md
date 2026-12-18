@@ -2,11 +2,20 @@
 
 All releases follow [Go module versioning](https://go.dev/doc/modules/version-numbers). The Go module path is `github.com/xDarkicex/libravdb` (major version 1). Human release numbers are mapped to Go module versions below.
 
-## Unreleased
+## 1.6.52 - 2026-12-18
+
+### Opt-in metrics ([#51](https://github.com/xDarkicex/libravdb/pull/51))
 
 - Operation metrics now default to off. Use `WithMetrics(true)` and
   `db.Metrics()` for per-database counters and cumulative durations.
   The embedded library no longer imports the Prometheus client.
+
+### Development dependencies ([#52](https://github.com/xDarkicex/libravdb/pull/52))
+
+- Moved Avo into a separate Go module. Regenerate SIMD assembly and stubs
+  with the existing `go generate ./internal/util/simd` command.
+- Moved pgx and GORM compatibility tests into `compat/postgres`. Run
+  `go -C compat/postgres test ./...` alongside the root test suite.
 
 ## 1.6.51 - 2026-12-17
 
