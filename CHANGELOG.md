@@ -2,6 +2,13 @@
 
 All releases follow [Go module versioning](https://go.dev/doc/modules/version-numbers). The Go module path is `github.com/xDarkicex/libravdb` (major version 1). Human release numbers are mapped to Go module versions below.
 
+## 1.6.50 - 2026-12-17
+
+### Large catalog recovery ([#50](https://github.com/xDarkicex/libravdb/pull/50))
+
+- Preserve column names across catalog rebuilds when 16-bit name offsets wrap beyond 64 KiB. The reader checks candidate names against the stored identifier hash.
+- Recover the primary key name `id` when an earlier rebuild copied incorrect bytes but retained the matching hash.
+
 ## 1.6.49 - 2026-12-16
 
 ### Benchmark reporting ([#48](https://github.com/xDarkicex/libravdb/pull/48))
