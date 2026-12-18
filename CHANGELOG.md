@@ -2,6 +2,13 @@
 
 All releases follow [Go module versioning](https://go.dev/doc/modules/version-numbers). The Go module path is `github.com/xDarkicex/libravdb` (major version 1). Human release numbers are mapped to Go module versions below.
 
+## 1.6.51 - 2026-12-17
+
+### Temporal queries
+
+- Restrict `VERSIONS OF` reads to the requested record when `WHERE id = $id` or `WHERE id = @id` binds a string. This avoids enumerating and sorting unrelated record IDs during history lookup and exact verification.
+- Keep the full SQL filter in place. Regression tests cover repeated bindings, quoted IDs, missing records and predicates that cannot safely narrow the read.
+
 ## 1.6.50 - 2026-12-17
 
 ### Large catalog recovery ([#50](https://github.com/xDarkicex/libravdb/pull/50))
