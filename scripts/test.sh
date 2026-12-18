@@ -42,6 +42,12 @@ else
     exit 1
 fi
 
+print_status "Running PostgreSQL driver compatibility tests..."
+if ! go -C compat/postgres test -v -race ./...; then
+    print_error "PostgreSQL driver compatibility tests failed"
+    exit 1
+fi
+
 # Run integration tests if they exist (excluding examples)
 print_status "Running integration tests..."
 if go test -v -tags=integration $(go list ./... | grep -v '/examples') 2>/dev/null; then
