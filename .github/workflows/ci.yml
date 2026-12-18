@@ -30,6 +30,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           go test -timeout=20m $packages
       - run: go test -short -timeout=10m ./benchmark/...
+      - run: go -C compat/postgres test -timeout=10m ./...
 
   test:
     name: Test
@@ -56,7 +57,10 @@ jobs:
       - name: Verify generated SIMD assembly
         run: |
           go generate ./internal/util/simd
-          git diff --exit-code -- internal/util/simd/distance_amd64.s internal/util/simd/stub_amd64.go
+          git diff --exit-code -- internal/util/simd
+
+      - name: Test PostgreSQL driver compatibility
+        run: go -C compat/postgres test -timeout=10m ./...
 
       - name: Build
         run: go build -v $(go list ./... | grep -v '/examples\|/benchmark\|/tests')
@@ -105,6 +109,7 @@ jobs:
         if: ${{ inputs.lexer_ref != '' }}
         run: |
           go mod edit -replace github.com/xDarkicex/lexer=./paired-lexer
+          go -C compat/postgres mod edit -replace github.com/xDarkicex/lexer=../../paired-lexer
           echo 'LIBRAVDB_REQUIRE_STAGE5_LEXER=1' >> "$GITHUB_ENV"
       - uses: actions/setup-java@v4
         with:
@@ -123,7 +128,9 @@ jobs:
       - name: Wait for the reference database
         run: curl --fail --silent --retry 60 --retry-delay 2 --retry-connrefused "$LIBRAVDB_NEO4J_HTTP/" > /dev/null
       - name: Run parity fixtures and reference queries
-        run: go test -v -count=1 -run '^Test(SQLGraphParity|PGWireSQLGraphParity)' ./libravdb ./internal/pgwire
+        run: |
+          go test -v -count=1 -run '^Test(SQLGraphParity|PGWireSQLGraphParity)' ./libravdb ./internal/pgwire
+          go -C compat/postgres test -v -count=1 -run '^TestPGWireSQLGraphParity' .
       - name: Fuzz native list and slice expressions
         run: go test -run '^$' -fuzz '^FuzzCypherListSlices$' -fuzztime=10s -parallel=2 ./libravdb
 

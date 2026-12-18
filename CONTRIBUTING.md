@@ -105,12 +105,25 @@ git checkout -b docs/documentation-update
 
 ### 3. Development Cycle
 
+Run these commands from the repository root. Go skips nested modules
+when expanding `./...`. The PostgreSQL suite tests the local checkout
+through a relative replacement in `compat/postgres/go.mod`. The SIMD
+directives run Avo from `internal/util/simd/gen`. Commit both generated
+assembly files and their Go stubs when the generator changes.
+
 ```bash
 # Make your changes
 # ...
 
 # Run tests frequently
 go test ./...
+go -C compat/postgres test ./...
+
+# Exercise a real pgx connection on localhost port 15432
+go -C compat/postgres run ./cmd/driversmoke
+
+# Regenerate SIMD assembly and stubs
+go generate ./internal/util/simd
 
 # Run linting and formatting
 ./scripts/lint.sh
