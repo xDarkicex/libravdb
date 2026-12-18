@@ -1,5 +1,29 @@
 # Cross-platform benchmark reports
 
+## Memory and throughput baseline
+
+See the [phase 0 results and method](memory_phase0.md) for the v1.3.0 and
+v1.4.0 allocator comparison. From the repository root, use PowerShell 7
+to run the paired workload in fresh processes. The runner uses temporary
+module files and leaves the checkout's dependency versions intact.
+
+```powershell
+./benchmark/run_memory_baseline.ps1 -Pairs 6 -Output memory-baseline.csv
+./benchmark/run_memory_baseline.ps1 -LongReads -Pairs 6 -Output memory-long-reads.csv
+```
+
+For one measurement with the current dependency on Linux, run
+
+```sh
+LIBRAVDB_BASELINE=flat LIBRAVDB_ROWS=100000 go test -v -count=1 -run '^TestMemoryBaseline$' ./benchmark/cmd/report
+```
+
+Set `LIBRAVDB_BASELINE_LONG_READS=1` for the longer single-reader confirmation.
+The index can be `flat` or `hnsw`. The row count must be a positive multiple
+of 1,000. Each JSON line reports one phase. The benchmark is opt-in.
+
+## Single-client report
+
 [Native Windows 11 results](windows/runs/20261217T073102Z_windows-amd64_fec77822.md) cover all 13 workloads at scale 1,000 with 1,000 samples each.
 
 From the repository root, with Go 1.25.7 and the project's dependencies installed:
