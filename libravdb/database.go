@@ -35,7 +35,7 @@ type Database struct {
 	logger        Logger
 	collections   map[string]*Collection
 	bridge        *indexPersistenceBridge
-	metrics       *obs.Metrics
+	metrics       *operationMetrics
 	health        *obs.HealthChecker
 	healthMonitor *SystemHealthMonitorImpl
 	config        *Config
@@ -103,7 +103,6 @@ func WithTemporalANNCache(maxBytes int64, maxEntries int) Option {
 func Open(opts ...Option) (*Database, error) {
 	config := &Config{
 		StoragePath:         "./data",
-		MetricsEnabled:      true,
 		TracingEnabled:      false,
 		MaxCollections:      100,
 		MaxConcurrentWrites: defaultMaxConcurrentWrites(),
@@ -169,9 +168,9 @@ func Open(opts ...Option) (*Database, error) {
 	}
 
 	// Initialize observability
-	var metrics *obs.Metrics
+	var metrics *operationMetrics
 	if config.MetricsEnabled {
-		metrics = obs.NewMetrics()
+		metrics = new(operationMetrics)
 	}
 
 	db := &Database{

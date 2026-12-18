@@ -20,7 +20,6 @@ import (
 	"github.com/xDarkicex/libravdb/internal/graph"
 	"github.com/xDarkicex/libravdb/internal/index"
 	"github.com/xDarkicex/libravdb/internal/memory"
-	"github.com/xDarkicex/libravdb/internal/obs"
 	"github.com/xDarkicex/libravdb/internal/optimizer"
 	"github.com/xDarkicex/libravdb/internal/quant"
 	"github.com/xDarkicex/libravdb/internal/storage"
@@ -43,7 +42,7 @@ type Collection struct {
 	storage                storage.Collection
 	config                 *CollectionConfig
 	writes                 *writeController
-	metrics                *obs.Metrics
+	metrics                *operationMetrics
 	db                     *Database
 	name                   string
 	shards                 []shard
@@ -772,7 +771,7 @@ func selectOptimalIndexType(vectorCount int, hnswThreshold, ivfpqThreshold int) 
 }
 
 // newCollection creates a new collection instance
-func newCollection(ctx context.Context, name string, storageEngine storage.Engine, metrics *obs.Metrics, writes *writeController, opts ...CollectionOption) (*Collection, error) {
+func newCollection(ctx context.Context, name string, storageEngine storage.Engine, metrics *operationMetrics, writes *writeController, opts ...CollectionOption) (*Collection, error) {
 	config := &CollectionConfig{
 		Dimension:      768, // Default for common embeddings
 		Metric:         CosineDistance,
@@ -927,7 +926,7 @@ func newCollection(ctx context.Context, name string, storageEngine storage.Engin
 }
 
 // newCollectionFromStorage creates a collection instance from existing storage
-func newCollectionFromStorage(ctx context.Context, name string, storageCollection storage.Collection, metrics *obs.Metrics, engineConfig *storage.CollectionConfig, writes *writeController, cachedIndex index.Index, graphOverride Graph, graphCfg GraphConfig) (*Collection, error) {
+func newCollectionFromStorage(ctx context.Context, name string, storageCollection storage.Collection, metrics *operationMetrics, engineConfig *storage.CollectionConfig, writes *writeController, cachedIndex index.Index, graphOverride Graph, graphCfg GraphConfig) (*Collection, error) {
 	graphLayer := graphOverride
 	if engineConfig.GraphEnabled && graphLayer == nil {
 		var err error
@@ -1100,7 +1099,7 @@ func (p storageEntryProvider) IterateEntries(fn func(id string, ordinal uint32, 
 }
 
 // newShardedCollectionFromStorage creates a sharded collection from existing shard storages
-func newShardedCollectionFromStorage(ctx context.Context, name string, shardStorages []storage.Collection, engineConfig *storage.CollectionConfig, metrics *obs.Metrics, writes *writeController, graphOverride Graph, graphCfg GraphConfig) (*Collection, error) {
+func newShardedCollectionFromStorage(ctx context.Context, name string, shardStorages []storage.Collection, engineConfig *storage.CollectionConfig, metrics *operationMetrics, writes *writeController, graphOverride Graph, graphCfg GraphConfig) (*Collection, error) {
 	graphLayer := graphOverride
 	if engineConfig.GraphEnabled && graphLayer == nil {
 		var err error
@@ -1333,7 +1332,7 @@ func (c *Collection) Insert(ctx context.Context, id string, vector []float32, me
 			c.asyncIndex.commitOne(storageEntry, durable)
 			asyncReserved = false
 			if c.metrics != nil {
-				c.metrics.VectorInserts.Inc()
+				c.metrics.VectorInserts.Add(1)
 			}
 			return nil
 		}
@@ -1349,9 +1348,9 @@ func (c *Collection) Insert(ctx context.Context, id string, vector []float32, me
 			return fmt.Errorf("failed to insert into index: %w", err)
 		}
 
-		// Update metrics after unlock (Prometheus counters are concurrency-safe)
+		// Update metrics after unlock
 		if c.metrics != nil {
-			c.metrics.VectorInserts.Inc()
+			c.metrics.VectorInserts.Add(1)
 		}
 		return nil
 	}
@@ -1410,9 +1409,9 @@ func (c *Collection) Insert(ctx context.Context, id string, vector []float32, me
 		return fmt.Errorf("failed to insert into index: %w", err)
 	}
 
-	// Update metrics after unlock (Prometheus counters are concurrency-safe)
+	// Update metrics after unlock
 	if c.metrics != nil {
-		c.metrics.VectorInserts.Inc()
+		c.metrics.VectorInserts.Add(1)
 	}
 
 	return nil
@@ -1515,7 +1514,7 @@ func (c *Collection) insertBatch(ctx context.Context, entries []*index.VectorEnt
 		}
 		c.asyncIndex.commit(entries, durable)
 		if c.metrics != nil {
-			c.metrics.VectorInserts.Add(float64(len(entries)))
+			c.metrics.VectorInserts.Add(uint64(len(entries)))
 		}
 		return nil
 	}
@@ -1548,9 +1547,9 @@ func (c *Collection) insertBatch(ctx context.Context, entries []*index.VectorEnt
 		return fmt.Errorf("failed to insert into index: %w", err)
 	}
 
-	// Update metrics after unlock (Prometheus counters are concurrency-safe)
+	// Update metrics after unlock
 	if c.metrics != nil {
-		c.metrics.VectorInserts.Add(float64(len(entries)))
+		c.metrics.VectorInserts.Add(uint64(len(entries)))
 	}
 
 	return nil
@@ -1803,7 +1802,7 @@ func (c *Collection) updateNonSharded(ctx context.Context, id string, vector []f
 
 	// Update metrics
 	if c.metrics != nil {
-		c.metrics.VectorUpdates.Inc()
+		c.metrics.VectorUpdates.Add(1)
 	}
 
 	// Incrementally update metadata posting index.
@@ -1881,7 +1880,7 @@ func (c *Collection) upsertNonSharded(ctx context.Context, id string, vector []f
 			return fmt.Errorf("failed to insert into index: %w", err)
 		}
 		if c.metrics != nil {
-			c.metrics.VectorUpserts.Inc()
+			c.metrics.VectorUpserts.Add(1)
 		}
 		return nil
 	}
@@ -1913,7 +1912,7 @@ func (c *Collection) upsertNonSharded(ctx context.Context, id string, vector []f
 	}
 
 	if c.metrics != nil {
-		c.metrics.VectorUpserts.Inc()
+		c.metrics.VectorUpserts.Add(1)
 	}
 
 	return nil
@@ -1978,7 +1977,7 @@ func (c *Collection) updateSharded(ctx context.Context, id string, vector []floa
 
 	// Update metrics
 	if c.metrics != nil {
-		c.metrics.VectorUpdates.Inc()
+		c.metrics.VectorUpdates.Add(1)
 	}
 
 	return nil
@@ -2014,7 +2013,7 @@ func (c *Collection) upsertSharded(ctx context.Context, id string, vector []floa
 			return fmt.Errorf("failed to insert into index: %w", err)
 		}
 		if c.metrics != nil {
-			c.metrics.VectorUpserts.Inc()
+			c.metrics.VectorUpserts.Add(1)
 		}
 		return nil
 	}
@@ -2047,7 +2046,7 @@ func (c *Collection) upsertSharded(ctx context.Context, id string, vector []floa
 	}
 
 	if c.metrics != nil {
-		c.metrics.VectorUpserts.Inc()
+		c.metrics.VectorUpserts.Add(1)
 	}
 
 	return nil
@@ -2174,7 +2173,7 @@ func (c *Collection) Delete(ctx context.Context, id string) (err error) {
 
 		// Update metrics
 		if c.metrics != nil {
-			c.metrics.VectorDeletes.Inc()
+			c.metrics.VectorDeletes.Add(1)
 		}
 		return nil
 	}
@@ -2245,7 +2244,7 @@ func (c *Collection) Delete(ctx context.Context, id string) (err error) {
 
 	// Update metrics
 	if c.metrics != nil {
-		c.metrics.VectorDeletes.Inc()
+		c.metrics.VectorDeletes.Add(1)
 	}
 
 	return nil
@@ -4218,7 +4217,7 @@ func (c *Collection) searchWithGraphFilterAndEf(ctx context.Context, vector []fl
 				return nil
 			}
 			if c.metrics != nil {
-				c.metrics.SearchErrors.Inc()
+				c.metrics.SearchErrors.Add(1)
 			}
 			return fmt.Errorf("shard search failed: %w", sr.err)
 		}
@@ -4350,15 +4349,15 @@ func (c *Collection) searchWithGraphFilterAndEf(ctx context.Context, vector []fl
 	normalizePublicSearchResults(c.config.Metric, publicResults)
 	publicResults = selectTopKSearchResults(publicResults, k)
 
-	// Update metrics
+	elapsed := time.Since(start)
 	if c.metrics != nil {
-		c.metrics.SearchQueries.Inc()
-		c.metrics.SearchLatency.Observe(time.Since(start).Seconds())
+		c.metrics.SearchQueries.Add(1)
+		c.metrics.SearchDuration.Add(uint64(elapsed))
 	}
 
 	return &SearchResults{
 		Results: publicResults,
-		Took:    time.Since(start),
+		Took:    elapsed,
 		Total:   len(publicResults),
 	}, nil
 }

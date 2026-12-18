@@ -187,6 +187,33 @@ func (db *Database) Stats() *DatabaseStats
 Returns a snapshot of database-wide statistics including per-collection stats,
 total memory usage, collection count, and uptime.
 
+### func (db *Database) Metrics
+
+Metrics are disabled by default. Pass `libravdb.WithMetrics(true)` to
+`Open` to collect atomic counters for that database. Each call to
+`db.Metrics()` returns a copy. Disabled databases return a zero snapshot.
+Totals start at zero on each open and are shared across that database's
+collections. Concurrent writes can occur between individual field reads.
+
+```go
+m := db.Metrics()
+if m.SearchQueries > 0 {
+    avg := m.SearchDuration / time.Duration(m.SearchQueries)
+    fmt.Printf("mean search time %s\n", avg)
+}
+```
+
+`MetricsSnapshot` includes direct vector insert, update, upsert and delete
+counts, successful searches and their cumulative duration, shard search
+errors, transaction begins, commits, rollbacks and conflicts, and
+compare-and-swap successes, conflicts and aborts. `TxCommitOps` totals
+staged mutations in successful commits. `TxCommitDuration` totals their
+commit time. Durations use `time.Duration`. Counts use `uint64`.
+
+Applications can poll snapshots and export them to their monitoring
+system. Use differences between successive snapshots for interval totals.
+The database does not register collectors or retain latency histograms.
+
 ### func (db *Database) Close
 
 ```go
@@ -1005,7 +1032,7 @@ All database options are functions of type `func(*Config) error`.
 | `WithDurability` | `(mode DurabilityMode) Option` | Defaults to `DurabilitySynchronous`. |
 | `WithAsyncIndexing` | `(queueDepth, workers int) Option` | Queues HNSW construction separately from durable inserts. |
 | `WithStoragePath` | `(path string) Option` | Sets the storage file path. Default: `"./data"`. |
-| `WithMetrics` | `(enabled bool) Option` | Enables Prometheus metrics collection. Default: `true`. |
+| `WithMetrics` | `(enabled bool) Option` | Enables per-database operation totals via `db.Metrics()`. Default: `false`. |
 | `WithTracing` | `(enabled bool) Option` | Enables distributed tracing spans. Default: `false`. |
 | `WithMaxCollections` | `(max int) Option` | Maximum number of collections. Default: `100`. |
 | `WithMaxConcurrentWrites` | `(max int) Option` | Bounds collection write execution parallelism. Default: `min(2, runtime.GOMAXPROCS(0))`. |
