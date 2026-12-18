@@ -1021,7 +1021,7 @@ func (db *Database) virtualSourceRowsForSelect(ctx context.Context, src []byte, 
 	}
 	t := &doc.TableExprs[ref.ID]
 	if t.TemporalRange {
-		return db.temporalRangeRows(ctx, src, doc, t, params, temporalProjection(src, doc, stmt, params), temporalLiteralFilter(ctx, src, doc, stmt, "id"))
+		return db.temporalRangeRows(ctx, src, doc, t, params, temporalProjection(src, doc, stmt, params), temporalStringFilter(ctx, src, doc, stmt, "id", params))
 	}
 	if t.IsFunction {
 		if t.Function.Kind != parser.NodeKindFunctionExpr || t.Function.ID < 0 || int(t.Function.ID) >= len(doc.FunctionExprs) {
@@ -1059,7 +1059,7 @@ func (db *Database) virtualSourceRowsForSelect(ctx context.Context, src []byte, 
 					projection.reduction = planWalkReduction(src, doc, stmt, t)
 				}
 				if name == "CAUSAL_LINEAGE" {
-					projection.target = temporalLiteralFilter(ctx, src, doc, stmt, "target")
+					projection.target = temporalStringFilter(ctx, src, doc, stmt, "target", nil)
 				}
 				rows, err = db.temporalRelation(ctx, name, args, projection)
 			}

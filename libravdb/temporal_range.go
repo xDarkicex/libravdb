@@ -250,18 +250,33 @@ func temporalProjection(src []byte, doc *parser.QueryDoc, stmt *parser.SelectStm
 	return out
 }
 
-// Only a single-source literal equality can be checked before loading
-// payloads. Keep the ordinary WHERE evaluation for retained versions.
-func temporalLiteralFilter(ctx context.Context, src []byte, doc *parser.QueryDoc, stmt *parser.SelectStmt, column string) *string {
+// Push down a single string equality before loading historical payloads.
+// The ordinary WHERE evaluation still runs. Never coerce non-string parameters.
+func temporalStringFilter(ctx context.Context, src []byte, doc *parser.QueryDoc, stmt *parser.SelectStmt, column string, params *optimizer.ParameterSet) *string {
 	if stmt == nil || len(stmt.Joins) != 0 || mixedGraphReadFrom(ctx) != nil || stmt.WhereExpr.Kind != parser.NodeKindBinaryExpr {
 		return nil
 	}
 	be := doc.BinaryExprs[stmt.WhereExpr.ID]
-	if lexer.Kind(be.Operator) != lexer.KindEquals || be.NullTest != parser.NullTestNone || be.Left.Kind != parser.NodeKindIdentifier || be.Right.Kind != parser.NodeKindString {
+	if lexer.Kind(be.Operator) != lexer.KindEquals || be.NullTest != parser.NullTestNone || be.Left.Kind != parser.NodeKindIdentifier {
 		return nil
 	}
 	id := doc.Identifiers[be.Left.ID]
 	if id.QualEnd > id.QualStart || sourceSpan(src, id.Start, id.End) != column {
+		return nil
+	}
+	if be.Right.Kind == parser.NodeKindIdentifier {
+		rhs := doc.Identifiers[be.Right.ID]
+		if rhs.QualEnd > rhs.QualStart {
+			return nil
+		}
+		value, ok := params.Lookup(src, rhs.Start, rhs.End)
+		if !ok || value.Kind != optimizer.ScalarString {
+			return nil
+		}
+		want := string(value.BytesData)
+		return &want
+	}
+	if be.Right.Kind != parser.NodeKindString {
 		return nil
 	}
 	literal := doc.Strings[be.Right.ID]
