@@ -1,0 +1,64 @@
+name: Get validation
+on:
+  push:
+    branches: [codex/memory-1-4-baseline]
+    paths: [.github/workflows/get-validation.yml]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 8
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.5'
+          cache: false
+      - name: Compare production revisions with the same fixture
+        shell: pwsh
+        run: |
+          go version
+          Get-CimInstance Win32_Processor | Select-Object Name,NumberOfLogicalProcessors
+          $env:CGO_ENABLED = '0'
+          $tmp = $env:RUNNER_TEMP
+          $suite = 'benchmark/cmd/report'
+          $fixture = Get-Content "$suite/baseline_test.go" -Raw
+          $fixture = $fixture.Replace('run("get", 100000, 8, 1, get)', 'run("get", 100000, 8, 1, get); if os.Getenv("SHORT_GET") == "1" { return }')
+          foreach ($build in 'master','prev','slot') {
+            $rev = @{master='0128d017';prev='9510ebbd';slot='HEAD'}[$build]
+            git worktree add --detach "$tmp/$build" $rev
+            if ($LASTEXITCODE) { throw "checkout failed" }
+            Copy-Item $suite "$tmp/$build/benchmark/cmd/" -Recurse -Force
+            Set-Content "$tmp/$build/$suite/baseline_test.go" $fixture
+            Push-Location "$tmp/$build"
+            go test -c -o "$tmp/$build.exe" ./benchmark/cmd/report
+            if ($LASTEXITCODE) { throw "build failed" }
+            Pop-Location
+          }
+          $orders = 'prev slot master','master slot prev','slot master prev','prev master slot','master prev slot','slot prev master'
+          foreach ($fixture in 'short:10000','flat:100000','bursts:100000','flat:10000','hnsw:10000') {
+            $kind,$env:LIBRAVDB_ROWS = $fixture.Split(':')
+            $env:LIBRAVDB_BASELINE = if ($kind -in 'short','hnsw') { 'hnsw' } else { 'flat' }
+            $env:SHORT_GET = [int]($kind -eq 'short')
+            $env:LIBRAVDB_BASELINE_GET_BURSTS = [int]($kind -eq 'bursts')
+            $rounds = if ($kind -eq 'short') { 12 } else { 6 }
+            foreach ($round in 1..$rounds) {
+              foreach ($build in $orders[($round-1)%6].Split(' ')) {
+                $lines = & "$tmp/$build.exe" '-test.run=^TestMemoryBaseline$' '-test.v'
+                if ($LASTEXITCODE) { throw ($lines -join [Environment]::NewLine) }
+                foreach ($line in $lines) {
+                  if ($line.StartsWith('{')) { "$kind $round $build $line" | Add-Content measurements.txt }
+                }
+              }
+              Write-Host "$fixture round $round"
+            }
+          }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: get-results
+          path: measurements.txt
