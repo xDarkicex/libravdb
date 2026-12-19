@@ -1456,6 +1456,19 @@ func (c *Collection) insertBatch(ctx context.Context, entries []*index.VectorEnt
 		}
 	}
 
+	release, err := c.acquireWrite(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+
+	// Queue before taking the schema lock so waiting batches do not delay DDL.
+	// Keep the catalog stable from validation through the last shard write.
+	if c.db != nil {
+		c.db.ddlMu.RLock()
+		defer c.db.ddlMu.RUnlock()
+	}
+
 	// All rows share the same schema. Resolve the catalog once per batch.
 	plain := c.plainVectorWrites()
 	for _, entry := range entries {
@@ -1464,12 +1477,6 @@ func (c *Collection) insertBatch(ctx context.Context, entries []*index.VectorEnt
 			return err
 		}
 	}
-
-	release, err := c.acquireWrite(ctx)
-	if err != nil {
-		return err
-	}
-	defer release()
 
 	c.mu.RLock()
 	closed := c.closed
