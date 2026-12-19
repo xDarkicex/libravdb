@@ -2,6 +2,33 @@
 
 All releases follow [Go module versioning](https://go.dev/doc/modules/version-numbers). The Go module path is `github.com/xDarkicex/libravdb` (major version 1). Human release numbers are mapped to Go module versions below.
 
+## 1.6.53 - 2026-12-18
+
+### Vector storage and batch writes ([#53](https://github.com/xDarkicex/libravdb/pull/53))
+
+- Reduce memory use by sharing repeated string labels and packing consecutive writes in the change feed. Reads still return independent vectors and metadata. The WAL and snapshot formats are unchanged.
+- Filter scalar equality matches before copying payloads and reduce allocations during point reads and search.
+- Validate queued batches against the current schema and keep it stable through persistence. A concurrent `ALTER TABLE` can no longer leave a batch using stale validation rules.
+- Upgrade `github.com/xDarkicex/memory` to v1.4.1, including the IDMap slot reuse fix.
+
+### Performance
+
+The table shows median eight-reader `Get` throughput and p99 latency within each host. Windows and macOS used v1.6.52 as the baseline. The Windows and Linux measurements predate the final batch schema fix. The Apple M2 measurements include it.
+
+| Host | Index and rows | Baseline → candidate (million reads/s) | Change | p99 (µs) |
+| --- | --- | ---: | ---: | ---: |
+| Windows amd64, EPYC 9V45 | HNSW 10k | 2.94 → 3.18 | +8.4% | 4.50 → 4.25 |
+| Windows amd64, EPYC 9V45 | Flat 100k | 1.97 → 2.45 | +24.7% | 6.40 → 4.65 |
+| macOS arm64, Apple M2 | HNSW 10k | 4.99 → 5.92 | +18.7% | 3.00 → 2.67 |
+| macOS arm64, Apple M2 | Flat 10k | 4.71 → 5.71 | +21.1% | 3.96 → 2.58 |
+| macOS arm64, Apple M2 | Flat 100k | 2.61 → 4.01 | +53.6% | 4.96 → 2.90 |
+
+- **Windows** — Flat 100k live heap after ingest fell from 61.03 to 19.80 MiB. Flat 10k concurrent read p99 rose from 4.75 to 5.40 µs, and eight-reader HNSW top-10 search throughput fell 2.3%.
+- **Linux amd64, Core i3-10110U** — In six pairs against a reconstruction of the earlier optimized storage layout, HNSW reads rose from 2.22M to 2.32M/s (+4.6%). Flat 100k reads fell from 1.94M to 1.83M/s (−5.6%). This comparison uses a different baseline from the table.
+- **Apple Silicon** — Ingest throughput rose 4.9% for HNSW 10k and 30.1% for flat 100k. The M2 runs used Go 1.25.7 and `GOMAXPROCS=4`, with 12 rounds for HNSW and six per flat workload. The adapted fixture stopped after concurrent reads and omitted RSS and page-fault counters.
+
+See the [Windows and Linux report](https://github.com/xDarkicex/libravdb/blob/v1.6.53/benchmark/memory_label_reads.md) and [Apple M2 measurements](https://github.com/xDarkicex/libravdb/blob/v1.6.53/benchmark/memory_m2.csv). The M2 CSV identifies v1.6.52 as `master`, the pre-fix build as `pr` and the merged source as `fixed`.
+
 ## 1.6.52 - 2026-12-18
 
 ### Opt-in metrics ([#51](https://github.com/xDarkicex/libravdb/pull/51))
