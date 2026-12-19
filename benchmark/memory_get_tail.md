@@ -1,5 +1,7 @@
 # Page faults and short concurrent reads
 
+See the [label slot follow-up](memory_label_reads.md) for later measurements on a different Windows host.
+
 First-burst faults fell 84.8% from the previous build and 17.0%
 from master in the six-round comparison. Short HNSW Get p99 remains
 open. In the [final twelve-round check](memory_get_tail_check.csv),

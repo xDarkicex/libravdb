@@ -2,6 +2,8 @@
 
 ## Memory and throughput baseline
 
+See the [cached label read comparison](memory_label_reads.md) for the follow-up Windows runs.
+
 The [Get latency and page-fault report](memory_get_tail.md) covers the
 first eight-reader burst, shorter HNSW tests and storage changes.
 
