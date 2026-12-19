@@ -3,8 +3,28 @@ package util
 import (
 	"fmt"
 	"math"
+	"math/rand"
 	"testing"
 )
+
+func TestL2DistancePreservesSumOrder(t *testing.T) {
+	rng := rand.New(rand.NewSource(42))
+	a, b := make([]float32, 1025), make([]float32, 1025)
+	for i := range a {
+		a[i], b[i] = rng.Float32(), rng.Float32()
+	}
+	for n := 0; n <= len(a); n++ {
+		var want float32
+		for i := 0; i < n; i++ {
+			d := a[i] - b[i]
+			want += d * d
+		}
+		got := L2Distance_func(a[:n:n], b[:n:n])
+		if math.Float32bits(got) != math.Float32bits(want) {
+			t.Fatalf("dimension %d: got %v, want %v", n, got, want)
+		}
+	}
+}
 
 func TestCosineDistance_Identical(t *testing.T) {
 	v := []float32{1, 2, 3}

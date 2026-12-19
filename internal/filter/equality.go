@@ -36,21 +36,28 @@ func (f *EqualityFilter) Apply(ctx context.Context, entries []*VectorEntry) ([]*
 			}
 		}
 
-		if entry.Metadata == nil {
-			continue
-		}
-
-		fieldValue, exists := entry.Metadata[f.Field]
-		if !exists {
-			continue
-		}
-
-		if f.valuesEqual(fieldValue, f.Value) {
+		if f.Matches(entry.Metadata) {
 			result = append(result, entry)
 		}
 	}
 
 	return result, nil
+}
+
+// Matches checks a single row without retaining the metadata.
+func (f *EqualityFilter) Matches(metadata map[string]any) bool {
+	value, ok := metadata[f.Field]
+	return ok && f.valuesEqual(value, f.Value)
+}
+
+// Scalar reports whether equality is independent of how storage clones
+// composite values (for instance, an empty slice may become a nil slice).
+func (f *EqualityFilter) Scalar() bool {
+	switch f.Value.(type) {
+	case string, bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64:
+		return true
+	}
+	return false
 }
 
 // Validate checks if the filter configuration is valid

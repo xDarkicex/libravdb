@@ -1,7 +1,10 @@
 package index
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
+	"hash/crc32"
 	"testing"
 
 	"github.com/xDarkicex/libravdb/internal/util"
@@ -55,6 +58,23 @@ func TestNewFlatUsesGenerationCore(t *testing.T) {
 	snapshot, err := idx.SerializeToBytes()
 	if err != nil {
 		t.Fatal(err)
+	}
+	// Compare with the v2 wire format independently of the decoder. The
+	// replaced and deleted versions of "left" must not affect the count.
+	var body util.BinaryEncoder
+	body.WriteUint32(2)
+	body.WriteUint32(uint32(util.L2Distance))
+	body.WriteBool(false)
+	body.WriteUint32(1)
+	body.WriteString("right")
+	body.WriteUint32(2)
+	body.WriteUint64(1)
+	body.WriteVector([]float32{0, 1})
+	want := binary.LittleEndian.AppendUint32([]byte("LIBRAFLT"), 2)
+	want = binary.LittleEndian.AppendUint32(want, crc32.ChecksumIEEE(body.Bytes()))
+	want = append(want, body.Bytes()...)
+	if !bytes.Equal(snapshot, want) {
+		t.Fatalf("flat checkpoint changed: got %x, want %x", snapshot, want)
 	}
 	restored, err := NewFlat(&FlatConfig{Dimension: 2, Metric: util.L2Distance})
 	if err != nil {

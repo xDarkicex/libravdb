@@ -49,7 +49,7 @@ type Database struct {
 	sqlPlanCache      *sqlPlanCache
 	sqlStats          *sqlStatsCounters
 	catalogGeneration atomic.Uint64
-	ddlMu             sync.Mutex // serializes schema mutation through durable publication
+	ddlMu             sync.RWMutex // excludes batch writes during schema mutation and durable publication
 	autoIncrementMu   sync.Mutex
 	autoIncrementNext map[string]uint64
 	defaultGraphMu    sync.Mutex

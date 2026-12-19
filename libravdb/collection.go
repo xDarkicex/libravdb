@@ -23,6 +23,7 @@ import (
 	"github.com/xDarkicex/libravdb/internal/optimizer"
 	"github.com/xDarkicex/libravdb/internal/quant"
 	"github.com/xDarkicex/libravdb/internal/storage"
+	"github.com/xDarkicex/libravdb/internal/storage/singlefile"
 	"github.com/xDarkicex/libravdb/internal/util"
 	offheap "github.com/xDarkicex/memory"
 )
@@ -1455,18 +1456,27 @@ func (c *Collection) insertBatch(ctx context.Context, entries []*index.VectorEnt
 		}
 	}
 
-	for _, entry := range entries {
-		entry.Metadata, err = c.preparePut(ctx, entry.ID, entry.Metadata)
-		if err != nil {
-			return err
-		}
-	}
-
 	release, err := c.acquireWrite(ctx)
 	if err != nil {
 		return err
 	}
 	defer release()
+
+	// Queue before taking the schema lock so waiting batches do not delay DDL.
+	// Keep the catalog stable from validation through the last shard write.
+	if c.db != nil {
+		c.db.ddlMu.RLock()
+		defer c.db.ddlMu.RUnlock()
+	}
+
+	// All rows share the same schema. Resolve the catalog once per batch.
+	plain := c.plainVectorWrites()
+	for _, entry := range entries {
+		entry.Metadata, err = c.preparePutWithSchema(ctx, entry.ID, entry.Metadata, plain)
+		if err != nil {
+			return err
+		}
+	}
 
 	c.mu.RLock()
 	closed := c.closed
@@ -2312,17 +2322,21 @@ func (c *Collection) Get(ctx context.Context, id string) (Record, error) {
 		return Record{}, ErrCollectionClosed
 	}
 
-	// Route to the correct shard for this ID
+	store := c.storage
 	if c.shards != nil {
-		shard := c.getShard(id)
-		entry, err := shard.storage.Get(ctx, id)
+		store = c.getShard(id).storage
+	}
+	// Keep the entry header on the stack. Storage still copies the payload.
+	if native, ok := store.(*singlefile.Collection); ok {
+		var dst index.VectorEntry
+		entry, err := native.GetForMergeInto(ctx, id, nil, &dst)
 		if err != nil {
 			return Record{}, fmt.Errorf("%w: %s", ErrRecordNotFound, id)
 		}
 		return recordFromIndexEntry(entry), nil
 	}
 
-	entry, err := c.storage.Get(ctx, id)
+	entry, err := store.Get(ctx, id)
 	if err != nil {
 		return Record{}, fmt.Errorf("%w: %s", ErrRecordNotFound, id)
 	}
@@ -2490,7 +2504,11 @@ func (c *Collection) plainVectorWrites() bool {
 // preparePut is shared by direct, batched, and transactional puts. Keep a
 // private metadata tree even when no defaults or constraints are present.
 func (c *Collection) preparePut(ctx context.Context, id string, metadata map[string]interface{}) (map[string]interface{}, error) {
-	if c.plainVectorWrites() {
+	return c.preparePutWithSchema(ctx, id, metadata, c.plainVectorWrites())
+}
+
+func (c *Collection) preparePutWithSchema(ctx context.Context, id string, metadata map[string]interface{}, plain bool) (map[string]interface{}, error) {
+	if plain {
 		if metadata == nil {
 			return make(map[string]interface{}), nil
 		}
@@ -3957,9 +3975,11 @@ func (c *Collection) lookupIndexedMetadata(ctx context.Context, field string, va
 			return nil, true, err
 		}
 	}
-	ids := make([]string, 0)
-	seen := make(map[string]struct{})
-	for _, key := range metadataPostingKeys(value) {
+	keys := metadataPostingKeys(value)
+	n := len(c.metadataIndex[field][keys[0]])
+	ids := make([]string, 0, n)
+	seen := make(map[string]struct{}, n)
+	for _, key := range keys {
 		for _, id := range c.metadataIndex[field][key] {
 			if _, exists := seen[id]; exists {
 				continue
@@ -4077,30 +4097,65 @@ func metadataNumericValue(value interface{}) (float64, bool) {
 
 // ListByMetadata returns records where the given metadata field equals the provided value.
 func (c *Collection) ListByMetadata(ctx context.Context, field string, value interface{}) ([]Record, error) {
+	eq := filter.NewEqualityFilter(field, value)
+	if err := eq.Validate(); err != nil {
+		return nil, err
+	}
 	records, indexed, err := c.lookupIndexedMetadata(ctx, field, value)
 	if err != nil {
 		return nil, err
 	}
 	if !indexed {
 		c.metadataLookupFallback.Add(1)
-		records, err = c.ListAll(ctx)
-		if err != nil {
+		return c.scanMetadata(ctx, eq)
+	}
+	// Indexed candidates came from Get and already own their payloads.
+	// Preserve the public projection and avoid retaining rejected rows.
+	result := records[:0]
+	for i, row := range records {
+		if i%1024 == 0 && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if !eq.Matches(row.Metadata) {
+			continue
+		}
+		result = append(result, Record{ID: row.ID, Vector: row.Vector, Metadata: row.Metadata})
+	}
+	clear(records[len(result):])
+	return result, nil
+}
+
+func (c *Collection) scanMetadata(ctx context.Context, eq *filter.EqualityFilter) ([]Record, error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.closed {
+		return nil, ErrCollectionClosed
+	}
+	result := make([]Record, 0)
+	scan := func(store storage.Collection) error {
+		if native, ok := store.(*singlefile.Collection); ok && eq.Scalar() {
+			return native.IterateEqual(ctx, eq, func(row *index.VectorEntry) error {
+				result = append(result, Record{ID: row.ID, Vector: row.Vector, Metadata: row.Metadata})
+				return nil
+			})
+		}
+		return store.Iterate(ctx, func(row *index.VectorEntry) error {
+			if eq.Matches(row.Metadata) {
+				result = append(result, Record{ID: row.ID, Vector: cloneVector(row.Vector), Metadata: cloneMetadata(row.Metadata)})
+			}
+			return ctx.Err()
+		})
+	}
+	if c.shards == nil {
+		if err := scan(c.storage); err != nil {
 			return nil, err
 		}
-	}
-
-	filtered, err := filter.NewEqualityFilter(field, value).Apply(ctx, filterEntriesFromRecords(records))
-	if err != nil {
-		return nil, err
-	}
-
-	result := make([]Record, 0, len(filtered))
-	for _, entry := range filtered {
-		result = append(result, Record{
-			ID:       entry.ID,
-			Vector:   cloneVector(entry.Vector),
-			Metadata: cloneMetadata(entry.Metadata),
-		})
+	} else {
+		for i := range c.shards {
+			if err := scan(c.shards[i].storage); err != nil {
+				return nil, err
+			}
+		}
 	}
 	return result, nil
 }
@@ -4166,7 +4221,10 @@ func (c *Collection) SearchWithGraphFilter(ctx context.Context, vector []float32
 // searchWithGraphFilterAndEf applies a per-query HNSW breadth when supported.
 // Other index backends retain their normal Search behavior.
 func (c *Collection) searchWithGraphFilterAndEf(ctx context.Context, vector []float32, k, ef int, filter GraphFilter) (*SearchResults, error) {
+	return c.searchCandidates(ctx, vector, k, ef, filter, nil)
+}
 
+func (c *Collection) searchCandidates(ctx context.Context, vector []float32, k, ef int, filter GraphFilter, eq *filter.EqualityFilter) (*SearchResults, error) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
@@ -4287,22 +4345,26 @@ func (c *Collection) searchWithGraphFilterAndEf(ctx context.Context, vector []fl
 		if result.Vector == nil || result.Metadata == nil || result.Version == 0 {
 			var entry *index.VectorEntry
 			var getErr error
+			store := c.storage
 			if c.shards != nil {
-				shardStorage := c.shards[indexed.shardIdx].storage
-				id := r.ID
-				if id == "" {
-					id, getErr = shardStorage.GetIDByOrdinal(ctx, r.Ordinal)
-				}
-				if getErr == nil {
-					entry, getErr = shardStorage.Get(ctx, id)
-				}
-			} else {
-				id := r.ID
-				if id == "" {
-					id, getErr = c.storage.GetIDByOrdinal(ctx, r.Ordinal)
-				}
-				if getErr == nil {
-					entry, getErr = c.storage.Get(ctx, id)
+				store = c.shards[indexed.shardIdx].storage
+			}
+			id := r.ID
+			if ordinalOnly {
+				id, getErr = store.GetIDByOrdinal(ctx, r.Ordinal)
+			}
+			if getErr == nil {
+				// Keep rejected candidates in the original top-k window.
+				// Ordinal-only hits still need vectors for exact rescoring.
+				if native, ok := store.(*singlefile.Collection); ok {
+					var dst index.VectorEntry
+					if !ordinalOnly && result.Metadata == nil {
+						entry, getErr = native.GetIfEqual(id, eq, &dst)
+					} else {
+						entry, getErr = native.GetForMergeInto(ctx, id, nil, &dst)
+					}
+				} else {
+					entry, getErr = store.Get(ctx, id)
 				}
 			}
 			if getErr == nil {
