@@ -1,27 +1,18 @@
-# Phase 0 · memory v1.3.0 and v1.4.0
+# Phase 0 · memory v1.3.0 and v1.4.1
 
-**Hold the upgrade for review.** After loading 10,000 HNSW vectors, median scannable heap fell 8.6% and live heap fell 5.7%. Single-reader indexed metadata throughput on the same fixture also fell. This repeated in every short and extended pair. Top-10 throughput moved by +1.8% on one reader and +1.2% on eight. The results support a narrower claim about retained heap, with no general throughput gain established.
+The 10k HNSW fixture retained less scannable heap after ingest (5.51 → 5.04 MiB) and less live heap (8.45 → 7.97 MiB). Extended metadata throughput was nearly unchanged (9,825 → 9,815 calls/s, three wins in six pairs), although median GC cycles rose from 250.5 to 259. Top-10 throughput changed by −0.3% with one reader and +1.0% with eight.
 
-With flat indexing, increasing cardinality from 10,000 to 100,000 grew the v1.4.0 scannable heap from 4.98 to 45.56 MiB. At 100,000 rows, each indexed metadata lookup returned 1,000 records and allocated about 2.12 MB in 8,047 allocations. Filtered vector queries allocated about 116 KB versus 12 KB for top-10. Measure posting lookup separately from materializing records when evaluating ordinal postings. Compare selection vectors with the same results and predicates before drawing conclusions about filtering.
+**Review flat throughput before merging.** Flat 10k ingest lost all twelve pairs (−3.0% in the main suite and −1.7% during extended setup). Flat 100k single-reader Get lost all six pairs (−2.4%). Flat 10k metadata flipped from −13.2% in short runs to +6.2% in extended runs. There is no consistent overall speedup.
 
-## Longer read confirmation
-
-[Six additional pairs](memory_phase0_reads.csv) used the same 10k fixtures, 10,000 metadata queries and 1,000,000 gets per run. The initial 10.4% drop for single-reader flat gets narrowed to 0.9%. HNSW metadata still regressed by 6.8%. The number of GC cycles increased for the same lookup count. This correlation does not establish the cause. Profile that path before accepting a throughput tradeoff.
-
-| Index | Phase | v1.3/s | v1.4/s | Change | Wins | GC cycles | p99 µs |
-|---|---|---:|---:|---:|---:|---:|---:|
-| flat | metadata | 9579 | 9375 | -2.1% | 4/6 | 271 → 271 | 329.5 → 342.5 |
-| flat | get | 1524882 | 1510663 | -0.9% | 3/6 | 65 → 65 | 2.0 → 1.9 |
-| hnsw | metadata | 9941 | 9268 | -6.8% | 0/6 | 248 → 260 | 330.5 → 345.1 |
-| hnsw | get | 1534944 | 1525409 | -0.6% | 1/6 | 62.5 → 64 | 1.9 → 2.0 |
+The [previous v1.4.0 report](https://github.com/xDarkicex/libraVDB/blob/0512d969/benchmark/memory_phase0.md) used separate runs. This comparison measures the whole upgrade from v1.3.0, so it cannot isolate the effect of the IDMap patch.
 
 ## Concurrent write finding
 
-An exploratory 100k flat run on v1.3.0 failed with `flat generation changed before publication` during update. To reproduce the workload, change the mixed phase worker count from 10 to 8 while keeping the modulo-10 write schedule. Four workers then issue updates. Three follow-up runs of this variant passed on v1.4.0. The failure is intermittent. The delete path in [flatWrapper](../internal/index/interfaces.go) can surface a publication conflict, and this dependency change does not alter that code. The tables use fresh runs with a single writer on both versions. No failed calls were retried or counted as successes.
+During the earlier v1.4.0 comparison, an exploratory 100k flat run on v1.3.0 failed with `flat generation changed before publication` during update. To reproduce the workload, change the mixed phase worker count from 10 to 8 while keeping the modulo-10 write schedule. Four workers then issue updates. Three follow-up runs of this variant passed on v1.4.0. The failure is intermittent. The delete path in [flatWrapper](../internal/index/interfaces.go) can surface a publication conflict, and this dependency change does not alter that code. The tables use fresh runs with a single writer on both versions. No failed calls were retried or counted as successes.
 
 ## Method
 
-- Base `7c7a0f10`, Windows amd64, Intel Core Ultra 5 236V, eight logical CPUs, Go 1.27.5, default GC and scheduler settings. Measurements were local on a shared machine. No CPU pinning.
+- Benchmark source `0512d969`, Windows amd64, Intel Core Ultra 5 236V, eight logical CPUs, Go 1.27.5, default GC and scheduler settings. Measurements were local on a shared machine. No CPU pinning.
 - [PowerShell runner](run_memory_baseline.ps1) builds each test binary from the same source using separate temporary module files. It alternates which version goes first for six pairs. Each fixture starts in a fresh process with a fresh file and default synchronous durability. No workload runs in parallel with another fixture.
 - [Workload](cmd/report/baseline_test.go) uses a fixed seed, 128-dimensional float32 vectors, L2, 100 equally populated indexed buckets, and 256 query vectors. HNSW uses M=16, efConstruction=100, efSearch=64. The flat fixtures cover 10k and 100k rows. HNSW covers 10k. These measurements do not establish million-row behavior.
 - Ingest includes ID, metadata and vector construction and 1,000-row batch inserts. At 10k there are only ten batch observations per run, so p99 is the slowest batch. After loading, verify live cardinality and warm up lookup, top-10 and filtered search 16 times each.
@@ -31,100 +22,107 @@ An exploratory 100k flat run on v1.3.0 failed with `flat generation changed befo
 - RSS is the Windows process working set or Linux VmRSS. Peak is the process high-water mark through that phase. These include resident mappings and runtime overhead. Subtracting heap usage does not isolate off-heap allocation. The allocator exposes per-pool statistics but LibraVDB has no aggregate counter for all active and reserved mappings.
 - [Raw samples](memory_phase0.csv) include totals, phase counts and timings. Divide Bytes and Allocs by Calls × Units for normalized values. One sample per phase per process is the unit of comparison. The table uses descriptive statistics. Small differences and extreme percentiles need confirmation under controlled load.
 
+[Extended samples](memory_phase0_reads.csv) use `-LongReads` for 10,000 metadata lookups and one million Gets per fresh 10k fixture after the same setup. Each table shows medians of six runs per version, with **v1.3.0 / v1.4.1** in each paired cell. Wins count higher v1.4.1 throughput. Ingest measures rows/s and batch latency. Other phases measure calls/s and call latency. Allocation figures are per row or call. GC figures cover a whole phase.
+
 ## Paired throughput and latency
 
-Each row gives the median of six runs per version. Change compares the two medians. Wins count pairs where v1.4.0 completed more units per second. Latency columns give the median of run percentiles in microseconds. Ingest throughput counts rows, while ingest latencies cover whole batches. Other rates count calls per second.
+| Fixture | Phase | Workers | Units/s | Change | Wins / 6 | p50 µs | p95 µs | p99 µs |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| flat 10k | filtered | 1 | 1589.19 / 1588.44 | -0.0% | 3 | 571.45 / 567.45 | 891.60 / 894.95 | 1088.10 / 1080.15 |
+| flat 10k | get | 1 | 1316129.35 / 1289187.41 | -2.0% | 4 | 0.50 / 0.50 | 0.95 / 1.00 | 3.15 / 3.20 |
+| flat 10k | get | 8 | 2901083.52 / 2810467.70 | -3.1% | 2 | 1.00 / 1.00 | 2.95 / 2.95 | 15.10 / 18.20 |
+| flat 10k | ingest | 1 | 141904.65 / 137596.69 | -3.0% | 0 | 6879.30 / 7218.40 | 8761.25 / 9291.90 | 8761.25 / 9291.90 |
+| flat 10k | metadata | 1 | 10784.98 / 9366.65 | -13.2% | 0 | 66.35 / 68.80 | 218.45 / 227.45 | 326.10 / 365.85 |
+| flat 10k | mixed | 10 | 8966.64 / 8940.96 | -0.3% | 3 | 0.80 / 0.70 | 1059.50 / 1065.25 | 1454.45 / 1442.10 |
+| flat 10k | top10 | 1 | 1914.38 / 1919.48 | 0.3% | 3 | 482.45 / 481.00 | 731.60 / 718.70 | 957.10 / 888.30 |
+| flat 10k | top10 | 8 | 9951.09 / 9765.67 | -1.9% | 2 | 719.15 / 699.00 | 968.40 / 982.55 | 1934.70 / 1940.20 |
+| flat 10k | update | 1 | 871.92 / 872.08 | 0.0% | 1 | 1068.35 / 1073.90 | 1610.05 / 1619.30 | 1856.25 / 2067.95 |
+| flat 100k | filtered | 1 | 172.76 / 173.92 | 0.7% | 4 | 5709.15 / 5653.80 | 6327.65 / 6338.90 | 6578.90 / 6461.15 |
+| flat 100k | get | 1 | 1092893.92 / 1066279.84 | -2.4% | 0 | 0.70 / 0.70 | 1.15 / 1.20 | 1.80 / 1.80 |
+| flat 100k | get | 8 | 3363314.66 / 3447227.54 | 2.5% | 4 | 1.30 / 1.25 | 2.60 / 2.55 | 8.95 / 9.10 |
+| flat 100k | ingest | 1 | 97206.38 / 95872.32 | -1.4% | 1 | 6898.20 / 6932.35 | 13646.50 / 14548.35 | 46035.45 / 50620.70 |
+| flat 100k | metadata | 1 | 1039.65 / 1046.10 | 0.6% | 4 | 772.25 / 769.70 | 1887.40 / 1867.20 | 2572.50 / 2407.25 |
+| flat 100k | mixed | 10 | 8858.19 / 8753.73 | -1.2% | 3 | 1.30 / 1.00 | 1073.40 / 1076.10 | 1473.05 / 1501.25 |
+| flat 100k | top10 | 1 | 176.35 / 176.59 | 0.1% | 3 | 5566.85 / 5566.40 | 6241.20 / 6295.60 | 6533.90 / 6598.15 |
+| flat 100k | top10 | 8 | 954.75 / 962.33 | 0.8% | 5 | 8281.25 / 8282.45 | 9134.70 / 9097.75 | 10289.90 / 9946.70 |
+| flat 100k | update | 1 | 866.38 / 867.91 | 0.2% | 1 | 1070.60 / 1082.95 | 1649.30 / 1677.00 | 2121.65 / 2216.90 |
+| hnsw 10k | filtered | 1 | 1350.60 / 1341.75 | -0.7% | 3 | 673.65 / 678.40 | 1080.55 / 1105.50 | 1359.10 / 1377.80 |
+| hnsw 10k | get | 1 | 1228178.50 / 1286263.49 | 4.7% | 4 | 0.50 / 0.50 | 0.90 / 0.95 | 2.95 / 3.20 |
+| hnsw 10k | get | 8 | 2966252.95 / 2860813.83 | -3.6% | 1 | 1.00 / 1.00 | 2.95 / 2.85 | 15.35 / 14.15 |
+| hnsw 10k | ingest | 1 | 11100.73 / 10966.88 | -1.2% | 4 | 83226.65 / 85749.50 | 128516.25 / 131466.50 | 128516.25 / 131466.50 |
+| hnsw 10k | metadata | 1 | 11236.79 / 10986.43 | -2.2% | 1 | 61.90 / 64.35 | 221.25 / 225.20 | 330.90 / 310.75 |
+| hnsw 10k | mixed | 10 | 5551.34 / 5542.08 | -0.2% | 4 | 0.75 / 0.75 | 1779.10 / 1780.60 | 2237.60 / 2204.75 |
+| hnsw 10k | top10 | 1 | 1694.62 / 1689.90 | -0.3% | 2 | 535.80 / 536.65 | 903.75 / 904.90 | 1122.95 / 1132.95 |
+| hnsw 10k | top10 | 8 | 8396.89 / 8478.11 | 1.0% | 4 | 898.10 / 886.40 | 1191.95 / 1196.10 | 2173.10 / 2179.40 |
+| hnsw 10k | update | 1 | 470.71 / 474.90 | 0.9% | 2 | 2039.60 / 2031.30 | 3091.70 / 3133.45 | 3723.10 / 3924.50 |
 
-| Index / rows | Phase | Workers | v1.3/s | v1.4/s | Change | Wins | v1.3 p99 | v1.4 p50 | v1.4 p95 | v1.4 p99 |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| flat 10000 | ingest | 1 | 140317 | 138449 | -1.3% | 3/6 | 9026.2 | 7212.1 | 9028.4 | 9028.4 |
-| flat 10000 | metadata | 1 | 9588 | 9462 | -1.3% | 3/6 | 343.3 | 66.1 | 225.5 | 352.4 |
-| flat 10000 | get | 1 | 1334259 | 1195688 | -10.4% | 2/6 | 3.1 | 0.5 | 1.0 | 3.2 |
-| flat 10000 | get | 8 | 2882632 | 2878866 | -0.1% | 3/6 | 18.2 | 1.0 | 3.1 | 17.1 |
-| flat 10000 | top10 | 1 | 1885 | 1882 | -0.2% | 3/6 | 1026.8 | 483.1 | 806.5 | 1009.3 |
-| flat 10000 | top10 | 8 | 9519 | 9420 | -1.0% | 2/6 | 2266.9 | 722.7 | 1114.3 | 2399.1 |
-| flat 10000 | filtered | 1 | 1558 | 1566 | 0.5% | 4/6 | 1169.9 | 571.5 | 951.3 | 1150.3 |
-| flat 10000 | update | 1 | 853 | 860 | 0.8% | 3/6 | 2253.7 | 1072.6 | 1761.1 | 2274.3 |
-| flat 10000 | mixed | 10 | 8579 | 8706 | 1.5% | 5/6 | 1534.0 | 1.0 | 1059.3 | 1556.3 |
-| hnsw 10000 | ingest | 1 | 10318 | 10761 | 4.3% | 5/6 | 141566.6 | 85365.5 | 139666.5 | 139666.5 |
-| hnsw 10000 | metadata | 1 | 10854 | 10160 | -6.4% | 0/6 | 343.4 | 65.3 | 237.1 | 346.8 |
-| hnsw 10000 | get | 1 | 1234938 | 1374566 | 11.3% | 4/6 | 3.0 | 0.5 | 1.0 | 3.2 |
-| hnsw 10000 | get | 8 | 2806496 | 2905585 | 3.5% | 4/6 | 17.4 | 1.0 | 2.9 | 14.2 |
-| hnsw 10000 | top10 | 1 | 1564 | 1591 | 1.8% | 4/6 | 1329.7 | 560.3 | 1034.3 | 1309.7 |
-| hnsw 10000 | top10 | 8 | 8198 | 8293 | 1.2% | 5/6 | 2673.4 | 892.8 | 1316.5 | 2650.4 |
-| hnsw 10000 | filtered | 1 | 1273 | 1294 | 1.7% | 5/6 | 1544.8 | 678.3 | 1252.8 | 1505.2 |
-| hnsw 10000 | update | 1 | 457 | 463 | 1.3% | 3/6 | 4042.1 | 2082.1 | 3150.6 | 3922.8 |
-| hnsw 10000 | mixed | 10 | 5367 | 5389 | 0.4% | 4/6 | 2333.4 | 0.8 | 1813.6 | 2339.1 |
-| flat 100000 | ingest | 1 | 96135 | 95408 | -0.8% | 3/6 | 47468.5 | 7066.8 | 13826.2 | 48013.7 |
-| flat 100000 | metadata | 1 | 1006 | 1013 | 0.7% | 4/6 | 2827.9 | 787.6 | 1913.1 | 2739.9 |
-| flat 100000 | get | 1 | 1040343 | 1047291 | 0.7% | 5/6 | 1.9 | 0.8 | 1.2 | 1.9 |
-| flat 100000 | get | 8 | 3092031 | 3364821 | 8.8% | 5/6 | 8.8 | 1.3 | 2.6 | 9.0 |
-| flat 100000 | top10 | 1 | 169 | 177 | 4.9% | 6/6 | 7307.3 | 5484.0 | 6532.6 | 6857.6 |
-| flat 100000 | top10 | 8 | 933 | 888 | -4.8% | 2/6 | 10989.5 | 8574.8 | 11235.6 | 15501.8 |
-| flat 100000 | filtered | 1 | 170 | 172 | 1.7% | 4/6 | 7260.9 | 5646.2 | 6571.9 | 6867.9 |
-| flat 100000 | update | 1 | 848 | 841 | -0.9% | 2/6 | 2177.4 | 1091.3 | 1765.5 | 2227.8 |
-| flat 100000 | mixed | 10 | 8597 | 8655 | 0.7% | 3/6 | 1569.0 | 1.2 | 1072.0 | 1539.9 |
+## Extended reads and setup
+
+| Fixture | Phase | Workers | Units/s | Change | Wins / 6 | p50 µs | p95 µs | p99 µs |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| flat 10k | get | 1 | 1565841.35 / 1571970.57 | 0.4% | 5 | 0.40 / 0.45 | 0.85 / 0.80 | 1.85 / 1.70 |
+| flat 10k | ingest | 1 | 141213.43 / 138852.17 | -1.7% | 0 | 6888.55 / 6958.50 | 8927.15 / 9379.95 | 8927.15 / 9379.95 |
+| flat 10k | metadata | 1 | 9345.83 / 9923.38 | 6.2% | 5 | 66.90 / 66.80 | 220.65 / 216.95 | 325.65 / 306.20 |
+| hnsw 10k | get | 1 | 1552290.70 / 1546077.54 | -0.4% | 3 | 0.50 / 0.50 | 0.90 / 0.90 | 1.85 / 1.80 |
+| hnsw 10k | ingest | 1 | 11186.03 / 11190.79 | 0.0% | 3 | 81505.65 / 82799.60 | 129288.45 / 129601.35 | 129288.45 / 129601.35 |
+| hnsw 10k | metadata | 1 | 9825.21 / 9814.99 | -0.1% | 3 | 65.50 / 66.30 | 220.05 / 216.90 | 317.10 / 305.90 |
 
 ## Heap and working set after ingest
 
-Median MiB after the forced collection, except for the process high-water mark. Each cell reads v1.3.0 → v1.4.0.
-
-| Fixture | Live heap | Scannable heap | Working set | Peak working set | Heap objects |
-|---|---:|---:|---:|---:|---:|
-| flat 10000 | 7.66 → 7.65 | 4.99 → 4.98 | 39.20 → 39.05 | 41.53 → 41.48 | 50738 → 50714 |
-| hnsw 10000 | 8.45 → 7.96 | 5.51 → 5.04 | 61.03 → 59.69 | 61.03 → 59.69 | 50907 → 50858 |
-| flat 100000 | 61.08 → 61.06 | 45.58 → 45.56 | 413.60 → 410.67 | 459.03 → 456.11 | 531508 → 531438 |
+| Fixture | Phase | Workers | Live MiB | Scannable MiB | Objects | RSS MiB | Peak MiB |
+|---|---|---:|---:|---:|---:|---:|---:|
+| flat 10k | ingest | 1 | 7.66 / 7.65 | 4.99 / 4.98 | 50731 / 50716 | 39.22 / 39.35 | 41.51 / 41.43 |
+| flat 100k | ingest | 1 | 61.09 / 61.07 | 45.59 / 45.57 | 531511 / 531427 | 420.66 / 424.22 | 468.21 / 469.63 |
+| hnsw 10k | ingest | 1 | 8.45 / 7.97 | 5.51 / 5.04 | 50912 / 50854 | 60.99 / 59.57 | 60.99 / 59.57 |
 
 ## Allocation and GC costs
 
-Bytes and allocations are per completed unit. GC cycles, aggregate pause time and GC CPU time are process totals during each phase. Each cell reads v1.3.0 → v1.4.0.
-
-| Fixture / phase / workers | B/unit | Allocs/unit | Cycles | Pause ms | GC CPU ms |
-|---|---:|---:|---:|---:|---:|
-| flat 10000 ingest 1 | 2774 → 2773 | 12.33 → 12.32 | 6.0 → 6.0 | 0.77 → 0.26 | 10.79 → 5.41 |
-| flat 10000 metadata 1 | 209649 → 209654 | 830.01 → 830.02 | 27.0 → 26.5 | 0.00 → 0.00 | 58.03 → 64.38 |
-| flat 10000 get 1 | 968 → 968 | 8.99 → 8.99 | 12.0 → 12.0 | 0.00 → 0.00 | 32.79 → 22.11 |
-| flat 10000 get 8 | 968 → 968 | 8.99 → 8.99 | 9.0 → 9.0 | 1.19 → 1.81 | 43.05 → 43.81 |
-| flat 10000 top10 1 | 11640 → 11640 | 90.97 → 90.97 | 2.0 → 2.0 | 0.00 → 0.00 | 1.95 → 3.04 |
-| flat 10000 top10 8 | 11640 → 11640 | 90.97 → 90.97 | 3.0 → 3.0 | 2.29 → 2.31 | 19.45 → 15.64 |
-| flat 10000 filtered 1 | 115889 → 115889 | 731.79 → 731.79 | 17.0 → 17.0 | 0.00 → 0.00 | 48.81 → 45.55 |
-| flat 10000 update 1 | 7339 → 7089 | 83.09 → 74.07 | 0.0 → 0.0 | 0.00 → 0.00 | 0.00 → 0.00 |
-| flat 10000 mixed 10 | 1615 → 1589 | 16.34 → 15.44 | 1.0 → 1.0 | 0.00 → 0.00 | 3.98 → 2.56 |
-| hnsw 10000 ingest 1 | 2589 → 2589 | 12.31 → 12.31 | 6.0 → 6.0 | 0.00 → 0.29 | 5.00 → 7.81 |
-| hnsw 10000 metadata 1 | 209649 → 209649 | 830.01 → 830.01 | 24.0 → 26.0 | 0.75 → 1.03 | 67.48 → 69.52 |
-| hnsw 10000 get 1 | 968 → 968 | 8.99 → 8.99 | 11.0 → 12.0 | 0.00 → 0.00 | 25.22 → 33.03 |
-| hnsw 10000 get 8 | 968 → 968 | 8.99 → 8.99 | 8.0 → 8.0 | 2.60 → 4.75 | 35.27 → 35.43 |
-| hnsw 10000 top10 1 | 12264 → 12264 | 100.00 → 100.00 | 4.0 → 4.0 | 0.00 → 0.00 | 8.73 → 7.25 |
-| hnsw 10000 top10 8 | 12264 → 12264 | 100.00 → 100.00 | 6.0 → 6.0 | 4.48 → 4.17 | 42.63 → 35.05 |
-| hnsw 10000 filtered 1 | 123097 → 123091 | 830.95 → 830.95 | 32.0 → 34.0 | 1.41 → 2.06 | 98.38 → 100.78 |
-| hnsw 10000 update 1 | 6229 → 6231 | 50.82 → 50.85 | 0.0 → 0.0 | 0.00 → 0.00 | 0.00 → 0.00 |
-| hnsw 10000 mixed 10 | 1500 → 1504 | 13.11 → 13.12 | 0.0 → 1.0 | 0.00 → 0.00 | 0.00 → 2.00 |
-| flat 100000 ingest 1 | 5449 → 5450 | 12.16 → 12.16 | 19.0 → 19.0 | 1.77 → 0.99 | 179.47 → 177.81 |
-| flat 100000 metadata 1 | 2124705 → 2124705 | 8047.01 → 8047.01 | 39.0 → 39.0 | 0.75 → 1.26 | 1296.97 → 1316.68 |
-| flat 100000 get 1 | 968 → 968 | 9.00 → 9.00 | 2.0 → 2.0 | 0.00 → 0.00 | 53.62 → 50.57 |
-| flat 100000 get 8 | 968 → 968 | 9.00 → 9.00 | 1.0 → 1.0 | 0.00 → 0.00 | 30.17 → 32.58 |
-| flat 100000 top10 1 | 11658 → 11658 | 91.02 → 91.02 | 0.0 → 0.0 | 0.00 → 0.00 | 0.00 → 0.00 |
-| flat 100000 top10 8 | 11658 → 11658 | 91.00 → 91.00 | 0.0 → 0.0 | 0.00 → 0.00 | 0.00 → 0.00 |
-| flat 100000 filtered 1 | 116060 → 116060 | 732.00 → 732.00 | 0.0 → 0.0 | 0.00 → 0.00 | 0.00 → 0.00 |
-| flat 100000 update 1 | 7449 → 7195 | 83.11 → 74.05 | 0.0 → 0.0 | 0.00 → 0.00 | 0.00 → 0.00 |
-| flat 100000 mixed 10 | 1611 → 1585 | 16.34 → 15.44 | 0.0 → 0.0 | 0.00 → 0.00 | 0.00 → 0.00 |
+| Fixture | Phase | Workers | Bytes/unit | Allocs/unit | GC cycles | Pause ms | GC CPU ms |
+|---|---|---:|---:|---:|---:|---:|---:|
+| flat 10k | filtered | 1 | 115887.5 / 115887.4 | 731.79 / 731.79 | 16.0 / 16.0 | 0.252 / 0.733 | 42.67 / 46.95 |
+| flat 10k | get | 1 | 967.9 / 967.9 | 8.99 / 8.99 | 12.0 / 12.0 | 0.286 / 0.166 | 27.48 / 25.25 |
+| flat 10k | get | 8 | 968.0 / 968.0 | 8.99 / 8.99 | 9.0 / 9.0 | 0.500 / 2.162 | 35.09 / 48.42 |
+| flat 10k | ingest | 1 | 2773.9 / 2772.8 | 12.33 / 12.32 | 6.0 / 6.0 | 0.517 / 0.255 | 11.42 / 8.41 |
+| flat 10k | metadata | 1 | 209654.0 / 209651.7 | 830.02 / 830.02 | 27.0 / 27.0 | 1.529 / 0.515 | 61.07 / 67.58 |
+| flat 10k | mixed | 10 | 1614.4 / 1562.9 | 16.34 / 14.53 | 1.0 / 1.0 | 0.000 / 0.000 | 4.67 / 4.23 |
+| flat 10k | top10 | 1 | 11640.2 / 11640.2 | 90.97 / 90.97 | 2.0 / 2.0 | 0.000 / 0.078 | 0.30 / 4.47 |
+| flat 10k | top10 | 8 | 11640.1 / 11640.1 | 90.97 / 90.97 | 3.0 / 3.0 | 3.808 / 3.169 | 20.25 / 17.04 |
+| flat 10k | update | 1 | 7342.3 / 6831.9 | 83.11 / 65.02 | 0.0 / 0.0 | 0.000 / 0.000 | 0.00 / 0.00 |
+| flat 100k | filtered | 1 | 116059.8 / 116059.8 | 732.00 / 732.00 | 0.0 / 0.0 | 0.000 / 0.000 | 0.00 / 0.00 |
+| flat 100k | get | 1 | 968.0 / 968.0 | 9.00 / 9.00 | 2.0 / 2.0 | 0.000 / 0.000 | 52.94 / 51.82 |
+| flat 100k | get | 8 | 968.0 / 968.0 | 9.00 / 9.00 | 1.0 / 1.0 | 0.000 / 0.000 | 27.58 / 31.64 |
+| flat 100k | ingest | 1 | 5449.9 / 5449.1 | 12.16 / 12.15 | 19.0 / 19.0 | 1.564 / 0.555 | 217.36 / 176.26 |
+| flat 100k | metadata | 1 | 2124707.8 / 2124707.5 | 8047.02 / 8047.01 | 40.0 / 39.0 | 1.165 / 2.199 | 1291.67 / 1293.01 |
+| flat 100k | mixed | 10 | 1610.4 / 1559.4 | 16.34 / 14.53 | 0.0 / 0.0 | 0.000 / 0.000 | 0.00 / 0.00 |
+| flat 100k | top10 | 1 | 11658.1 / 11658.3 | 91.02 / 91.02 | 0.0 / 0.0 | 0.000 / 0.000 | 0.00 / 0.00 |
+| flat 100k | top10 | 8 | 11658.1 / 11658.1 | 91.01 / 91.01 | 0.0 / 0.0 | 0.000 / 0.000 | 0.00 / 0.00 |
+| flat 100k | update | 1 | 7443.5 / 6946.9 | 83.06 / 65.07 | 0.0 / 0.0 | 0.000 / 0.000 | 0.00 / 0.00 |
+| hnsw 10k | filtered | 1 | 123096.4 / 123085.1 | 830.96 / 830.94 | 31.5 / 34.0 | 1.460 / 1.080 | 108.12 / 90.96 |
+| hnsw 10k | get | 1 | 967.9 / 967.9 | 8.99 / 8.99 | 11.0 / 12.0 | 0.000 / 0.000 | 31.37 / 25.65 |
+| hnsw 10k | get | 8 | 968.0 / 967.9 | 8.99 / 8.99 | 8.0 / 9.0 | 1.676 / 2.465 | 33.04 / 25.76 |
+| hnsw 10k | ingest | 1 | 2589.5 / 2589.5 | 12.31 / 12.31 | 6.0 / 6.0 | 0.000 / 0.000 | 4.20 / 12.58 |
+| hnsw 10k | metadata | 1 | 209648.5 / 209648.6 | 830.01 / 830.01 | 24.5 / 26.0 | 0.000 / 1.759 | 62.24 / 61.14 |
+| hnsw 10k | mixed | 10 | 1499.2 / 1501.7 | 13.11 / 13.11 | 0.0 / 1.0 | 0.000 / 0.000 | 0.00 / 2.47 |
+| hnsw 10k | top10 | 1 | 12264.1 / 12264.1 | 100.00 / 100.00 | 4.0 / 4.0 | 0.497 / 0.000 | 8.12 / 9.14 |
+| hnsw 10k | top10 | 8 | 12264.1 / 12264.1 | 100.00 / 100.00 | 6.0 / 6.0 | 4.118 / 3.625 | 30.72 / 41.31 |
+| hnsw 10k | update | 1 | 6227.9 / 6230.0 | 50.81 / 50.81 | 0.0 / 0.0 | 0.000 / 0.000 | 0.00 / 0.00 |
 
 ## Full single-client report
 
-One pass per version of the existing [13-workload report](cmd/report/main.go) using `-scale 1000 -samples 1000`, v1.3.0 first. Each pass starts with a fresh database and runs all phases in order. This suite uses 3D vectors and includes system sampling. Use these as coverage and a reference for future runs. Single passes cannot establish a speedup or isolate allocator effects. Rates are operations per second, p99 is in microseconds.
+One pass per version of the [13-workload report](cmd/report/main.go) using `-scale 1000 -samples 1000`, v1.3.0 first. Each pass uses a fresh database, 3D vectors and system sampling. Single passes provide coverage only. Rates are operations per second and p99 is in microseconds.
 
-| Area | Operation | v1.3/s | v1.4/s | v1.3 p99 | v1.4 p99 |
+| Area | Operation | v1.3.0/s | v1.4.1/s | v1.3.0 p99 | v1.4.1 p99 |
 |---|---|---:|---:|---:|---:|
-| Relational | Point lookup | 16952.63 | 16797.58 | 220.700 | 227.000 |
-| Relational | Filtered range scan | 2851.78 | 2884.31 | 814.200 | 871.200 |
-| Relational | Write/update | 880.15 | 846.05 | 2136.900 | 2498.500 |
-| Vector | Top-K similarity search | 61822.66 | 59967.86 | 67.000 | 63.500 |
-| Vector | Filtered vector search | 1296.96 | 1123.41 | 1708.300 | 2485.200 |
-| Vector | Insert | 667.41 | 683.05 | 2765.600 | 2730.800 |
-| Graph | 1-hop traversal | 635.47 | 681.11 | 4944.100 | 2825.800 |
-| Graph | Multi-hop traversal | 679.68 | 753.62 | 4360.500 | 2496.100 |
-| Graph | Edge write | 2601.34 | 2712.03 | 901.500 | 1026.300 |
-| Temporal | Point-in-time AS OF | 3062.97 | 2945.66 | 1021.600 | 1016.800 |
-| Temporal | Time-range scan | 687.65 | 699.01 | 2644.000 | 2475.200 |
-| Temporal | Timestamped append | 541.42 | 667.10 | 11181.700 | 2679.800 |
-| Hybrid | Historical vector search | 1654.53 | 1670.52 | 1882.600 | 1726.700 |
+| Relational | Point lookup | 18143.35 | 17248.67 | 173.700 | 198.700 |
+| Relational | Filtered range scan | 2958.38 | 2956.95 | 794.200 | 802.400 |
+| Relational | Write/update | 858.56 | 907.85 | 2101.500 | 1848.900 |
+| Vector | Top-K similarity search | 63692.64 | 64786.56 | 56.200 | 52.700 |
+| Vector | Filtered vector search | 1301.84 | 1274.64 | 1762.100 | 1614.700 |
+| Vector | Insert | 664.91 | 683.37 | 2639.900 | 2554.000 |
+| Graph | 1-hop traversal | 713.79 | 705.60 | 2570.900 | 2573.600 |
+| Graph | Multi-hop traversal | 739.48 | 787.22 | 3118.300 | 2328.300 |
+| Graph | Edge write | 2588.04 | 2999.70 | 881.500 | 663.400 |
+| Temporal | Point-in-time AS OF | 3140.47 | 3067.30 | 942.500 | 1013.400 |
+| Temporal | Time-range scan | 722.64 | 716.34 | 2334.800 | 2229.600 |
+| Temporal | Timestamped append | 675.46 | 678.31 | 2549.600 | 2594.900 |
+| Hybrid | Historical vector search | 1689.95 | 1738.30 | 1672.400 | 1587.700 |

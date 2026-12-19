@@ -14,7 +14,7 @@ try {
         $fixtures = 'flat:10000','hnsw:10000'
         $phases = 3
     }
-    foreach ($version in 'v1.3.0','v1.4.0') {
+    foreach ($version in 'v1.3.0','v1.4.1') {
         $mod = Join-Path $work "$version.mod"
         Copy-Item go.mod $mod
         Copy-Item go.sum (Join-Path $work "$version.sum")
@@ -26,7 +26,7 @@ try {
         if ($selected -ne "github.com/xDarkicex/memory $version") { throw "Unexpected module $selected" }
     }
     foreach ($pair in 1..$Pairs) {
-        $order = 'v1.3.0','v1.4.0'
+        $order = 'v1.3.0','v1.4.1'
         if ($pair % 2 -eq 0) { [array]::Reverse($order) }
         foreach ($fixture in $fixtures) {
             $env:LIBRAVDB_BASELINE, $env:LIBRAVDB_ROWS = $fixture.Split(':')
