@@ -4,8 +4,17 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 )
+
+func pageFaults(t *testing.T) uint64 {
+	var usage syscall.Rusage
+	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &usage); err != nil {
+		t.Fatal(err)
+	}
+	return uint64(usage.Minflt) + uint64(usage.Majflt)
+}
 
 func residentBytes(t *testing.T) (uint64, uint64) {
 	data, err := os.ReadFile("/proc/self/status")

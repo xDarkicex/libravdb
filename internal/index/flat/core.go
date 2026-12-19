@@ -215,6 +215,12 @@ func (idx *Core) VisitVisible(visit func(record.RecordRef) error) error {
 		return nil
 	}
 	defer snapshot.Release()
+	return VisitVisible(snapshot, visit)
+}
+
+// VisitVisible visits a caller-pinned generation. Multiple passes over the
+// same generation see the same rows even during concurrent publication.
+func VisitVisible(snapshot *record.Generation, visit func(record.RecordRef) error) error {
 	for generation := snapshot; generation != nil; generation = generation.Parent() {
 		for i := 0; i < generation.SegmentLen(); i++ {
 			ref := generation.SegmentAt(i)

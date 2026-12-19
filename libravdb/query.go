@@ -384,7 +384,13 @@ func (qb *QueryBuilder) Execute() (*SearchResults, error) {
 	}
 
 	// Get initial search results from vector index
-	result, err := qb.collection.searchWithGraphFilterAndEf(qb.ctx, qb.vector, qb.getSearchLimit(), qb.efSearch, execFilter)
+	var eq *filter.EqualityFilter
+	if len(optimizedFilters) == 1 {
+		if predicate, ok := optimizedFilters[0].(*filter.EqualityFilter); ok && predicate.Scalar() {
+			eq = predicate
+		}
+	}
+	result, err := qb.collection.searchCandidates(qb.ctx, qb.vector, qb.getSearchLimit(), qb.efSearch, execFilter, eq)
 	if err != nil {
 		return nil, err
 	}

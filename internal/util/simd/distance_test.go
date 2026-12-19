@@ -534,12 +534,14 @@ func TestL2Batch8PtrArchitectureAPI(t *testing.T) {
 	if !HasL2Batch8Ptr() {
 		t.Skip("x8 pointer SIMD is unavailable on this CPU")
 	}
-	for _, n := range []int{16, 17, 64, 255, 256, 768} {
+	for _, n := range []int{1, 7, 8, 9, 16, 17, 64, 127, 128, 129, 255, 256, 768} {
 		vectors := make([][]float32, 9)
 		vectors[0], _ = deterministicVectors(n)
 		for i := 1; i < len(vectors); i++ {
 			_, vectors[i] = deterministicVectors(n + i)
-			vectors[i] = vectors[i][:n]
+			// Distinct offsets exercise each return register and unaligned
+			// loads. Taking the same prefix would make every lane identical.
+			vectors[i] = vectors[i][i:]
 		}
 		ptrs := [8]unsafe.Pointer{}
 		for i := range ptrs {
@@ -562,13 +564,13 @@ func TestL2Batch8PtrArchitectureAPI(t *testing.T) {
 		p0, p1, p2, p3 := L2Distance4Ptr(vectors[0], ptrs[0], ptrs[1], ptrs[2], ptrs[3])
 		pointerFour := [...]float32{p0, p1, p2, p3}
 		for lane, got := range pointerFour {
-			if diff := math.Abs(float64(got - distances[lane])); diff > 1e-2 {
+			if diff := math.Abs(float64(got - distances[lane])); math.IsNaN(diff) || diff > 1e-2 {
 				t.Fatalf("x4 pointer len=%d lane=%d got=%v x8=%v diff=%v", n, lane, got, distances[lane], diff)
 			}
 		}
 		for lane, got := range distances {
 			want := scalarL2(vectors[0], vectors[lane+1])
-			if diff := math.Abs(float64(got - want)); diff > 1e-2 {
+			if diff := math.Abs(float64(got - want)); math.IsNaN(diff) || diff > 1e-2 {
 				t.Fatalf("len=%d lane=%d got=%v want=%v diff=%v", n, lane, got, want, diff)
 			}
 		}
@@ -589,6 +591,38 @@ func TestL2Batch8PtrArchitectureAPI(t *testing.T) {
 			}
 		}
 	}
+}
+
+// Include scalar arithmetic between calls to capture the cost of returning
+// from the AVX2 kernels to ordinary Go code.
+func BenchmarkAVX2DistanceReturn(b *testing.B) {
+	if runtime.GOARCH != "amd64" || !cpu.X86.HasAVX2 || !cpu.X86.HasFMA {
+		b.Skip("requires AVX2 and FMA")
+	}
+	q, v := deterministicVectors(131)
+	q = q[:128]
+	b.Run("L2", func(b *testing.B) {
+		var sum float32
+		for b.Loop() {
+			sum += L2DistanceAVX2(q, v[:128])
+		}
+		distanceBenchmarkSink = sum
+	})
+	b.Run("L2x4", func(b *testing.B) {
+		var sum float32
+		for b.Loop() {
+			d0, d1, d2, d3 := L2Distance4AVX2(q, v[:128], v[1:129], v[2:130], v[3:])
+			sum += d0 + d1 + d2 + d3
+		}
+		distanceBenchmarkSink = sum
+	})
+	b.Run("Dot", func(b *testing.B) {
+		var sum float32
+		for b.Loop() {
+			sum += DotProductAVX2(q, v[:128])
+		}
+		distanceBenchmarkSink = sum
+	})
 }
 
 func TestL2Distance4AVX2MatchesScalar(t *testing.T) {

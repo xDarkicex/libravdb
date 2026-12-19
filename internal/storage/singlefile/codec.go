@@ -952,17 +952,22 @@ func estimateStateSize(state *persistedState) int {
 	// growth and copying of the entire snapshot buffer during commit.
 	size += 12 + len(state.ChangeCommits)*32 + state.ChangeRows.count()*18
 	for j, b := range state.ChangeRows.blocks {
+		if p := b.puts; p != nil {
+			size += len(p.ids) + changeBlockRows*len(p.collection)
+			continue
+		}
+		f := b.fields
 		// A background snapshot may share the last block with an active
 		// writer. Inspect only cells visible at capture time.
 		for i := range min(changeBlockRows, state.ChangeRows.tail-j*changeBlockRows) {
-			size += len(b.IDs[i]) + len(b.Collections[i])
-			if b.Sources[i] != 0 {
+			size += len(f.IDs[i]) + len(f.Collections[i])
+			if f.Sources[i] != 0 {
 				size += 8
 			}
-			if b.Targets[i] != 0 {
+			if f.Targets[i] != 0 {
 				size += 8
 			}
-			if b.Kinds[i] != 0 {
+			if f.Kinds[i] != 0 {
 				size++
 			}
 		}
@@ -1253,6 +1258,7 @@ func readCollection(dec *util.BinaryDecoder, snapshotVersion byte) (*persistedCo
 		return nil, err
 	}
 	records := make(map[string]*recordValue, recordCount)
+	var labels labelCache
 	for i := uint32(0); i < recordCount; i++ {
 		recordID, err := dec.ReadString()
 		if err != nil {
@@ -1302,10 +1308,11 @@ func readCollection(dec *util.BinaryDecoder, snapshotVersion byte) (*persistedCo
 			Ordinal:     ordinal,
 			GraphNodeID: graphNodeID,
 			Vector:      vector,
-			Metadata:    metadata,
+			Metadata:    labels.intern(metadata),
 		}
 	}
 	collection := &persistedCollection{
+		labels:      labels,
 		ID:          id,
 		Config:      config,
 		CreatedLSN:  createdLSN,

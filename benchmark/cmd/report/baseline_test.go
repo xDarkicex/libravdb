@@ -19,6 +19,68 @@ import (
 	dbapi "github.com/xDarkicex/libravdb/libravdb"
 )
 
+// BenchmarkOwnedReads isolates API allocations from ID formatting and
+// per-call latency sampling. Each operation returns caller-owned payloads.
+func BenchmarkOwnedReads(b *testing.B) {
+	ctx := b.Context()
+	db, err := dbapi.Open(dbapi.WithStoragePath(filepath.Join(b.TempDir(), "reads.db")))
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer func() {
+		if err := db.Close(); err != nil {
+			b.Error(err)
+		}
+	}()
+	c, err := db.CreateCollection(ctx, "docs", dbapi.WithFlat(), dbapi.WithDimension(128),
+		dbapi.WithMetric(dbapi.L2Distance), dbapi.WithIndexedFields("bucket"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	entries := make([]dbapi.VectorEntry, 10000)
+	for i := range entries {
+		vector := make([]float32, 128)
+		vector[0] = float32(i)
+		entries[i] = dbapi.VectorEntry{ID: strconv.Itoa(i), Vector: vector, Metadata: map[string]any{"bucket": strconv.Itoa(i % 100)}}
+	}
+	if err := c.InsertBatch(ctx, entries); err != nil {
+		b.Fatal(err)
+	}
+	if _, err := c.ListByMetadata(ctx, "bucket", "1"); err != nil {
+		b.Fatal(err)
+	}
+	b.Run("Get", func(b *testing.B) {
+		b.ReportAllocs()
+		i := 0
+		for b.Loop() {
+			id := entries[i].ID
+			row, err := c.Get(ctx, id)
+			if err != nil || row.ID != id || len(row.Vector) != 128 {
+				b.Fatalf("Get %s: %v", id, err)
+			}
+			i = (i + 7919) % len(entries)
+		}
+	})
+	b.Run("Metadata", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			rows, err := c.ListByMetadata(ctx, "bucket", "1")
+			if err != nil || len(rows) != 100 {
+				b.Fatalf("metadata returned %d rows: %v", len(rows), err)
+			}
+		}
+	})
+	b.Run("Filtered", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			rows, err := c.Query(ctx).WithVector(entries[0].Vector).Eq("bucket", "1").Limit(10).Execute()
+			if err != nil || len(rows.Results) != 1 || rows.Results[0].ID != "1" {
+				b.Fatalf("unexpected filtered results: %v, %v", rows, err)
+			}
+		}
+	})
+}
+
 // Run one fixture per process so peak working set includes only this index.
 func TestMemoryBaseline(t *testing.T) {
 	index := os.Getenv("LIBRAVDB_BASELINE")
@@ -122,7 +184,6 @@ func TestMemoryBaseline(t *testing.T) {
 	if os.Getenv("LIBRAVDB_BASELINE_LONG_READS") == "1" {
 		readScale = 10
 	}
-	run("metadata", 1000*readScale, 1, 1, lookup)
 	get := func(i int) error {
 		id := strconv.Itoa(i * 7919 % rows)
 		record, err := c.Get(ctx, id)
@@ -134,6 +195,14 @@ func TestMemoryBaseline(t *testing.T) {
 		}
 		return nil
 	}
+	// Avoid the normal metadata and serial Get phases before the burst.
+	// Both phases have the same fixture, read order and worker count.
+	if os.Getenv("LIBRAVDB_BASELINE_GET_BURSTS") == "1" {
+		run("get-first", 1_000_000, 8, 1, get)
+		run("get-repeat", 1_000_000, 8, 1, get)
+		return
+	}
+	run("metadata", 1000*readScale, 1, 1, lookup)
 	run("get", 100000*readScale, 1, 1, get)
 	if readScale > 1 {
 		return
@@ -161,6 +230,7 @@ func TestMemoryBaseline(t *testing.T) {
 }
 
 type baseline struct {
+	Faults, FreeHeapBefore, FreeHeapAfter                               uint64
 	Index, Phase                                                        string
 	Rows, Workers, Calls, Units                                         int
 	Throughput, P50us, P95us, P99us                                     float64
@@ -194,11 +264,16 @@ func measureBaseline(t *testing.T, r baseline, fn func(int) error) {
 	metrics.Read(m)
 	cpu := m[0].Value.Float64()
 	runtime.ReadMemStats(&before)
+	faults := pageFaults(t)
 	s := startTimer()
 	close(start)
 	wg.Wait()
 	elapsed := elapsedSince(s)
+	// Subtract at the native counter width (32 bits on Windows).
+	r.Faults = uint64(pageFaults(t) - faults)
 	runtime.ReadMemStats(&after)
+	r.FreeHeapBefore = before.HeapIdle - before.HeapReleased
+	r.FreeHeapAfter = after.HeapIdle - after.HeapReleased
 	metrics.Read(m)
 	if t.Failed() {
 		t.FailNow()

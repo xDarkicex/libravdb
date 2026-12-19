@@ -59,12 +59,16 @@ func TestGraphGroupDelay(t *testing.T) {
 		name      string
 		queue     []batchEntry
 		immediate bool
+		solo      uint8
 	}{
-		{"isolated graph", []batchEntry{graph}, true},
-		{"record", []batchEntry{{}}, false},
-		{"graph writers", []batchEntry{graph, graph}, false},
-		{"mixed writers", []batchEntry{graph, {}}, false},
+		{"isolated graph", []batchEntry{graph}, true, 0},
+		{"record", []batchEntry{{}}, false, 0},
+		{"serial records", []batchEntry{{}}, true, 2},
+		{"new peer", []batchEntry{{}, {}}, false, 2},
+		{"graph writers", []batchEntry{graph, graph}, false, 0},
+		{"mixed writers", []batchEntry{graph, {}}, false, 0},
 	} {
+		e.batchBuffer.soloFlushes = tc.solo
 		e.batchBuffer.entries = tc.queue
 		e.batchBuffer.pendingWaiters = int32(len(tc.queue))
 		want := adaptiveGroupCommitWindow(e.batchBuffer.pendingWaiters)

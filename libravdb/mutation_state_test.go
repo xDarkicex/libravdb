@@ -75,6 +75,14 @@ func TestMutationStateConservativelySerializesHashSlotCollision(t *testing.T) {
 		t.Fatal("failed to find mutation-slot collision")
 	}
 
+	batch := collection.lockMutationEntries([]*index.VectorEntry{
+		{ID: firstID}, {ID: secondID}, {ID: firstID},
+	})
+	if len(batch.tokens) != 1 || batch.tokens[0] != mutationToken(firstID) {
+		t.Fatalf("expected one owner for colliding entries, got %v", batch.tokens)
+	}
+	batch.unlock()
+
 	first := collection.lockMutationID(firstID)
 	acquired := make(chan mutationGuard, 1)
 	go func() {

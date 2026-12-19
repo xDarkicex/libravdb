@@ -97,6 +97,18 @@ func L2Distance_func(a, b []float32) float32 {
 	checkVectorDimensions(a, b)
 
 	var sum float32
+	// Group independent loads and subtractions in the flat scan, but keep
+	// one running sum in input order so near ties retain their scores.
+	for len(a) >= 4 {
+		_ = b[3]
+		d0, d1 := a[0]-b[0], a[1]-b[1]
+		d2, d3 := a[2]-b[2], a[3]-b[3]
+		sum += d0 * d0
+		sum += d1 * d1
+		sum += d2 * d2
+		sum += d3 * d3
+		a, b = a[4:], b[4:]
+	}
 	for i := range a {
 		diff := a[i] - b[i]
 		sum += diff * diff

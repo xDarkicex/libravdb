@@ -112,6 +112,9 @@ func genDotProduct() {
 	build.JMP(operand.LabelRef("dot_scalar_loop"))
 
 	build.Label("dot_done")
+	// All results now fit in XMM registers. Clear the upper halves before
+	// avo emits legacy MOVSS stores to avoid AVX-to-SSE transition stalls.
+	build.VZEROUPPER()
 	build.Store(xmmSum, build.ReturnIndex(0))
 	build.RET()
 }
@@ -196,6 +199,7 @@ func genL2() {
 	build.JMP(operand.LabelRef("l2_scalar_loop"))
 
 	build.Label("l2_done")
+	build.VZEROUPPER()
 	build.Store(xmmSum, build.ReturnIndex(0))
 	build.RET()
 }
@@ -300,6 +304,7 @@ func genL2x4() {
 	build.JMP(operand.LabelRef("l2x4_scalar_loop"))
 
 	build.Label("l2x4_done")
+	build.VZEROUPPER()
 	build.Store(x0, build.ReturnIndex(0))
 	build.Store(x1, build.ReturnIndex(1))
 	build.Store(x2, build.ReturnIndex(2))
@@ -365,6 +370,9 @@ func emitL2x8ScalarTail(prefix string, qPtr reg.Register, ptrs []reg.Register, n
 	build.JMP(operand.LabelRef(prefix + "_scalar_loop"))
 
 	build.Label(prefix + "_done")
+	// The pointer kernels next store scalar results or load the cutoff
+	// with MOVSS. Only the low lanes are live at this point.
+	build.VZEROUPPER()
 }
 
 func genL2x8Ptr() {

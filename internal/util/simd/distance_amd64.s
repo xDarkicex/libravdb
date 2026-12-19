@@ -68,6 +68,7 @@ dot_scalar_loop:
 	JMP    dot_scalar_loop
 
 dot_done:
+	VZEROUPPER
 	MOVSS X0, ret+48(FP)
 	RET
 
@@ -143,6 +144,7 @@ l2_scalar_loop:
 	JMP    l2_scalar_loop
 
 l2_done:
+	VZEROUPPER
 	MOVSS X0, ret+48(FP)
 	RET
 
@@ -231,6 +233,7 @@ l2x4_scalar_loop:
 	JMP    l2x4_scalar_loop
 
 l2x4_done:
+	VZEROUPPER
 	MOVSS X0, d0+120(FP)
 	MOVSS X1, d1+124(FP)
 	MOVSS X2, d2+128(FP)
@@ -322,6 +325,7 @@ l2x4ptrraw_scalar_loop:
 	JMP    l2x4ptrraw_scalar_loop
 
 l2x4ptrraw_done:
+	VZEROUPPER
 	MOVSS X0, d0+56(FP)
 	MOVSS X1, d1+60(FP)
 	MOVSS X2, d2+64(FP)
@@ -473,6 +477,7 @@ l2x8ptr_scalar_loop:
 	JMP    l2x8ptr_scalar_loop
 
 l2x8ptr_done:
+	VZEROUPPER
 	MOVSS X0, d0+88(FP)
 	MOVSS X1, d1+92(FP)
 	MOVSS X2, d2+96(FP)
@@ -628,6 +633,7 @@ l2x8any_scalar_loop:
 	JMP    l2x8any_scalar_loop
 
 l2x8any_done:
+	VZEROUPPER
 	MOVSS    cutoff+88(FP), X8
 	VUCOMISS X8, X0
 	JP       l2x8any_compare_next_0

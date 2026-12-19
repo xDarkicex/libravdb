@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"math"
 	"os"
 	"time"
 
@@ -205,8 +206,9 @@ func adaptHNSWSearchResults(hnswResults []*hnsw.SearchResult, err error) ([]*Sea
 	}
 
 	results := make([]*SearchResult, len(hnswResults))
+	rows := make([]SearchResult, len(results))
 	for i, r := range hnswResults {
-		results[i] = &SearchResult{
+		rows[i] = SearchResult{
 			Ordinal:  r.Ordinal,
 			ID:       r.ID,
 			Score:    r.Score,
@@ -214,6 +216,7 @@ func adaptHNSWSearchResults(hnswResults []*hnsw.SearchResult, err error) ([]*Sea
 			Metadata: r.Metadata,
 			Version:  r.Version,
 		}
+		results[i] = &rows[i]
 	}
 	return results, nil
 }
@@ -642,14 +645,16 @@ func (w *flatWrapper) Search(ctx context.Context, query []float32, k int, filter
 	defer set.Close()
 
 	results := make([]*SearchResult, set.Len())
+	rows := make([]SearchResult, len(results))
 	for i := 0; i < set.Len(); i++ {
 		ref, score := set.At(i)
-		results[i] = &SearchResult{
+		rows[i] = SearchResult{
 			ID:      string(ref.ID().Bytes()),
 			Score:   score,
 			Version: ref.Version(),
 			Ordinal: ref.Ordinal(),
 		}
+		results[i] = &rows[i]
 	}
 	return results, nil
 }
@@ -712,7 +717,30 @@ func (w *flatWrapper) LoadFromDisk(ctx context.Context, path string) error {
 
 func (w *flatWrapper) SerializeToBytes() ([]byte, error) {
 	config := w.core.Config()
-	enc := &util.BinaryEncoder{}
+	snapshot := w.core.Snapshot()
+	if snapshot != nil {
+		defer snapshot.Release()
+	}
+	// Include the outer header, dimension, metric, quantization flag and count.
+	size := 16 + 4 + 4 + 1 + 4
+	if config.Quantization != nil {
+		size += 4*4 + 8
+	}
+	var count uint32
+	if err := flat.VisitVisible(snapshot, func(ref record.RecordRef) error {
+		// Two length prefixes, ordinal, version, ID and float32 payload.
+		row := 20 + min(len(ref.ID().Bytes()), util.MaxStringLen)
+		dim := len(ref.Vector().Float32s())
+		if count == math.MaxUint32 || size > math.MaxInt-row || dim > (math.MaxInt-size-row)/4 {
+			return fmt.Errorf("flat snapshot exceeds encoding capacity")
+		}
+		size += row + 4*dim
+		count++
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	enc := &util.BinaryEncoder{Buf: make([]byte, 16, size)}
 	enc.WriteUint32(uint32(config.Dimension))
 	enc.WriteUint32(uint32(config.Metric))
 	hasQuantization := config.Quantization != nil
@@ -724,8 +752,8 @@ func (w *flatWrapper) SerializeToBytes() ([]byte, error) {
 		enc.WriteFloat64(config.Quantization.TrainRatio)
 		enc.WriteUint32(uint32(config.Quantization.CacheSize))
 	}
-	enc.WriteUint32(uint32(w.core.Size()))
-	if err := w.core.VisitVisible(func(ref record.RecordRef) error {
+	enc.WriteUint32(count)
+	if err := flat.VisitVisible(snapshot, func(ref record.RecordRef) error {
 		enc.WriteString(string(ref.ID().Bytes()))
 		enc.WriteUint32(ref.Ordinal())
 		enc.WriteUint64(ref.Version())
@@ -734,12 +762,10 @@ func (w *flatWrapper) SerializeToBytes() ([]byte, error) {
 	}); err != nil {
 		return nil, err
 	}
-	body := enc.DetachBytes()
-	result := make([]byte, 16+len(body))
+	result := enc.DetachBytes()
 	copy(result[:8], flat.FlatMagicBytes)
 	binary.LittleEndian.PutUint32(result[8:12], flatCoreFormatVersion)
-	binary.LittleEndian.PutUint32(result[12:16], crc32.ChecksumIEEE(body))
-	copy(result[16:], body)
+	binary.LittleEndian.PutUint32(result[12:16], crc32.ChecksumIEEE(result[16:]))
 	return result, nil
 }
 

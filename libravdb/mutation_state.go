@@ -27,8 +27,8 @@ type mutationGuard struct {
 }
 
 type mutationBatchGuard struct {
-	table   *mutationStateTable
-	entries []*index.VectorEntry
+	table  *mutationStateTable
+	tokens []uint64
 }
 
 func newMutationStateTable() (*mutationStateTable, error) {
@@ -120,56 +120,36 @@ func (c *Collection) lockMutationEntries(entries []*index.VectorEntry) mutationB
 	if len(entries) == 0 {
 		return mutationBatchGuard{}
 	}
+	// Colliding IDs share one lock. Keep its first owner's token for both
+	// retry rollback and release, without rescanning earlier IDs.
+	var seen [mutationStateSlotCount / 64]uint64
+	tokens := make([]uint64, 0, min(len(entries), mutationStateSlotCount))
+	for _, entry := range entries {
+		token := mutationToken(entry.ID)
+		slot := mutationSlotFor(token)
+		word, bit := slot/64, uint64(1)<<(slot%64)
+		if seen[word]&bit == 0 {
+			seen[word] |= bit
+			tokens = append(tokens, token)
+		}
+	}
 	table := c.getMutationState()
+retry:
 	for {
-		acquired := 0
-		for i, entry := range entries {
-			token := mutationToken(entry.ID)
-			slot := mutationSlotFor(token)
-			if mutationEntrySlotSeen(entries, i, slot) {
-				continue
+		for i, token := range tokens {
+			if !table.tryAcquire(mutationSlotFor(token), token) {
+				mutationBatchGuard{table: table, tokens: tokens[:i]}.unlock()
+				runtime.Gosched()
+				continue retry
 			}
-			if table.tryAcquire(slot, token) {
-				acquired = i + 1
-				continue
-			}
-			for j := acquired - 1; j >= 0; j-- {
-				priorToken := mutationToken(entries[j].ID)
-				priorSlot := mutationSlotFor(priorToken)
-				if mutationEntrySlotSeen(entries, j, priorSlot) {
-					continue
-				}
-				table.release(priorSlot, priorToken)
-			}
-			acquired = -1
-			break
 		}
-		if acquired >= 0 {
-			return mutationBatchGuard{table: table, entries: entries}
-		}
-		runtime.Gosched()
+		return mutationBatchGuard{table: table, tokens: tokens}
 	}
-}
-
-func mutationEntrySlotSeen(entries []*index.VectorEntry, end int, slot uint32) bool {
-	for i := 0; i < end; i++ {
-		if mutationSlotFor(mutationToken(entries[i].ID)) == slot {
-			return true
-		}
-	}
-	return false
 }
 
 func (guard mutationBatchGuard) unlock() {
-	if guard.table == nil {
-		return
-	}
-	for i := len(guard.entries) - 1; i >= 0; i-- {
-		token := mutationToken(guard.entries[i].ID)
-		slot := mutationSlotFor(token)
-		if mutationEntrySlotSeen(guard.entries, i, slot) {
-			continue
-		}
-		guard.table.release(slot, token)
+	for i := len(guard.tokens) - 1; i >= 0; i-- {
+		token := guard.tokens[i]
+		guard.table.release(mutationSlotFor(token), token)
 	}
 }

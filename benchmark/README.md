@@ -2,14 +2,21 @@
 
 ## Memory and throughput baseline
 
+The [Get latency and page-fault report](memory_get_tail.md) covers the
+first eight-reader burst, shorter HNSW tests and storage changes.
+
+See the [HNSW profiling and throughput report](memory_hnsw.md) for the
+AVX2 distance changes, paired master comparisons and post-ingest checks.
+
 See the [phase 0 results and method](memory_phase0.md) for the v1.3.0 and
-v1.4.0 allocator comparison. From the repository root, use PowerShell 7
+v1.4.1 allocator comparison. From the repository root, use PowerShell 7
 to run the paired workload in fresh processes. The runner uses temporary
 module files and leaves the checkout's dependency versions intact.
 
 ```powershell
 ./benchmark/run_memory_baseline.ps1 -Pairs 6 -Output memory-baseline.csv
 ./benchmark/run_memory_baseline.ps1 -LongReads -Pairs 6 -Output memory-long-reads.csv
+./benchmark/run_memory_baseline.ps1 -GetBursts -Pairs 6 -Output memory-get-bursts.csv
 ```
 
 For one measurement with the current dependency on Linux, run
@@ -21,6 +28,19 @@ LIBRAVDB_BASELINE=flat LIBRAVDB_ROWS=100000 go test -v -count=1 -run '^TestMemor
 Set `LIBRAVDB_BASELINE_LONG_READS=1` for the longer single-reader confirmation.
 The index can be `flat` or `hnsw`. The row count must be a positive multiple
 of 1,000. Each JSON line reports one phase. The benchmark is opt-in.
+
+The [post-ingest report](memory_bursts.md) compares master and the working
+tree on two consecutive eight-reader Get bursts. Set
+`LIBRAVDB_BASELINE_GET_BURSTS=1` with the flat 100,000-row fixture for
+one run. The PowerShell runner varies only the memory dependency.
+
+The [read and checkpoint comparison](memory_reads.md) separates the database
+changes from the dependency upgrade. To measure API allocations without
+per-call latency timers or ID formatting, run
+
+```sh
+go test ./benchmark/cmd/report -run '^$' -bench '^BenchmarkOwnedReads$' -benchmem -count=4
+```
 
 ## Single-client report
 

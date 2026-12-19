@@ -1,16 +1,22 @@
 # Run from the repository root. Builds both versions from the same source.
-param([int]$Pairs = 6, [string]$Output = "memory-baseline.csv", [switch]$LongReads)
+param([int]$Pairs = 6, [string]$Output = "memory-baseline.csv", [switch]$LongReads, [switch]$GetBursts)
 $ErrorActionPreference = 'Stop'
 $previousIndex = $env:LIBRAVDB_BASELINE
 $previousRows = $env:LIBRAVDB_ROWS
 $previousLongReads = $env:LIBRAVDB_BASELINE_LONG_READS
+$previousGetBursts = $env:LIBRAVDB_BASELINE_GET_BURSTS
+if ($LongReads -and $GetBursts) { throw "Choose one read mode" }
 if ($Pairs -lt 1 -or (Test-Path $Output)) { throw "Specify a positive pair count and a new output file" }
 $work = New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ("libra-" + [guid]::NewGuid()))
 try {
     $env:LIBRAVDB_BASELINE_LONG_READS = [int]$LongReads.IsPresent
+    $env:LIBRAVDB_BASELINE_GET_BURSTS = [int]$GetBursts.IsPresent
     $fixtures = 'flat:10000','hnsw:10000','flat:100000'
     $phases = 9
-    if ($LongReads) {
+    if ($GetBursts) {
+        $fixtures = @('flat:100000')
+        $phases = 3
+    } elseif ($LongReads) {
         $fixtures = 'flat:10000','hnsw:10000'
         $phases = 3
     }
@@ -45,6 +51,7 @@ try {
     $env:LIBRAVDB_BASELINE = $previousIndex
     $env:LIBRAVDB_ROWS = $previousRows
     $env:LIBRAVDB_BASELINE_LONG_READS = $previousLongReads
+    $env:LIBRAVDB_BASELINE_GET_BURSTS = $previousGetBursts
     foreach ($file in Get-ChildItem -LiteralPath $work -File) { Remove-Item -LiteralPath $file.FullName }
     Remove-Item -LiteralPath $work.FullName
 }

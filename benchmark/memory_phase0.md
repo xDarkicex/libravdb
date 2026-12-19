@@ -1,8 +1,73 @@
 # Phase 0 · memory v1.3.0 and v1.4.1
 
+## Profile-guided throughput recovery
+
+[Full suite](memory_recovery.csv) · [Extended Get](memory_recovery_get.csv) · [Concurrent durable inserts](memory_recovery_wal.csv)
+
+Each comparison ran six pairs on Windows amd64 with Go 1.27.5, alternating
+which build ran first. Each fixture started in a fresh process. The base
+binary used master 0128d017 and memory v1.3.0. The candidate (`next`) used
+the working tree and memory v1.4.1. The table compares median rows/s for
+ingest and calls/s for reads and mixed work.
+
+| Workload | Master | Candidate | Change | Wins |
+|---|---:|---:|---:|---:|
+| Flat 10k ingest | 142,120 | 185,789 | +30.73% | 6/6 |
+| Flat 100k ingest | 96,652 | 117,550 | +21.62% | 5/6 |
+| Flat 100k Get, one reader | 1,097,249 | 1,117,941 | +1.89% | 4/6 |
+| Flat 10k mixed | 8,980 | 20,978 | +133.61% | 6/6 |
+| Flat 100k mixed | 8,635 | 20,677 | +139.46% | 6/6 |
+| HNSW 10k mixed | 5,526 | 8,427 | +52.48% | 6/6 |
+| HNSW 10k Get, one reader, 100k calls | 1,234,847 | 1,230,517 | −0.35% | 4/6 |
+| HNSW 10k Get, eight readers, 100k calls | 2,699,377 | 2,576,698 | −4.54% | 2/6 |
+| HNSW 10k Get, one reader, 1M calls | 1,509,851 | 1,543,338 | +2.22% | 6/6 |
+| HNSW 10k Get, eight readers, 1M calls | 3,305,010 | 3,391,318 | +2.61% | 6/6 |
+
+### What the profiles showed
+
+CPU and blocking profiles were collected separately after the initial
+schema and header optimizations. The timed comparisons ran without profiling.
+
+- Flat 100k ingest spent 15.8% of CPU samples in the cumulative cost of
+  checking earlier IDs for lock collisions. A 4096-bit set now identifies
+  unique slots in one pass. Retries and unlock use the first token for each
+  slot. Batch schema eligibility is checked once.
+- On 3M HNSW Gets, copying a record accounted for 37.8% of CPU samples.
+  A single-field map now finishes cloning after the first item. Get keeps
+  the entry header on the stack, saving one allocation and 80 bytes per
+  call versus master. Vectors and nested metadata remain private copies.
+- In a 30k-call mixed profile, the writer waited for WAL completion for
+  3.19 of 3.53 seconds on flat and 4.01 of 6.88 seconds on HNSW. After
+  two isolated flushes the default flusher skips its grouping delay for
+  a lone request. A group resets the streak. Every 32 solo flushes the
+  default window returns to check for peers. Explicit targets, WAL sync,
+  acknowledgments and publication order are unchanged.
+
+### Interpretation and reproduction
+
+Mixed uses one writer and nine readers with fixed call counts. Readers
+can finish early, so writer latency dominates elapsed time. In a separate
+`BenchmarkWALInsertConcurrent/durable` run with `-cpu=8 -benchtime=4096x`,
+median ns/op changed from 141,887 to 134,427 with eight writers and
+46,585 to 46,693 with 32. Both builds grouped about 8 and 32 entries per
+transaction respectively. The mixed gains do not predict multiwriter gains.
+
+Build the same report tests against both revisions by overlaying master's
+production files and using its go.mod and go.sum for the base build.
+The dependency-only runner holds database code constant. For the extended
+comparison keep the usual HNSW 10k setup, warmup and 1,000 metadata calls,
+set both Get counts to 1M, then stop after eight-reader Get.
+
+The longer samples favor the candidate in every Get pair. Short windows
+still show lower medians on several workloads, including flat 10k metadata
+(−6.35%, two wins) and flat 100k eight-reader Get (−1.00%, three wins).
+Six pairs on one machine cannot establish parity on every workload.
+
+## Original dependency-only comparison
+
 The 10k HNSW fixture retained less scannable heap after ingest (5.51 → 5.04 MiB) and less live heap (8.45 → 7.97 MiB). Extended metadata throughput was nearly unchanged (9,825 → 9,815 calls/s, three wins in six pairs), although median GC cycles rose from 250.5 to 259. Top-10 throughput changed by −0.3% with one reader and +1.0% with eight.
 
-**Review flat throughput before merging.** Flat 10k ingest lost all twelve pairs (−3.0% in the main suite and −1.7% during extended setup). Flat 100k single-reader Get lost all six pairs (−2.4%). Flat 10k metadata flipped from −13.2% in short runs to +6.2% in extended runs. There is no consistent overall speedup.
+Before the database changes, flat 10k ingest lost all twelve pairs (−3.0% in the main suite and −1.7% during extended setup). Flat 100k single-reader Get lost all six pairs (−2.4%). Flat 10k metadata flipped from −13.2% in short runs to +6.2% in extended runs. There is no consistent overall speedup.
 
 The [previous v1.4.0 report](https://github.com/xDarkicex/libraVDB/blob/0512d969/benchmark/memory_phase0.md) used separate runs. This comparison measures the whole upgrade from v1.3.0, so it cannot isolate the effect of the IDMap patch.
 

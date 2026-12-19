@@ -22,6 +22,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/xDarkicex/libravdb/internal/filter"
 	"github.com/xDarkicex/libravdb/internal/index"
 	"github.com/xDarkicex/libravdb/internal/storage"
 	"github.com/xDarkicex/libravdb/internal/storage/fsdurability"
@@ -282,6 +283,7 @@ func (e *Engine) NarrowNumericGraphRows(collection string, snapshot uint64) bool
 }
 
 type persistedCollection struct {
+	labels         labelCache // engine lock, never persisted
 	encodedHistory map[string]historySpan // private background snapshot only
 	// Monotone until reopen. Never serialized or used to decide visibility.
 	complexGraphRows bool
@@ -299,10 +301,12 @@ type persistedCollection struct {
 	// a single database-sized instance therefore should not be used as a
 	// collection's speculative maximum. A full segment stays live for its
 	// existing vector slots while later slots move to the next segment.
-	vectorSFLs          []*memory.ShardedFreeList
+	vectorSFLs          []vectorSegment
 	Config              storage.CollectionConfig `json:"config"`
 	ordinalToID         []string
-	vectorSlots         [][]byte
+	// Slots within a segment have the same width. Keep the base pointer
+	// only, and rebuild the allocator's exact span when returning a slot.
+	vectorSlots         []*byte
 	vectorSlotSegments  []uint32
 	ID                  uint64 `json:"id"`
 	CreatedLSN          uint64 `json:"created_lsn"`
@@ -447,6 +451,7 @@ type Engine struct {
 		spareFlushNow      []walRequestHandle
 		flushSignalPending int32
 		pendingWaiters     int32
+		soloFlushes        uint8 // protected by batchBuffer.mu
 	}
 	checkpointDone       chan struct{}
 	historyImage         historyImage // exclusively owned by the checkpoint worker
@@ -487,8 +492,11 @@ type Engine struct {
 	nextGraphNodeID atomic.Uint64
 	reverseDir      *reverseDirectory
 	mu              sync.RWMutex
-	status          atomic.Int32
-	closed          atomic.Bool
+	// Keep the frequently modified reader count off the cache line read
+	// by status and closed checks on every lookup.
+	_      [64]byte
+	status atomic.Int32
+	closed atomic.Bool
 	// writesDisabled is set when a post-WAL-write durability or cleanup
 	// failure makes the transaction outcome ambiguous. Mutation paths reject
 	// writes until close and reopen recovery. Never reset in-process: reserved
@@ -2637,19 +2645,35 @@ func (c *persistedCollection) vectorSegmentPoolSize(slotSize uint64) (uint64, er
 	return slabCount * vectorSFLSegmentSlabSize, nil
 }
 
-func (c *persistedCollection) newVectorSFLSegment() (*memory.ShardedFreeList, error) {
+type vectorSegment struct {
+	*memory.ShardedFreeList
+	slotBytes int
+}
+
+func (s vectorSegment) release(base *byte) error {
+	// The segment owns the allocation until Deallocate. Use its original
+	// aligned slot size including the allocator's metadata prefix.
+	return s.Deallocate(unsafe.Slice(base, s.slotBytes))
+}
+
+func (c *persistedCollection) newVectorSFLSegment() (vectorSegment, error) {
 	slotSize := uint64(sflMetadataOverhead + c.Config.Dimension*4)
 	slotSize = (slotSize + 7) &^ 7 // 8-byte alignment
 	poolSize, err := c.vectorSegmentPoolSize(slotSize)
 	if err != nil {
-		return nil, err
+		return vectorSegment{}, err
 	}
-	return memory.NewShardedFreeList(memory.FreeListConfig{
+	sfl, err := memory.NewShardedFreeList(memory.FreeListConfig{
 		PoolSize:  poolSize,
 		SlotSize:  slotSize,
 		SlabSize:  vectorSFLSegmentSlabSize,
 		SlabCount: 1,
 	}, 64, 8)
+	if err != nil {
+		return vectorSegment{}, err
+	}
+	// The allocator can round the requested width up to its own alignment.
+	return vectorSegment{sfl, int(sfl.Stats().SlotSize)}, nil
 }
 
 // initVectorSFL lazily initializes the ShardedFreeList for off-heap vector storage.
@@ -2661,8 +2685,8 @@ func (c *persistedCollection) initVectorSFL() error {
 	if err != nil {
 		return fmt.Errorf("init vector SFL: %w", err)
 	}
-	c.vectorSFLs = []*memory.ShardedFreeList{sfl}
-	c.vectorSlots = make([][]byte, nextOrdinalCapacity(0, 16))
+	c.vectorSFLs = []vectorSegment{sfl}
+	c.vectorSlots = make([]*byte, nextOrdinalCapacity(0, 16))
 	c.vectorSlotSegments = make([]uint32, len(c.vectorSlots))
 	return nil
 }
@@ -2682,7 +2706,7 @@ func (c *persistedCollection) storeVectorOffHeap(ordinal uint32, vector []float3
 	}
 	// Grow vectorSlots if needed.
 	if int(ordinal) >= len(c.vectorSlots) {
-		grown := make([][]byte, nextOrdinalCapacity(len(c.vectorSlots), int(ordinal)+1))
+		grown := make([]*byte, nextOrdinalCapacity(len(c.vectorSlots), int(ordinal)+1))
 		copy(grown, c.vectorSlots)
 		c.vectorSlots = grown
 		segments := make([]uint32, len(grown))
@@ -2695,7 +2719,7 @@ func (c *persistedCollection) storeVectorOffHeap(ordinal uint32, vector []float3
 		if int(segment) >= len(c.vectorSFLs) {
 			return nil, fmt.Errorf("vector slot %d references missing segment %d", ordinal, segment)
 		}
-		if err := c.vectorSFLs[segment].Deallocate(existing); err != nil {
+		if err := c.vectorSFLs[segment].release(existing); err != nil {
 			return nil, fmt.Errorf("free replaced vector slot: %w", err)
 		}
 		c.vectorSlots[ordinal] = nil
@@ -2732,7 +2756,7 @@ func (c *persistedCollection) storeVectorOffHeap(ordinal uint32, vector []float3
 	if len(vector) > 0 {
 		copy(data, unsafe.Slice((*byte)(unsafe.Pointer(&vector[0])), len(vector)*4))
 	}
-	c.vectorSlots[ordinal] = slot
+	c.vectorSlots[ordinal] = unsafe.SliceData(slot)
 	c.vectorSlotSegments[ordinal] = uint32(segment)
 	return unsafe.Slice((*float32)(unsafe.Pointer(&data[0])), c.Config.Dimension), nil
 }
@@ -2747,7 +2771,7 @@ func (c *persistedCollection) freeVectorSlot(ordinal uint32) {
 		if int(segment) >= len(c.vectorSFLs) {
 			return
 		}
-		_ = c.vectorSFLs[segment].Deallocate(slot)
+		_ = c.vectorSFLs[segment].release(slot)
 		c.vectorSlots[ordinal] = nil
 	}
 }
@@ -2755,7 +2779,7 @@ func (c *persistedCollection) freeVectorSlot(ordinal uint32) {
 func (c *persistedCollection) freeVectorSFLs() {
 	c.freeGraphColumns()
 	for _, sfl := range c.vectorSFLs {
-		if sfl != nil {
+		if sfl.ShardedFreeList != nil {
 			_ = sfl.Free()
 		}
 	}
@@ -2846,7 +2870,7 @@ func (e *Engine) applyRecordPutFields(collectionName, id string, ordinal uint32,
 		return fmt.Errorf("store vector off-heap: %w", err)
 	}
 	current.Vector = owned
-	current.Metadata = metadata
+	current.Metadata = collection.labels.intern(metadata)
 	collection.invalidateNumber(current.GraphNodeID)
 	collection.observeGraphRow(vector, metadata)
 	collection.indexNumbers(graphNodeID, current.Ordinal, metadata)
@@ -5406,17 +5430,19 @@ func (e *Engine) batchFlusher() {
 	}
 }
 
-// A serial graph writer cannot submit its next operation until this one
-// completes. Avoid a timer round trip when it is alone. The flusher still
-// takes the whole queue, syncs it and only then publishes graph updates.
+// A serial writer cannot submit its next operation until this one completes.
+// After two solo flushes, skip the default coalescing delay while the queue
+// stays isolated. Periodically probe for new peers. Explicit group targets
+// bypass this policy, and all writes still use the same durable flush.
 func (e *Engine) defaultGroupCommitDelay() time.Duration {
 	waiters := atomic.LoadInt32(&e.batchBuffer.pendingWaiters)
 	if waiters == 1 {
 		e.batchBuffer.mu.Lock()
 		entries := e.batchBuffer.entries
 		graphOnly := len(entries) == 1 && entries[0].graphWork > 0 && entries[0].count() == 0
+		serial := len(entries) == 1 && e.batchBuffer.soloFlushes >= 2
 		e.batchBuffer.mu.Unlock()
-		if graphOnly {
+		if graphOnly || serial {
 			return 0
 		}
 	}
@@ -5498,6 +5524,11 @@ func (e *Engine) flushBatch() error {
 	e.batchBuffer.spareEntries = nil
 	// Take ownership of pending flush completions
 	pendingFlushes := e.batchBuffer.flushNow
+	if len(entries) == 1 && len(pendingFlushes) == 1 {
+		e.batchBuffer.soloFlushes = (e.batchBuffer.soloFlushes + 1) % 32
+	} else {
+		e.batchBuffer.soloFlushes = 0
+	}
 	e.batchBuffer.flushNow = e.batchBuffer.spareFlushNow[:0]
 	e.batchBuffer.spareFlushNow = nil
 	e.batchBuffer.mu.Unlock()
@@ -7180,6 +7211,12 @@ func cloneMetadata(metadata map[string]interface{}) map[string]interface{} {
 	if metadata == nil {
 		return nil
 	}
+	// A singleton needs no second iterator step to discover the end.
+	if len(metadata) == 1 {
+		for k, v := range metadata {
+			return map[string]interface{}{k: cloneMetadataValue(v)}
+		}
+	}
 	cloned := make(map[string]interface{}, len(metadata))
 	for k, v := range metadata {
 		cloned[k] = cloneMetadataValue(v)
@@ -7238,10 +7275,16 @@ func cloneProjectedEntry(record *recordValue, columns []string) *index.VectorEnt
 }
 
 func cloneEntry(record *recordValue) *index.VectorEntry {
-	return &index.VectorEntry{
+	entry := new(index.VectorEntry)
+	cloneEntryInto(record, entry)
+	return entry
+}
+
+func cloneEntryInto(record *recordValue, dst *index.VectorEntry) {
+	*dst = index.VectorEntry{
 		ID:          "",
 		Ordinal:     record.Ordinal,
-		Vector:      append([]float32(nil), record.Vector...),
+		Vector:      cloneVector(record.Vector),
 		Metadata:    cloneMetadata(record.Metadata),
 		Version:     record.Version,
 		GraphNodeID: record.GraphNodeID,
@@ -7407,7 +7450,16 @@ func (c *Collection) GetForMerge(ctx context.Context, id string, updates map[str
 
 // GetForMergeInto can use transaction-owned header storage for partial reads.
 func (c *Collection) GetForMergeInto(ctx context.Context, id string, updates map[string]interface{}, dst *index.VectorEntry) (*index.VectorEntry, error) {
-	_ = ctx
+	return c.readInto(id, updates, dst, nil)
+}
+
+// GetIfEqual checks the predicate and copies matching data under one read
+// lock. A rejected hit retains its identity and version for ranking only.
+func (c *Collection) GetIfEqual(id string, eq *filter.EqualityFilter, dst *index.VectorEntry) (*index.VectorEntry, error) {
+	return c.readInto(id, nil, dst, eq)
+}
+
+func (c *Collection) readInto(id string, updates map[string]any, dst *index.VectorEntry, eq *filter.EqualityFilter) (*index.VectorEntry, error) {
 	c.engine.mu.RLock()
 	defer c.engine.mu.RUnlock()
 	if c.closed.Load() || c.engine.closed.Load() {
@@ -7421,6 +7473,13 @@ func (c *Collection) GetForMergeInto(ctx context.Context, id string, updates map
 	if record == nil || record.Deleted {
 		return nil, fmt.Errorf("entry %s not found", id)
 	}
+	if dst == nil {
+		dst = new(index.VectorEntry)
+	}
+	if eq != nil && !eq.Matches(record.Metadata) {
+		*dst = index.VectorEntry{ID: id, Version: record.Version}
+		return dst, nil
+	}
 	if updates != nil && record.Metadata != nil {
 		var retained map[string]interface{}
 		for k, v := range record.Metadata {
@@ -7432,15 +7491,12 @@ func (c *Collection) GetForMergeInto(ctx context.Context, id string, updates map
 			}
 			retained[k] = cloneMetadataValue(v)
 		}
-		if dst == nil {
-			dst = new(index.VectorEntry)
-		}
 		*dst = index.VectorEntry{ID: id, Ordinal: record.Ordinal, Version: record.Version, GraphNodeID: record.GraphNodeID, Vector: cloneVector(record.Vector), Metadata: retained}
 		return dst, nil
 	}
-	entry := cloneEntry(record)
-	entry.ID = id
-	return entry, nil
+	cloneEntryInto(record, dst)
+	dst.ID = id
+	return dst, nil
 }
 
 // GetOrdinal resolves an ID to its local collection ordinal without cloning
@@ -7604,17 +7660,23 @@ func (c *Collection) Iterate(ctx context.Context, fn func(*index.VectorEntry) er
 // IterateProjected copies only the requested metadata fields and omits vectors.
 // A nil projection preserves full Iterate semantics. Callbacks run unlocked.
 func (c *Collection) IterateProjected(ctx context.Context, columns []string, fn func(*index.VectorEntry) error) error {
-	return c.iterateEntries(ctx, columns, nil, fn)
+	return c.iterateEntries(ctx, columns, nil, nil, fn)
 }
 
 // IterateOwned copies selected metadata under the read lock and transfers
 // the result to the callback. Keep original spelling and vectors for SQL.
 // A nil field set selects every field.
 func (c *Collection) IterateOwned(ctx context.Context, fields map[string]struct{}, fn func(*index.VectorEntry) error) error {
-	return c.iterateEntries(ctx, nil, fields, fn)
+	return c.iterateEntries(ctx, nil, fields, nil, fn)
 }
 
-func (c *Collection) iterateEntries(ctx context.Context, columns []string, fields map[string]struct{}, fn func(*index.VectorEntry) error) error {
+// IterateEqual copies only matching rows. The caller receives owned data
+// after the chunk's read lock has been released.
+func (c *Collection) IterateEqual(ctx context.Context, eq *filter.EqualityFilter, fn func(*index.VectorEntry) error) error {
+	return c.iterateEntries(ctx, nil, nil, eq, fn)
+}
+
+func (c *Collection) iterateEntries(ctx context.Context, columns []string, fields map[string]struct{}, eq *filter.EqualityFilter, fn func(*index.VectorEntry) error) error {
 	if fn == nil {
 		return fmt.Errorf("iterate callback cannot be nil")
 	}
@@ -7665,6 +7727,9 @@ func (c *Collection) iterateEntries(ctx context.Context, columns []string, field
 			}
 			record := persisted.Records[id]
 			if record == nil || record.Deleted || record.Ordinal != ordinal {
+				continue
+			}
+			if eq != nil && !eq.Matches(record.Metadata) {
 				continue
 			}
 			var entry *index.VectorEntry

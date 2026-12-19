@@ -9,7 +9,7 @@ import (
 
 var processMemory = windows.NewLazySystemDLL("kernel32.dll").NewProc("K32GetProcessMemoryInfo")
 
-func residentBytes(t *testing.T) (uint64, uint64) {
+func processCounters(t *testing.T) (uint64, uint64, uint32) {
 	var counters struct {
 		size, faults  uint32
 		peak, current uintptr
@@ -20,5 +20,15 @@ func residentBytes(t *testing.T) (uint64, uint64) {
 	if ok == 0 {
 		t.Fatal(err)
 	}
-	return uint64(counters.current), uint64(counters.peak)
+	return uint64(counters.current), uint64(counters.peak), counters.faults
+}
+
+func residentBytes(t *testing.T) (uint64, uint64) {
+	current, peak, _ := processCounters(t)
+	return current, peak
+}
+
+func pageFaults(t *testing.T) uint32 {
+	_, _, faults := processCounters(t)
+	return faults
 }

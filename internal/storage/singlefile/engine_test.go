@@ -254,6 +254,48 @@ func TestGroupCommitSyncsOnceAndAcknowledgesAllWriters(t *testing.T) {
 	}
 }
 
+func TestGroupCommitSerialWriterStillRequiresSync(t *testing.T) {
+	db, err := New(filepath.Join(t.TempDir(), "serial.db"), WithWALSync(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	e := db.(*Engine)
+	c, err := e.CreateCollection("vectors", &storage.CollectionConfig{Dimension: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fault := errors.New("serial sync failure")
+	var calls atomic.Int32
+	e.walSyncFn = func(f *os.File) error {
+		if calls.Add(1) == 3 {
+			return fault
+		}
+		return f.Sync()
+	}
+	defer func() { e.walSyncFn = nil }()
+	insert := func(id string) error {
+		return c.Insert(t.Context(), &index.VectorEntry{ID: id, Vector: []float32{1, 2, 3}})
+	}
+	for _, id := range []string{"one", "two"} {
+		if err := insert(id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.batchBuffer.mu.Lock()
+	solo := e.batchBuffer.soloFlushes
+	e.batchBuffer.mu.Unlock()
+	if solo != 2 {
+		t.Fatalf("expected two isolated flushes, got %d", solo)
+	}
+	if err := insert("three"); !errors.Is(err, fault) {
+		t.Fatalf("expected sync failure, got %v", err)
+	}
+	if exists, err := c.Exists(t.Context(), "three"); err != nil || exists {
+		t.Fatalf("failed write visible=%v, err=%v", exists, err)
+	}
+}
+
 func TestGroupCommitReturnsSyncFailureToWriter(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "sync_failure.libravdb")
 	engineIface, err := New(path, WithWALSync(false))
@@ -2773,6 +2815,46 @@ func TestEngine_Drop(t *testing.T) {
 	// Verify ops fail
 	if err := coll.Insert(context.Background(), &index.VectorEntry{ID: "test"}); err == nil {
 		t.Fatalf("Expected Insert to fail on dropped engine")
+	}
+}
+
+func TestVectorSlotWidthAndOwnership(t *testing.T) {
+	for _, dim := range []int{3, 128, 129} {
+		t.Run(fmt.Sprint(dim), func(t *testing.T) { checkSlotOwnership(t, dim) })
+	}
+}
+
+func checkSlotOwnership(t *testing.T, dim int) {
+	c := &persistedCollection{Config: storage.CollectionConfig{Dimension: dim}}
+	defer c.freeVectorSFLs()
+	// Odd dimensions require padding after the payload. Exercise both the
+	// replacement and deletion paths after growing the slot directory.
+	for i := range 40 {
+		if _, err := c.storeVectorOffHeap(uint32(i), make([]float32, dim)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	segment := c.vectorSFLs[c.vectorSlotSegments[3]]
+	if segment.slotBytes < sflMetadataOverhead+dim*4 {
+		t.Fatalf("wrong aligned width %d", segment.slotBytes)
+	}
+	input := make([]float32, dim)
+	input[0], input[dim-1] = 7, 9
+	v, err := c.storeVectorOffHeap(3, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input[0] = -1
+	if len(v) != dim || v[0] != 7 || v[dim-1] != 9 {
+		t.Fatalf("replacement payload %v", v)
+	}
+	c.freeVectorSlot(3)
+	c.freeVectorSlot(3)
+	if c.vectorSlots[3] != nil {
+		t.Fatal("released slot still reachable")
+	}
+	if _, err := c.storeVectorOffHeap(3, input); err != nil {
+		t.Fatal(err)
 	}
 }
 

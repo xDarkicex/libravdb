@@ -105,9 +105,50 @@ const changeBlockRows = 256
 const changeFlatLimit = 4096
 
 type changeBlock struct {
+	// Only the IDs vary in a complete run of consecutive puts to one collection.
+	// Partial blocks always use fields so appends never modify a snapshot.
+	puts   *putBlock
+	fields *changeFields
+}
+
+type changeFields struct {
 	LSNs, Sources, Targets       [changeBlockRows]uint64
 	Collections, IDs, Operations [changeBlockRows]string
 	Kinds                        [changeBlockRows]uint8
+}
+
+type putBlock struct {
+	collection string
+	ids        string
+	firstLSN   uint64
+	offsets    [changeBlockRows + 1]uint16
+}
+
+// Only pack complete runs with bounded ID storage. Arbitrary IDs, sparse
+// LSNs and graph operations retain their exact fields in the general layout.
+func packPuts(pending []changeMutation) *putBlock {
+	if len(pending) < changeBlockRows {
+		return nil
+	}
+	batch := pending[:changeBlockRows]
+	first := batch[0]
+	total := 0
+	for i, m := range batch {
+		if m.Operation != "record_put" || m.Collection != first.Collection || m.Source != 0 || m.Target != 0 || m.Kind != 0 ||
+			m.LSN != first.LSN+uint64(i) || len(m.ID) > int(^uint16(0))-total {
+			return nil
+		}
+		total += len(m.ID)
+	}
+	p := &putBlock{collection: first.Collection, firstLSN: first.LSN}
+	var ids strings.Builder
+	ids.Grow(total)
+	for i, m := range batch {
+		ids.WriteString(m.ID)
+		p.offsets[i+1] = uint16(ids.Len())
+	}
+	p.ids = ids.String()
+	return p
 }
 
 // Only references are retained; hot scalar columns stay separate from strings.
@@ -134,15 +175,23 @@ func (rows *changeColumns) append(m changeMutation) {
 func (rows *changeColumns) appendMutations(mutations []changeMutation) {
 	n := len(rows.Operations)
 	if rows.tail != 0 || n >= changeFlatLimit && len(mutations) > cap(rows.Operations)-n {
-		for _, m := range mutations {
+		for len(mutations) > 0 {
 			i := rows.tail % changeBlockRows
 			if i == 0 {
-				rows.blocks = append(rows.blocks, new(changeBlock))
+				if p := packPuts(mutations); p != nil {
+					rows.blocks = append(rows.blocks, &changeBlock{puts: p})
+					rows.tail += changeBlockRows
+					mutations = mutations[changeBlockRows:]
+					continue
+				}
+				rows.blocks = append(rows.blocks, &changeBlock{fields: new(changeFields)})
 			}
-			b := rows.blocks[rows.tail/changeBlockRows]
-			b.LSNs[i], b.Sources[i], b.Targets[i] = m.LSN, m.Source, m.Target
-			b.Collections[i], b.IDs[i], b.Operations[i], b.Kinds[i] = m.Collection, m.ID, m.Operation, m.Kind
+			f := rows.blocks[rows.tail/changeBlockRows].fields
+			m := mutations[0]
+			f.LSNs[i], f.Sources[i], f.Targets[i] = m.LSN, m.Source, m.Target
+			f.Collections[i], f.IDs[i], f.Operations[i], f.Kinds[i] = m.Collection, m.ID, m.Operation, m.Kind
 			rows.tail++
+			mutations = mutations[1:]
 		}
 		return
 	}
@@ -187,7 +236,11 @@ func (rows *changeColumns) at(i uint64) changeMutation {
 		}
 		b := rows.blocks[i/changeBlockRows]
 		j := i % changeBlockRows
-		return changeMutation{LSN: b.LSNs[j], Source: b.Sources[j], Target: b.Targets[j], Collection: b.Collections[j], ID: b.IDs[j], Operation: b.Operations[j], Kind: b.Kinds[j]}
+		f := b.fields
+		if p := b.puts; p != nil {
+			return changeMutation{LSN: p.firstLSN + j, ID: p.ids[p.offsets[j]:p.offsets[j+1]], Collection: p.collection, Operation: "record_put"}
+		}
+		return changeMutation{LSN: f.LSNs[j], Source: f.Sources[j], Target: f.Targets[j], Collection: f.Collections[j], ID: f.IDs[j], Operation: f.Operations[j], Kind: f.Kinds[j]}
 	}
 	return changeMutation{LSN: rows.LSNs[i], Source: rows.Sources[i], Target: rows.Targets[i], Collection: rows.Collections[i], ID: rows.IDs[i], Operation: rows.Operations[i], Kind: rows.Kinds[i]}
 }
