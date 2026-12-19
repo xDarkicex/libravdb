@@ -1300,7 +1300,9 @@ func readCollection(dec *util.BinaryDecoder, snapshotVersion byte) (*persistedCo
 		if err != nil {
 			return nil, err
 		}
+		metadata, slot := labels.intern(metadata)
 		records[recordID] = &recordValue{
+			labelSlot:   slot,
 			Version:     version,
 			CreatedLSN:  recordCreatedLSN,
 			UpdatedLSN:  recordUpdatedLSN,
@@ -1308,7 +1310,7 @@ func readCollection(dec *util.BinaryDecoder, snapshotVersion byte) (*persistedCo
 			Ordinal:     ordinal,
 			GraphNodeID: graphNodeID,
 			Vector:      vector,
-			Metadata:    labels.intern(metadata),
+			Metadata:    metadata,
 		}
 	}
 	collection := &persistedCollection{

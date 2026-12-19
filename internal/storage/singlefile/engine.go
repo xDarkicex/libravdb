@@ -326,6 +326,7 @@ type recordValue struct {
 	Ordinal     uint32                 `json:"ordinal"`
 	GraphNodeID uint64                 `json:"graph_node_id"`
 	Deleted     bool                   `json:"deleted"`
+	labelSlot   uint16 // one-based index in the owning collection, zero for uncached metadata
 }
 
 // recordVersion is a retained historical snapshot of a record's vector and
@@ -2572,7 +2573,7 @@ func (e *Engine) applyDeleteCollection(name string, lsn uint64) {
 		for _, rec := range collection.Records {
 			if rec != nil {
 				rec.Vector = nil
-				rec.Metadata = nil
+				rec.Metadata, rec.labelSlot = nil, 0
 			}
 		}
 		// Remove from reverse-lookup map.
@@ -2870,7 +2871,7 @@ func (e *Engine) applyRecordPutFields(collectionName, id string, ordinal uint32,
 		return fmt.Errorf("store vector off-heap: %w", err)
 	}
 	current.Vector = owned
-	current.Metadata = collection.labels.intern(metadata)
+	current.Metadata, current.labelSlot = collection.labels.intern(metadata)
 	collection.invalidateNumber(current.GraphNodeID)
 	collection.observeGraphRow(vector, metadata)
 	collection.indexNumbers(graphNodeID, current.Ordinal, metadata)
@@ -3242,7 +3243,7 @@ func (e *Engine) applyRecordDelete(collectionName, id string, lsn uint64) {
 	current.UpdatedLSN = lsn
 	// Clear live vector reference but retain slot for historical reads.
 	current.Vector = nil
-	current.Metadata = nil
+	current.Metadata, current.labelSlot = nil, 0
 	if collection.LiveCount > 0 {
 		collection.LiveCount--
 	}
@@ -4189,6 +4190,7 @@ func captureSnapshot(e *Engine, immutable bool) *persistedState {
 			r := &records[i]
 			i++
 			*r = *rec
+			r.labelSlot = 0 // snapshots have no live label cache
 			// Metadata is immutable once published. Updates replace the
 			// entire map and archive the previous one. Vectors can be mmap-backed.
 			r.Vector = cloneVector(rec.Vector)
@@ -7492,6 +7494,14 @@ func (c *Collection) readInto(id string, updates map[string]any, dst *index.Vect
 			retained[k] = cloneMetadataValue(v)
 		}
 		*dst = index.VectorEntry{ID: id, Ordinal: record.Ordinal, Version: record.Version, GraphNodeID: record.GraphNodeID, Vector: cloneVector(record.Vector), Metadata: retained}
+		return dst, nil
+	}
+	if slot := record.labelSlot; slot != 0 {
+		label := &persisted.labels.entries[slot-1]
+		*dst = index.VectorEntry{
+			ID: id, Ordinal: record.Ordinal, Version: record.Version, GraphNodeID: record.GraphNodeID,
+			Vector: cloneVector(record.Vector), Metadata: map[string]any{label.field: label.value},
+		}
 		return dst, nil
 	}
 	cloneEntryInto(record, dst)
