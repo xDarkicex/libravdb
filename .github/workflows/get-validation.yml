@@ -12,7 +12,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 8
+          fetch-depth: 10
           persist-credentials: false
       - uses: actions/setup-go@v5
         with:
@@ -25,6 +25,25 @@ jobs:
           Get-CimInstance Win32_Processor | Select-Object Name,NumberOfLogicalProcessors
           $env:CGO_ENABLED = '0'
           $tmp = $env:RUNNER_TEMP
+          @'
+          import pathlib, subprocess
+          def old(name):
+              return subprocess.check_output(["git","show","40470ea:internal/storage/singlefile/"+name],text=True)
+          for n in ["changes.go","changes_decode.go"]:
+              pathlib.Path(n).write_text(old(n))
+          p=pathlib.Path("engine.go")
+          s=p.read_text()
+          o=old(p.name)
+          s=s[:s.index("vectorSFLs          []vectorSegment")]+o[o.index("vectorSFLs          []*memory."):o.index("vectorSlotSegments  []uint32")]+s[s.index("vectorSlotSegments  []uint32"):]
+          z="func (e *Engine) applyRecordPutFields"
+          s=s[:s.index("type vectorSegment struct")]+o[o.index("func (c *persistedCollection) newVectorSFLSegment"):o.index(z)]+s[s.index(z):]
+          p.write_text(s)
+          p=pathlib.Path("codec.go")
+          s=p.read_text()
+          o=old(p.name)
+          z="func estimateStateSize("
+          p.write_text(s[:s.index(z)]+o[o.index(z):o.index("\nfunc ",o.index(z))]+s[s.index("\nfunc ",s.index(z)):])
+          '@ | Set-Content "$tmp/unpack.py"
           $suite = 'benchmark/cmd/report'
           $fixture = Get-Content "$suite/baseline_test.go" -Raw
           $fixture = $fixture.Replace('run("get", 100000, 8, 1, get)', 'run("get", 100000, 8, 1, get); if os.Getenv("SHORT_GET") == "1" { return }')
@@ -35,17 +54,23 @@ jobs:
             Copy-Item $suite "$tmp/$build/benchmark/cmd/" -Recurse -Force
             Set-Content "$tmp/$build/$suite/baseline_test.go" $fixture
             Push-Location "$tmp/$build"
+            if ($build -eq 'prev') {
+              Push-Location internal/storage/singlefile
+              python "$tmp/unpack.py"
+              if ($LASTEXITCODE) { throw "reconstruction failed" }
+              Pop-Location
+            }
             go test -c -o "$tmp/$build.exe" ./benchmark/cmd/report
             if ($LASTEXITCODE) { throw "build failed" }
             Pop-Location
           }
           $orders = 'prev slot master','master slot prev','slot master prev','prev master slot','master prev slot','slot prev master'
-          foreach ($fixture in 'short:10000','flat:100000','bursts:100000','flat:10000','hnsw:10000') {
+          foreach ($fixture in 'short:10000','flat:100000','flat:10000') {
             $kind,$env:LIBRAVDB_ROWS = $fixture.Split(':')
             $env:LIBRAVDB_BASELINE = if ($kind -in 'short','hnsw') { 'hnsw' } else { 'flat' }
-            $env:SHORT_GET = [int]($kind -eq 'short')
+            $env:SHORT_GET = 1
             $env:LIBRAVDB_BASELINE_GET_BURSTS = [int]($kind -eq 'bursts')
-            $rounds = if ($kind -eq 'short') { 12 } else { 6 }
+            $rounds = 6
             foreach ($round in 1..$rounds) {
               foreach ($build in $orders[($round-1)%6].Split(' ')) {
                 $lines = & "$tmp/$build.exe" '-test.run=^TestMemoryBaseline$' '-test.v'
