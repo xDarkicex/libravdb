@@ -1258,7 +1258,18 @@ func readCollection(dec *util.BinaryDecoder, snapshotVersion byte, lazy bool) (*
 		return nil, err
 	}
 	records := make(map[string]*recordValue, recordCount)
-	var labels labelCache
+	collection := &persistedCollection{
+		ordinalToID: make([]string, min(recordCount, nextOrdinal)),
+		ID:          id,
+		Config:      config,
+		CreatedLSN:  createdLSN,
+		UpdatedLSN:  updatedLSN,
+		Deleted:     deleted,
+		LiveCount:   liveCount,
+		NextOrdinal: nextOrdinal,
+		Records:     records,
+	}
+
 	for i := uint32(0); i < recordCount; i++ {
 		recordID, err := dec.ReadString()
 		if err != nil {
@@ -1293,25 +1304,15 @@ func readCollection(dec *util.BinaryDecoder, snapshotVersion byte, lazy bool) (*
 			}
 		}
 		row := &recordValue{Version: version, CreatedLSN: recordCreatedLSN, UpdatedLSN: recordUpdatedLSN, Deleted: recordDeleted, Ordinal: ordinal, GraphNodeID: graphNodeID}
-		if err := row.loadPayload(dec, &labels, lazy); err != nil {
+		if err := row.loadPayload(dec, &collection.labels, lazy); err != nil {
 			return nil, err
 		}
 		records[recordID] = row
-	}
-	collection := &persistedCollection{
-		labels:      labels,
-		ID:          id,
-		Config:      config,
-		CreatedLSN:  createdLSN,
-		UpdatedLSN:  updatedLSN,
-		Deleted:     deleted,
-		LiveCount:   liveCount,
-		NextOrdinal: nextOrdinal,
-		Records:     records,
-	}
-	for recordID, record := range records {
-		if !record.Deleted {
-			ensureOrdinalSlot(collection, record.Ordinal, recordID)
+		if !row.Deleted {
+			ensureOrdinalSlot(collection, row.Ordinal, recordID)
+			if row.GraphNodeID == 0 {
+				collection.missingGraphIDs = true
+			}
 		}
 	}
 	// Historical versions (snapshot codec v4+).

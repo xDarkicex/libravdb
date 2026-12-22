@@ -624,6 +624,7 @@ type Graph interface {
 }
 
 type graphStore struct {
+	checkpoint      checkpointPages
 	contexts        traversalContexts
 	cfg             GraphConfig
 	lifecycleMu     sync.RWMutex
@@ -867,6 +868,9 @@ func (g *graphStore) allocatePageSlot(pool *memory.ShardedFreeList, shard int) (
 }
 
 func (g *graphStore) appendEdgeToTable(nodeID uint64, edge Edge, properties []byte, index *EdgeTableIndex, pool *memory.ShardedFreeList) error {
+	if err := g.loadAdjacency(nodeID, index == g.reverse.locator); err != nil {
+		return err
+	}
 	if index == g.reverse.locator {
 		return g.appendReverse(nodeID, edge, properties)
 	}
@@ -986,6 +990,9 @@ func (g *graphStore) appendPagedEdge(nodeID uint64, edge Edge, properties []byte
 }
 
 func (g *graphStore) removeEdgeFromTable(nodeID uint64, targetToRemove uint64, kindToRemove uint8, index *EdgeTableIndex, pool *memory.ShardedFreeList) error {
+	if err := g.loadAdjacency(nodeID, index == g.reverse.locator); err != nil {
+		return err
+	}
 	if index == g.reverse.locator {
 		sh := g.reverse.shard(nodeID)
 		sh.Lock()
@@ -1112,6 +1119,9 @@ func (g *graphStore) removePagedEdge(nodeID uint64, targetToRemove uint64, kindT
 }
 
 func (g *graphStore) neighborsFromTable(nodeID uint64, index *EdgeTableIndex, pool *memory.ShardedFreeList, numShards int) ([]Edge, error) {
+	if err := g.loadAdjacency(nodeID, index == g.reverse.locator); err != nil {
+		return nil, err
+	}
 	if index == g.reverse.locator {
 		if e, ok := g.reverse.single(nodeID); ok {
 			return []Edge{e}, nil
@@ -1179,6 +1189,9 @@ retry:
 }
 
 func (g *graphStore) neighborsWithPropertiesFromTable(nodeID uint64, index *EdgeTableIndex, pool *memory.ShardedFreeList, numShards int) ([]EdgeView, error) {
+	if err := g.loadAdjacency(nodeID, index == g.reverse.locator); err != nil {
+		return nil, err
+	}
 	if index == g.reverse.locator {
 		if e, ok := g.reverse.single(nodeID); ok {
 			return []EdgeView{{Edge: e}}, nil
@@ -2226,6 +2239,7 @@ type temporalCentrality struct {
 // CentralityAtLSN divides visible stored edges targeting nodeID by the
 // largest such count. Parallel kinds count separately, as in the full scan.
 func (g *graphStore) CentralityAtLSN(nodeID uint64, snapshotLSN uint64) float64 {
+	g.loadDegreeHistory()
 	g.temporalMu.Lock()
 	defer g.temporalMu.Unlock()
 	c := &g.centrality
@@ -2303,6 +2317,10 @@ func (g *graphStore) ForEachEdge(fn func(src, tgt uint64, edge Edge) bool) {
 	}
 	g.lifecycleMu.RLock()
 	if !g.graphAvailableUnlocked() {
+		g.lifecycleMu.RUnlock()
+		return
+	}
+	if err := g.loadForwardPages(); err != nil {
 		g.lifecycleMu.RUnlock()
 		return
 	}
@@ -2397,6 +2415,7 @@ func (g *graphStore) Close() error {
 	}
 	g.lifecycleMu.Lock()
 	defer g.lifecycleMu.Unlock()
+	g.checkpoint.batches = nil
 	// Stop new graph writers, then wait for every reader's Hyaline interval
 	// before unmapping the indexes or freeing any page pool. Readers hold
 	// pagePoolsMu.RLock for their complete raw-pointer traversal, including

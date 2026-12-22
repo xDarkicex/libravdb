@@ -91,6 +91,12 @@ func (g *graphStore) BFS(start uint64, maxDepth int, visit VisitAction, bitset *
 			return ErrGraphClosed
 		}
 		g.metrics.bfsNodesVisited.Add(1)
+		if err := g.loadAdjacency(node, false); err != nil {
+			return err
+		}
+		if err := g.loadAdjacency(node, true); err != nil {
+			return err
+		}
 
 		if step >= maxDepth {
 			continue
@@ -218,6 +224,12 @@ func (g *graphStore) BFSPattern(start uint64, edges []EdgePlan, maxDepth int, vi
 			return ErrGraphClosed
 		}
 		g.metrics.bfsNodesVisited.Add(1)
+		if err := g.loadAdjacency(node, false); err != nil {
+			return err
+		}
+		if err := g.loadAdjacency(node, true); err != nil {
+			return err
+		}
 
 		// Within-band expansion: step < Max means we can take another hop
 		// in the current band.

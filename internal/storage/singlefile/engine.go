@@ -283,9 +283,10 @@ func (e *Engine) NarrowNumericGraphRows(collection string, snapshot uint64) bool
 }
 
 type persistedCollection struct {
-	secondary      *secondaryImage        // optional derived checkpoint data
-	labels         labelCache             // engine lock, never persisted
-	encodedHistory map[string]historySpan // private background snapshot only
+	missingGraphIDs bool
+	secondary       *secondaryImage        // optional derived checkpoint data
+	labels          labelCache             // engine lock, never persisted
+	encodedHistory  map[string]historySpan // private background snapshot only
 	// Monotone until reopen. Never serialized or used to decide visibility.
 	complexGraphRows bool
 	graphColumns     map[string]*graphColumn
@@ -543,6 +544,7 @@ type Engine struct {
 	// deferredGraphFrames buffers graph edge WAL frames encountered during
 	// replay when no target is registered for their collection. They are
 	// applied when SetGraphRecoveryTarget is later called for that collection.
+	graphImage          graphImage
 	deferredGraphFrames []deferredGraphFrame
 
 	// commitCatalog is the durable timestamp→LSN index, rebuilt from WAL
@@ -1116,11 +1118,17 @@ func (e *Engine) openExistingWithHeader(header *fileHeader) error {
 
 	// Phase 2: load or rebuild indexes
 	e.status.Store(int32(storage.StatusRecoveringIndexes))
+	e.graphImage = graphImage{}
 	if err := e.loadIndexes(chosen.meta); err != nil {
 		e.fail(fmt.Errorf("load indexes: %w", err))
 		return err
 	}
 
+	if e.graphImage.start != 0 {
+		replayStart = e.graphImage.start
+		e.prepareDenseDirectory()
+		e.lastTxID.Store(max(e.lastTxID.Load(), e.graphImage.txID))
+	}
 	// Phase 3: replay WAL
 	e.status.Store(int32(storage.StatusReplayingWAL))
 	if err := e.replayWALFrom(chosen.meta.LastAppliedLSN, replayStart); err != nil {
@@ -1144,7 +1152,7 @@ func (e *Engine) openExistingWithHeader(header *fileHeader) error {
 	// Phase 4: legacy V2 migration — assign GraphNodeIDs to any live records
 	// that lack one (written by pre-v3 codec). Must checkpoint durably before
 	// StatusReady so the next open does not re-migrate.
-	if migrated, err := e.migrateV2GraphNodeIDsLocked(); err != nil {
+	if migrated, err := e.migrateUncoveredIDs(); err != nil {
 		e.fail(fmt.Errorf("V2 graph node ID migration: %w", err))
 		return err
 	} else if migrated {
@@ -1162,6 +1170,7 @@ func (e *Engine) openExistingWithHeader(header *fileHeader) error {
 		return err
 	}
 	if traceEnabled() {
+		log.Printf("singlefile: graph checkpoint owners=%d suffix offset=%d deferred WAL frames=%d", len(e.graphImage.owners), e.graphImage.start, len(e.deferredGraphFrames))
 		log.Printf("singlefile: primary indexes restored=%d rebuilt=%d", e.restoredIndexes, e.rebuiltIndexes)
 	}
 	// Sync nextGraphNodeID atomic with state (migration may have advanced it).
@@ -1169,6 +1178,20 @@ func (e *Engine) openExistingWithHeader(header *fileHeader) error {
 
 	e.status.Store(int32(storage.StatusReady))
 	return nil
+}
+
+// A validated graph checkpoint and empty WAL suffix let us use the
+// completeness check already performed by the record decoder.
+func (e *Engine) migrateUncoveredIDs() (bool, error) {
+	if e.graphImage.start == 0 || e.walAppliedOffset != e.graphImage.start {
+		return e.migrateV2GraphNodeIDsLocked()
+	}
+	for _, c := range e.state.Collections {
+		if c.missingGraphIDs {
+			return e.migrateV2GraphNodeIDsLocked()
+		}
+	}
+	return false, nil
 }
 
 // migrateV2GraphNodeIDsLocked scans all live records with GraphNodeID == 0
@@ -1222,9 +1245,6 @@ func (e *Engine) migrateV2GraphNodeIDsLocked() (bool, error) {
 // loadIndexes loads serialized indexes from the index chunk, or rebuilds
 // them from Records if no valid index chunk exists.
 func (e *Engine) loadIndexes(chosen *metaPage) error {
-	if e.indexProvider == nil {
-		return nil // no provider registered, indexes will be built by collection layer
-	}
 
 	// No index persisted — rebuild all from Records.
 	if chosen.IndexOffset == 0 || chosen.IndexLength == 0 {
@@ -1298,8 +1318,12 @@ func (e *Engine) restoreIndexes(chosen *metaPage, entries []indexBlockEntry) err
 			e.restoreSecondary(entry, chosen.LastAppliedLSN)
 			continue
 		}
+		if entry.name == "" && entry.indexType == graphImageType {
+			e.loadGraphImage(entry, chosen)
+			continue
+		}
 		collection := e.state.Collections[entry.name]
-		if collection == nil {
+		if collection == nil || e.indexProvider == nil {
 			continue // stale collection, skip
 		}
 		if err := e.restorePrimary(entry, collection, chosen.LastAppliedLSN); err != nil {
@@ -3537,6 +3561,10 @@ func (e *Engine) SetGraphRecoveryTarget(collection string, target storage.GraphR
 		e.graphRecoveryTargets = make(map[string]storage.GraphRecoveryTarget)
 	}
 	e.graphRecoveryTargets[collection] = target
+	if err := e.restoreGraphOwner(collection, target); err != nil {
+		e.fail(err)
+		return
+	}
 
 	// Replay deferred frames for this collection.
 	// Frames that fail replay are retained and the engine transitions to
@@ -3976,7 +4004,7 @@ func (e *Engine) publishCheckpointLocked(prepared []byte, prefix *checkpointPoin
 	}
 
 	// STEP 2: serialize and write index chunk (after snapshot, before metapage)
-	indexBlock, indexChecksum, err := e.checkpointIndexes(e.state, applied, prepared == nil)
+	indexBlock, indexChecksum, err := e.snapshotIndexes(applied, prefix)
 	if err != nil {
 		return fmt.Errorf("serialize indexes: %w", err)
 	}
@@ -4237,7 +4265,7 @@ func (e *Engine) Backup(ctx context.Context, destPath string) error {
 		return fmt.Errorf("backup snapshot size %d exceeds limit %d", len(snapshotBytes), maxChunkSize)
 	}
 
-	indexBlock, indexChecksum, err := e.checkpointIndexes(snapshotState, phase1LSN, true)
+	indexBlock, indexChecksum, err := e.indexesWithGraph(snapshotState, phase1LSN, true, capture.graphWAL, true)
 	if err != nil {
 		return fmt.Errorf("serialize indexes: %w", err)
 	}
@@ -4627,10 +4655,6 @@ func (e *Engine) compactThroughLocked(prepared []byte, prefix *checkpointPoint, 
 	if prefix != nil {
 		applied = prefix.lsn
 	}
-	indexBlock, indexChecksum, err := e.checkpointIndexes(e.state, applied, prepared == nil)
-	if err != nil {
-		return fmt.Errorf("serialize indexes: %w", err)
-	}
 	// Graph topology is maintained by external graph instances and is not
 	// represented in the persisted record snapshot. Preserve committed graph
 	// WAL transactions across compaction so a freshly attached graph can
@@ -4649,6 +4673,10 @@ func (e *Engine) compactThroughLocked(prepared []byte, prefix *checkpointPoint, 
 		return fmt.Errorf("compact: preserve graph WAL: %w", err)
 	}
 
+	indexBlock, indexChecksum, err := e.indexesWithGraph(e.state, applied, prepared == nil, graphWAL, true)
+	if err != nil {
+		return fmt.Errorf("serialize indexes: %w", err)
+	}
 	tmpFile := staged
 	if tmpFile == nil {
 		tmpFile, err = createCompactionFile(e.file, e.path)

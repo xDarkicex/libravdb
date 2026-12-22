@@ -5509,3 +5509,11 @@ func (c *Collection) reuseValidatedJSON(delta, merged, original map[string]inter
 	c.mu.RUnlock()
 	return nil
 }
+
+func (g *collectionGraph) RestoreGraphRows(rows []storage.GraphRow) error {
+	target, ok := g.Graph.(storage.GraphRecoveryTarget)
+	if !ok {
+		return fmt.Errorf("graph does not support checkpoint recovery")
+	}
+	return storage.RestoreGraphRows(target, rows)
+}

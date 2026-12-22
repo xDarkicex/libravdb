@@ -27,6 +27,10 @@ type secondaryImage struct {
 }
 
 func (e *Engine) checkpointIndexes(state *persistedState, lsn uint64, vectors bool) ([]byte, uint32, error) {
+	return e.encodeCheckpointIndexes(state, lsn, vectors, indexBlockEntry{})
+}
+
+func (e *Engine) encodeCheckpointIndexes(state *persistedState, lsn uint64, vectors bool, graph indexBlockEntry) ([]byte, uint32, error) {
 	entries := e.frozenIndexes(state, lsn)
 	for _, name := range slices.Sorted(maps.Keys(state.Collections)) {
 		if vectors && e.indexProvider != nil {
@@ -40,6 +44,9 @@ func (e *Engine) checkpointIndexes(state *persistedState, lsn uint64, vectors bo
 		}
 	}
 	entries = e.appendSecondary(entries, state, lsn)
+	if len(graph.payload) > 0 && fitsGraph(entries, graph) {
+		entries = append(entries, graph)
+	}
 	if len(entries) == 0 {
 		return nil, 0, nil
 	}
@@ -210,4 +217,12 @@ func (col *persistedCollection) resolveSecondary(ctx context.Context, postings o
 		}
 	}
 	return ids, true, nil
+}
+
+func fitsGraph(entries []indexBlockEntry, graph indexBlockEntry) bool {
+	size := 12 + 21 + len(graph.payload)
+	for _, entry := range entries {
+		size += 21 + len(entry.name) + len(entry.payload)
+	}
+	return size <= maxChunkSize && len(graph.payload) <= maxIndexEntrySize
 }
