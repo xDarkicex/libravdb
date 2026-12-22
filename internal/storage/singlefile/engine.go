@@ -74,10 +74,6 @@ const (
 
 // ReserveGraphNodeIDs reserves n sequential graph node IDs atomically.
 func (e *Engine) ReserveGraphNodeIDs(ctx context.Context, n int) (uint64, error) {
-	if err := e.materialize(); err != nil {
-		return 0, err
-	}
-
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
@@ -92,7 +88,7 @@ func (e *Engine) ReserveGraphNodeIDs(ctx context.Context, n int) (uint64, error)
 	if err := e.writesAvailable(); err != nil {
 		return 0, err
 	}
-	if err := e.beginCommit(); err != nil {
+	if err := e.beginRowCommit(); err != nil {
 		return 0, err
 	}
 	defer e.endCommit()
@@ -287,6 +283,7 @@ func (e *Engine) NarrowNumericGraphRows(collection string, snapshot uint64) bool
 }
 
 type persistedCollection struct {
+	changedOrdinals map[uint32]string
 	demand          *demandView
 	missingGraphIDs bool
 	secondary       *secondaryImage        // optional derived checkpoint data
@@ -1534,13 +1531,14 @@ func (e *Engine) ResolveNodeID(ctx context.Context, id uint64) (string, string, 
 }
 
 func (e *Engine) resolveNodeIDLocked(id uint64) (string, string, error) {
-	if d := e.demand; d != nil {
-		return d.identify(d.Nodes, id)
-	}
+
 	if e.reverseDir == nil {
 		return "", "", storage.ErrUnknownGraphNodeID
 	}
 	entry, ok := e.reverseDir.get(id)
+	if !ok && e.demand != nil {
+		return e.demand.identify(e.demand.Nodes, id)
+	}
 	if !ok {
 		return "", "", storage.ErrUnknownGraphNodeID
 	}
@@ -1549,6 +1547,9 @@ func (e *Engine) resolveNodeIDLocked(id uint64) (string, string, error) {
 	}
 
 	name, ok := e.collectionsByID[entry.collectionID]
+	if !ok && e.demand != nil {
+		return e.demand.identify(e.demand.Nodes, id)
+	}
 	if !ok {
 		return "", "", fmt.Errorf("collection ID %d not found", entry.collectionID)
 	}
@@ -1556,6 +1557,10 @@ func (e *Engine) resolveNodeIDLocked(id uint64) (string, string, error) {
 	col := e.state.Collections[name]
 	if col == nil || col.Deleted {
 		return "", "", storage.ErrUnknownGraphNodeID
+	}
+	if col.demand != nil {
+		key, err := col.pagedID(entry.ordinal)
+		return name, key, err
 	}
 	if int(entry.ordinal) >= len(col.ordinalToID) {
 		return "", "", storage.ErrUnknownGraphNodeID
@@ -1606,7 +1611,7 @@ func (e *Engine) GetNodeID(ctx context.Context, collection, id string) (uint64, 
 	if col == nil || col.Deleted {
 		return 0, fmt.Errorf("collection %s not found", collection)
 	}
-	if d := e.demand; d != nil {
+	if d := e.demand; d != nil && col.Records[id] == nil {
 		r, err := d.primary(collection, id)
 		if err != nil {
 			return 0, err
@@ -2167,9 +2172,12 @@ func (e *Engine) replayWALFrom(lastApplied uint64, startOffset int64) error {
 	if err != nil {
 		return err
 	}
+	return e.replayWALRange(lastApplied, startOffset, stat.Size())
+}
+
+func (e *Engine) replayWALRange(lastApplied uint64, startOffset, fileSize int64) error {
 	offset := startOffset
 	started := false
-	fileSize := stat.Size()
 	pending := make(map[uint64][]walRecord)
 	touchedCollections := make(map[string]struct{})
 	deltaProvider, _ := e.indexProvider.(IncrementalIndexRecoveryProvider)
@@ -2390,6 +2398,20 @@ func (e *Engine) applyCommittedFrames(
 	commitLSN := frames[len(frames)-1].Header.LSN
 	if err := expandRepeatPrefixes(frames); err != nil {
 		return err
+	}
+	if e.demand != nil {
+		for _, frame := range frames {
+			if frame.Header.RecordType != recordTypeRecordPut && frame.Header.RecordType != recordTypeRecordDelete {
+				continue
+			}
+			m, err := decodeChangeRecord(frame)
+			if err != nil {
+				return err
+			}
+			if err = e.seedRow(m.Collection, m.ID); err != nil {
+				return err
+			}
+		}
 	}
 	if err := e.replayChanges(frames); err != nil {
 		return err
@@ -2974,6 +2996,10 @@ func (e *Engine) applyRecordPutFields(collectionName, id string, ordinal uint32,
 }
 
 func ensureOrdinalSlot(collection *persistedCollection, ordinal uint32, id string) {
+	if collection.demand != nil {
+		collection.changedOrdinals[ordinal] = id
+		return
+	}
 	if int(ordinal) >= len(collection.ordinalToID) {
 		grown := make([]string, nextOrdinalCapacity(len(collection.ordinalToID), int(ordinal)+1))
 		copy(grown, collection.ordinalToID)
@@ -3024,7 +3050,7 @@ func advanceReservedOrdinal(collection *persistedCollection, ordinal uint32) {
 }
 
 func ensureOrdinalCapacity(collection *persistedCollection, minSize int) {
-	if collection == nil || minSize <= len(collection.ordinalToID) {
+	if collection == nil || collection.demand != nil || minSize <= len(collection.ordinalToID) {
 		return
 	}
 	grown := make([]string, nextOrdinalCapacity(len(collection.ordinalToID), minSize))
@@ -3335,6 +3361,9 @@ func (e *Engine) applyRecordDelete(collectionName, id string, lsn uint64) {
 	current.Metadata, current.labelSlot = nil, 0
 	if collection.LiveCount > 0 {
 		collection.LiveCount--
+	}
+	if collection.demand != nil {
+		collection.changedOrdinals[current.Ordinal] = ""
 	}
 	if int(current.Ordinal) < len(collection.ordinalToID) {
 		collection.ordinalToID[current.Ordinal] = ""
@@ -4703,6 +4732,10 @@ func (e *Engine) compactThroughLocked(prepared []byte, prefix *checkpointPoint, 
 	snapshot := prepared
 	var err error
 	if snapshot == nil {
+		// Vacuum can run before any regular checkpoint. Preserve the same
+		// temporal frontier the append-only checkpoint would publish.
+		e.state.CommitCatalog = append(e.state.CommitCatalog[:0], e.commitCatalog...)
+		e.state.OldestRetainedLSN = e.oldestRetainedLSN
 		snapshot, err = encodeStateBinary(e.state)
 	}
 	if err != nil {
@@ -5801,7 +5834,7 @@ func (e *Engine) appendBatchRunWALLocked(batches []batchEntry) (uint64, uint64, 
 	}
 	// The commit lock covers the LSN allocation and the append that go with
 	// it, and brings this instance up to date with the file first.
-	if err := e.beginCommit(); err != nil {
+	if err := e.beginRowCommit(); err != nil {
 		return 0, 0, 0, err
 	}
 	defer e.endCommit()
@@ -5831,6 +5864,9 @@ func (e *Engine) appendBatchRunWALLocked(batches []batchEntry) (uint64, uint64, 
 			entry := batches[i].entryAt(j)
 			if entry == nil {
 				continue
+			}
+			if err := e.seedRow(batches[i].collection, entry.ID); err != nil {
+				return 0, 0, 0, err
 			}
 			if current := collection.Records[entry.ID]; current != nil {
 				entry.Ordinal = current.Ordinal
@@ -6144,7 +6180,7 @@ func (e *Engine) deleteRecord(name, id string) error {
 	if e.closed.Load() {
 		return fmt.Errorf("database is closed")
 	}
-	if err := e.beginCommit(); err != nil {
+	if err := e.beginRowCommit(); err != nil {
 		return err
 	}
 	defer e.endCommit()
@@ -6152,6 +6188,9 @@ func (e *Engine) deleteRecord(name, id string) error {
 	collection := e.state.Collections[name]
 	if collection == nil || collection.Deleted {
 		return fmt.Errorf("collection %s not found", name)
+	}
+	if err := e.seedRow(name, id); err != nil {
+		return err
 	}
 	record := collection.Records[id]
 	if record == nil || record.Deleted {
@@ -6218,7 +6257,7 @@ func (e *Engine) prepareTx(ctx context.Context, ops []storage.TxOperation, owned
 		return nil, err
 	}
 
-	if err := e.beginCommit(); err != nil {
+	if err := e.beginRowCommit(); err != nil {
 		return nil, err
 	}
 	defer e.endCommit()
@@ -6227,6 +6266,9 @@ func (e *Engine) prepareTx(ctx context.Context, ops []storage.TxOperation, owned
 		return nil, fmt.Errorf("database is closed")
 	}
 
+	if err := e.seedOps(ops); err != nil {
+		return nil, err
+	}
 	prepared := ops
 	if !owned {
 		prepared = make([]storage.TxOperation, len(ops))
@@ -6460,11 +6502,14 @@ func (e *Engine) commitTx(ctx context.Context, ops []storage.TxOperation, receip
 
 	// The commit lock covers the LSN allocation and the append that go
 	// with it. The transaction's work is outside it.
-	if err := e.beginCommit(); err != nil {
+	if err := e.beginRowCommit(); err != nil {
 		return err
 	}
 	defer e.endCommit()
 
+	if err := e.seedOps(ops); err != nil {
+		return err
+	}
 	var err error
 	ops, err = e.validateGraphEdgeChecks(ops)
 	if err != nil || len(ops) == 0 {
@@ -7182,7 +7227,7 @@ func (e *Engine) CloseWithIndexes(images map[string]CloseImage) error {
 	// The caller owns the database write lock. Only frozen images are
 	// safe here, since the live provider would re-enter that lock.
 	var checkpointErr error
-	if e.dirty || e.catalogDirty {
+	if (e.dirty || e.catalogDirty) && !e.keepPagedWAL() {
 		saved := e.indexProvider
 		e.indexProvider = nil
 		e.closeImages = images
@@ -7392,7 +7437,7 @@ func (c *Collection) AssignOrdinals(ctx context.Context, entries []*index.Vector
 		return err
 	}
 
-	if err := c.engine.beginCommit(); err != nil {
+	if err := c.engine.beginRowCommit(); err != nil {
 		return err
 	}
 	defer c.engine.endCommit()
@@ -7406,6 +7451,9 @@ func (c *Collection) AssignOrdinals(ctx context.Context, entries []*index.Vector
 	for _, entry := range entries {
 		if entry == nil {
 			continue
+		}
+		if err := c.engine.seedRow(c.name, entry.ID); err != nil {
+			return err
 		}
 		if current := persisted.Records[entry.ID]; current != nil {
 			entry.Ordinal = current.Ordinal
@@ -7457,9 +7505,7 @@ func (c *Collection) InsertDurableRange(ctx context.Context, entry *index.Vector
 }
 
 func (c *Collection) assignOrdinal(entry *index.VectorEntry) error {
-	if err := c.engine.materialize(); err != nil {
-		return err
-	}
+
 	c.engine.mu.RLock()
 	defer c.engine.mu.RUnlock()
 	if c.closed.Load() || c.engine.closed.Load() {
@@ -7471,6 +7517,17 @@ func (c *Collection) assignOrdinal(entry *index.VectorEntry) error {
 	}
 	if entry == nil {
 		return nil
+	}
+	if d := persisted.demand; d != nil && persisted.Records[entry.ID] == nil {
+		row, err := d.primary(c.name, entry.ID)
+		if err == nil {
+			entry.Ordinal = row.ordinal
+			entry.OrdinalReserved = false
+			return nil
+		}
+		if !errors.Is(err, storage.ErrRecordNotFound) {
+			return err
+		}
 	}
 	if current := persisted.Records[entry.ID]; current != nil {
 		entry.Ordinal = current.Ordinal
@@ -7557,7 +7614,7 @@ func (c *Collection) readInto(id string, updates map[string]any, dst *index.Vect
 		return nil, fmt.Errorf("collection %s not found", c.name)
 	}
 	record := persisted.Records[id]
-	if d := persisted.demand; d != nil {
+	if d := persisted.demand; d != nil && record == nil {
 		var err error
 		record, err = d.lookup(c.name, id)
 		if err != nil {
@@ -7616,7 +7673,7 @@ func (c *Collection) GetOrdinal(ctx context.Context, id string) (uint32, error) 
 		return 0, fmt.Errorf("collection %s not found", c.name)
 	}
 	record := persisted.Records[id]
-	if d := persisted.demand; d != nil {
+	if d := persisted.demand; d != nil && record == nil {
 		row, err := d.primary(c.name, id)
 		return row.ordinal, err
 	}
@@ -7638,7 +7695,7 @@ func (c *Collection) Exists(ctx context.Context, id string) (bool, error) {
 		return false, fmt.Errorf("collection %s not found", c.name)
 	}
 	record := persisted.Records[id]
-	if d := persisted.demand; d != nil {
+	if d := persisted.demand; d != nil && record == nil {
 		_, err := d.primary(c.name, id)
 		if errors.Is(err, storage.ErrRecordNotFound) {
 			return false, nil
@@ -7679,9 +7736,12 @@ func (c *Collection) GetByOrdinal(ordinal uint32) ([]float32, error) {
 		return nil, fmt.Errorf("collection %s not found", c.name)
 	}
 	if d := persisted.demand; d != nil {
-		_, id, err := d.identify(d.Collections[c.name].Ordinals, uint64(ordinal))
+		id, err := persisted.pagedID(ordinal)
 		if err != nil {
 			return nil, err
+		}
+		if r := persisted.Records[id]; r != nil {
+			return r.readVector(), nil
 		}
 		row, err := d.lookup(c.name, id)
 		if err != nil {
@@ -7730,9 +7790,8 @@ func (c *Collection) GetIDByOrdinal(ctx context.Context, ordinal uint32) (string
 	if persisted == nil || persisted.Deleted {
 		return "", fmt.Errorf("collection %s not found", c.name)
 	}
-	if d := persisted.demand; d != nil {
-		_, key, err := d.identify(d.Collections[c.name].Ordinals, uint64(ordinal))
-		return key, err
+	if persisted.demand != nil {
+		return persisted.pagedID(ordinal)
 	}
 	if int(ordinal) >= len(persisted.ordinalToID) {
 		return "", fmt.Errorf("ordinal %d not found", ordinal)
@@ -7945,9 +8004,7 @@ func (c *Collection) Close() error {
 }
 
 func (c *Collection) assignOrdinals(entries []*index.VectorEntry) error {
-	if err := c.engine.materialize(); err != nil {
-		return err
-	}
+
 	c.engine.mu.RLock()
 	defer c.engine.mu.RUnlock()
 	if c.closed.Load() || c.engine.closed.Load() {
@@ -7960,6 +8017,17 @@ func (c *Collection) assignOrdinals(entries []*index.VectorEntry) error {
 	for _, entry := range entries {
 		if entry == nil {
 			continue
+		}
+		if d := persisted.demand; d != nil && persisted.Records[entry.ID] == nil {
+			row, err := d.primary(c.name, entry.ID)
+			if err == nil {
+				entry.Ordinal = row.ordinal
+				entry.OrdinalReserved = false
+				continue
+			}
+			if !errors.Is(err, storage.ErrRecordNotFound) {
+				return err
+			}
 		}
 		if current := persisted.Records[entry.ID]; current != nil {
 			entry.Ordinal = current.Ordinal

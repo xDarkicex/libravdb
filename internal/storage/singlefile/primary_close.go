@@ -31,7 +31,7 @@ type CloseImage struct {
 func (e *Engine) CloseFrontier() (uint64, bool) {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	return e.lastLSN.Load(), e.dirty || e.catalogDirty
+	return e.lastLSN.Load(), (e.dirty || e.catalogDirty) && !e.keepPagedWAL()
 }
 
 func (e *Engine) frozenIndexes(state *persistedState, lsn uint64) []indexBlockEntry {

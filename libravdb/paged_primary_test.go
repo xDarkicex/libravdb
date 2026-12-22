@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 
@@ -104,8 +105,8 @@ func TestPagedWALSuffix(t *testing.T) {
 	copyFile(t, db.config.StoragePath, path)
 	restored, c := openIndexedDocuments(t, path)
 	checkMovedDocument(t, restored)
-	if _, ok := c.currentIndex().(*pagedPrimary); ok {
-		t.Fatal("uncovered WAL skipped")
+	if p, ok := c.currentIndex().(*pagedPrimary); !ok || p.ready.Load() || c.MetadataLookupStats().IndexRebuilds != 0 {
+		t.Fatal("small WAL suffix forced full recovery")
 	}
 }
 
@@ -143,5 +144,133 @@ func TestPagedPayloadChecksumOnFirstAccess(t *testing.T) {
 	}
 	if err := c.Insert(ctx, "bad", nil, nil); err == nil {
 		t.Fatal("write admitted on corrupt snapshot")
+	}
+}
+
+func TestPagedOneShotChanges(t *testing.T) {
+	db, _ := pagedDocuments(t, true)
+	path := db.config.StoragePath
+	ctx := context.Background()
+	base, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original, err := db.LatestCommitLSN(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sql := range []string{
+		"INSERT INTO entities (id,document_id,kind) VALUES ('new','page1','note')",
+		"INSERT INTO GRAPH_EDGES VALUES ('new','DOC_LINK','a')",
+		"UPDATE entities SET document_id = 'other' WHERE id = 'a'",
+		"DELETE FROM entities WHERE id='c'",
+	} {
+		documentQuery(t, db, sql)
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		file, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if file.Size() <= base.Size() || file.Size()-base.Size() > 65536 {
+			t.Fatalf("unexpected WAL growth %d", file.Size()-base.Size())
+		}
+		var col *Collection
+		db, col = openIndexedDocuments(t, path)
+		if p, ok := col.currentIndex().(*pagedPrimary); !ok || p.ready.Load() {
+			t.Fatal("expected sparse recovery")
+		}
+	}
+	verify := func() {
+		t.Helper()
+		for page, want := range map[string]string{"page1": "new|a", "other": "a|b"} {
+			rows := documentQuery(t, db, documentJoin+"a.document_id='"+page+"'")
+			if rows.Total != 1 || rows.Results[0].ID != want {
+				t.Fatalf("%s wanted %s got %v", page, want, rows.Results)
+			}
+		}
+		if got := documentQuery(t, db, "SELECT id FROM entities WHERE id='c'"); got.Total != 0 {
+			t.Fatal("deleted key visible")
+		}
+	}
+	verify()
+	if old, err := db.storage.(*singlefile.Engine).GetRecordAtLSN("entities", "a", original); err != nil || old == nil || old.Metadata["document_id"] != "page1" {
+		t.Fatalf("historical row %v %v", old, err)
+	}
+	verify()
+	if err := db.Vacuum(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, _ = openIndexedDocuments(t, path)
+	verify()
+}
+
+func TestPagedPartialTail(t *testing.T) {
+	db, _ := pagedDocuments(t, true)
+	documentQuery(t, db, "UPDATE entities SET document_id = 'other' WHERE id = 'a'")
+	path := t.TempDir() + "/partial.libravdb"
+	copyFile(t, db.config.StoragePath, path)
+	file, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(path, file.Size()-1); err != nil {
+		t.Fatal(err)
+	}
+	restored, c := openIndexedDocuments(t, path)
+	if _, ok := c.currentIndex().(*pagedPrimary); ok {
+		t.Fatal("truncated transaction used sparse recovery")
+	}
+	checkWarmDocumentIndex(t, restored, c)
+}
+
+func TestPagedPeerVacuum(t *testing.T) {
+	first, _ := pagedDocuments(t, true)
+	second, _ := openIndexedDocuments(t, first.config.StoragePath)
+	documentQuery(t, first, "UPDATE entities SET document_id = 'other' WHERE id = 'a'")
+	if err := first.Vacuum(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	documentQuery(t, second, "INSERT INTO entities (id,document_id,kind) VALUES ('fresh','page5','note')")
+	checkMovedDocument(t, second)
+	if err := second.Close(); err != nil {
+		t.Fatal(err)
+	}
+	restored, col := openIndexedDocuments(t, first.config.StoragePath)
+	checkMovedDocument(t, restored)
+	if _, err := col.Get(context.Background(), "fresh"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPagedCheckpointAfterLargeWrite(t *testing.T) {
+	db, c := pagedDocuments(t, true)
+	path := db.config.StoragePath
+	ctx := context.Background()
+	text := strings.Repeat("a", 220<<10)
+	if err := c.Insert(ctx, "large", nil, map[string]any{"kind": text, "a": text, "b": text, "c": text, "d": text, "document_id": "large-page"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_, restored := openIndexedDocuments(t, path)
+	row, err := restored.Get(ctx, "large")
+	if err != nil || row.Metadata["kind"] != text {
+		t.Fatalf("missing large put, err=%v type=%T length=%d", err, row.Metadata["kind"], len(fmt.Sprint(row.Metadata["kind"])))
+	}
+	p, ok := restored.currentIndex().(*pagedPrimary)
+	if !ok {
+		t.Fatal("close did not checkpoint the large WAL")
+	}
+	if err := p.ensure(); err != nil {
+		t.Fatal(err)
+	}
+	if p.Size() != 4101 {
+		t.Fatalf("checkpoint tree contains %d entries", p.Size())
 	}
 }

@@ -80,18 +80,30 @@ graph history. The extra data includes sorted primary leaves, ordinal and
 reverse lookup pages, and both directions of graph adjacency. Large row
 values still live in the original snapshot pages.
 
-On macOS and Linux, a clean open checks the root checksum, snapshot identity
-and WAL boundary, then maps the immutable regions. Secondary postings are
-restored at open. Point reads and traversal check CRC32C on first access to
-each referenced page. A corrupt page can therefore surface as a query error
-after a successful open. Missing roots, uncovered WAL, unsupported images
-and unavailable mappings use full recovery.
+On macOS and Linux, open checks the root checksum, snapshot identity and
+WAL boundary, then maps the immutable regions. Point reads and traversal
+check CRC32C on first access to each referenced page. A corrupt page can
+therefore surface as a query error after a successful open. The first
+indexed metadata lookup checks the secondary images and indexes the
+offsets of their posting lists. Only requested lists are decoded.
 
-The handle accepts writes immediately. The first mutation validates and
-materializes the full record snapshot and reverse directory before WAL
-admission. Scans and historical operations can also trigger this work.
-Range cursors and mutations restore the affected mutable B-tree. Measure
-first-write and first-query latency separately from open.
+### Short-lived writable handles
+
+A small synchronous write reads the affected records and appends the
+normal transaction to the WAL inside the same database file. The writer
+still syncs the WAL before acknowledging the commit. Close can leave up to
+1 MiB of these synced transactions after an eligible checkpoint. No daemon
+or sidecar is needed. On reopen, the engine checks and replays that suffix
+over the paged base. Reads combine the changed rows with the saved primary,
+secondary and graph indexes. The limit counts bytes across successive opens.
+
+A larger suffix, an unsupported transaction, an incomplete frame, a missing
+root or an unavailable mapping takes the standard recovery path. An active
+handle can switch to full recovery for a peer refresh, a scan, a historical
+read or a checkpoint. It reconstructs the full directory and history from
+the original snapshot and the exact WAL prefix already applied. Ordered
+range cursors and larger primary deltas materialize the affected B-tree.
+Measure open, the first operation and close separately when timing a CLI.
 
 ## Retained history
 

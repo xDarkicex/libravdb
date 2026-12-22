@@ -10,13 +10,18 @@ import (
 	"runtime"
 	"sort"
 	"sync"
+	"sync/atomic"
 
 	"github.com/xDarkicex/libravdb/internal/storage"
 	"github.com/xDarkicex/libravdb/internal/util"
 )
 
 type demandView struct {
-	leaves sync.Map
+	postingOnce    sync.Once
+	postingErr     error
+	postingOffsets map[postingField]map[string]uint32
+	corrupt        atomic.Bool
+	leaves         sync.Map
 	demandRoot
 	meta           metaPage
 	index, payload *pageRegion
@@ -43,6 +48,7 @@ func (d *demandView) checked(span extent, payload bool) ([]byte, error) {
 	}{span, payload}
 	if _, ok := d.verified.Load(key); !ok {
 		if crc32.Checksum(page, castagnoli) != span.CRC {
+			d.corrupt.Store(true)
 			return nil, fmt.Errorf("%w: checksum mismatch at %d (payload=%t)", ErrPageCorrupt, span.Off, payload)
 		}
 		d.verified.Store(key, true)
@@ -97,7 +103,9 @@ func (e *Engine) openDemand(m *metaPage) *persistedState {
 		return nil
 	}
 	d := &demandView{meta: *m, index: idx, names: make(map[uint64]string)}
-	if gob.NewDecoder(bytes.NewReader(root)).Decode(&d.demandRoot) != nil || d.LSN != m.LastAppliedLSN || d.GraphBytes != uint64(stat.Size())-end || sh.Checksum != d.SnapshotCRC {
+	if gob.NewDecoder(bytes.NewReader(root)).Decode(&d.demandRoot) != nil ||
+		d.LSN != m.LastAppliedLSN || sh.Checksum != d.SnapshotCRC ||
+		d.GraphBytes > uint64(stat.Size())-end || !d.acceptTail(e.file, stat.Size()) {
 		return nil
 	}
 	d.payload = mapSnapshot(e.file, int64(m.SnapshotOffset)+16+pageHeader, int(m.SnapshotLength)-pageHeader)
@@ -118,7 +126,11 @@ func (e *Engine) openDemand(m *metaPage) *persistedState {
 			return nil
 		}
 		d.names[c.ID] = name
-		s.Collections[name] = &persistedCollection{ID: c.ID, Config: c.Config, NextOrdinal: c.Next, LiveCount: c.Count, CreatedLSN: c.Created, UpdatedLSN: c.Updated, complexGraphRows: true, demand: d}
+		s.Collections[name] = &persistedCollection{
+			ID: c.ID, Config: c.Config, NextOrdinal: c.Next, LiveCount: c.Count,
+			CreatedLSN: c.Created, UpdatedLSN: c.Updated, complexGraphRows: true, demand: d,
+			Records: make(map[string]*recordValue), changedOrdinals: make(map[uint32]string),
+		}
 	}
 	e.demand = d
 	return s
@@ -148,20 +160,20 @@ func (e *Engine) attachDemand() error {
 		}
 		e.restoredIndexes++
 	}
-	for _, span := range d.Secondary {
-		raw, err := d.checked(span, false)
-		if err != nil {
+	e.lastTxID.Store(d.Tx)
+	e.walAppliedOffset = d.end()
+	stat, err := e.file.Stat()
+	if err != nil {
+		return err
+	}
+	if stat.Size() > d.end() {
+		e.status.Store(int32(storage.StatusReplayingWAL))
+		if err := e.replayWALRange(d.LSN, d.end(), stat.Size()); err != nil {
 			return err
 		}
-		dec := util.BinaryDecoder{Data: raw}
-		name, err := dec.ReadString()
-		if err != nil || d.Collections[name] == nil {
-			return fmt.Errorf("bad secondary owner")
-		}
-		e.restoreSecondary(indexBlockEntry{payload: raw, payloadChecksum: span.CRC, indexVersion: secondaryVersion, hasAppliedLSN: true, appliedLSN: d.Collections[name].Updated}, d.LSN)
+		e.walAppliedOffset = stat.Size()
+		e.nextGraphNodeID.Store(e.state.NextGraphNodeID)
 	}
-	e.lastTxID.Store(d.Tx)
-	e.walAppliedOffset = int64(d.meta.IndexOffset + 16 + d.meta.IndexLength + d.GraphBytes)
 	e.status.Store(int32(storage.StatusReady))
 	return nil
 }
@@ -326,8 +338,9 @@ func (l primaryLeaf) find(id string) (primaryRow, error) {
 	return row, nil
 }
 
-// Operations needing a mutable or historical view upgrade once under mu.
-// No WAL admission is allowed until the authoritative snapshot validates.
+// Scans, historical reads, and checkpoints need the full directory. Rebuild
+// privately from the snapshot and this handle’s committed WAL frontier.
+// Graph targets already own the suffix, so scratch has no live targets.
 func (e *Engine) materialize() error {
 	if !e.paged.Load() {
 		return nil
@@ -357,8 +370,15 @@ func (e *Engine) materializeLocked() error {
 		c.secondary = old.secondary
 	}
 	// Build privately so a failed allocation cannot expose half a directory.
-	scratch := Engine{state: s, reverseDirectoryLimit: e.reverseDirectoryLimit}
+	scratch := Engine{state: s, file: e.file, reverseDirectoryLimit: e.reverseDirectoryLimit, commitCatalog: append([]commitEntry(nil), s.CommitCatalog...)}
+	if e.walAppliedOffset > d.end() {
+		if err := scratch.replayWALRange(d.LSN, d.end(), e.walAppliedOffset); err != nil {
+			freeStateVectorSlabs(s)
+			return err
+		}
+	}
 	if err := scratch.rebuildReverseDirectoryFromRecords(); err != nil {
+		freeStateVectorSlabs(s)
 		if scratch.reverseDir != nil {
 			_ = scratch.reverseDir.close()
 		}
@@ -368,8 +388,9 @@ func (e *Engine) materializeLocked() error {
 		_ = e.reverseDir.close()
 	}
 	e.reverseDir = scratch.reverseDir
+	freeStateVectorSlabs(e.state)
 	e.state = s
-	e.commitCatalog = append([]commitEntry(nil), s.CommitCatalog...)
+	e.commitCatalog = scratch.commitCatalog
 	e.normalizeCommitCatalogLocked()
 	e.initReservedOrdinals()
 	e.demand = nil

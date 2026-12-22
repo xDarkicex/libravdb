@@ -4,6 +4,7 @@ import (
 	"context"
 	"hash/crc32"
 	"maps"
+	"runtime"
 	"slices"
 
 	"github.com/xDarkicex/libravdb/internal/util"
@@ -193,12 +194,53 @@ func (c *Collection) SecondaryIDs(ctx context.Context, field string, keys []stri
 	if err != nil {
 		return nil, false, err
 	}
-	if col.secondary == nil || col.secondary.lsn != col.UpdatedLSN {
-		return nil, false, nil
+	var postings ordinalPostings
+	if col.demand != nil {
+		postings, err = col.demand.postings(c.name, field, keys)
+		if err != nil || postings == nil {
+			return nil, false, err
+		}
+	} else {
+		if col.secondary == nil || col.secondary.lsn != col.UpdatedLSN {
+			return nil, false, nil
+		}
+		postings = col.secondary.fields[field]
+		if postings == nil {
+			return nil, false, nil
+		}
 	}
-	postings, ok := col.secondary.fields[field]
-	if !ok {
-		return nil, false, nil
+	if col.demand != nil && len(col.changedOrdinals) > 0 {
+		// Drop overwritten ordinals from the saved lists. Only the bounded
+		// WAL delta needs its comparison keys calculated again.
+		provider := c.engine.secondaryKeys
+		if provider == nil {
+			return nil, false, nil
+		}
+		delta := make(ordinalPostings, len(keys))
+		for _, key := range keys {
+			for _, ord := range postings[key] {
+				if _, changed := col.changedOrdinals[ord]; !changed {
+					delta[key] = append(delta[key], ord)
+				}
+			}
+		}
+		for ord, id := range col.changedOrdinals {
+			if err := ctx.Err(); err != nil {
+				return nil, false, err
+			}
+			if id == "" {
+				continue
+			}
+			for _, key := range provider.SecondaryKeys(field, col.Records[id].readMetadata()) {
+				if slices.Contains(keys, key) {
+					delta[key] = append(delta[key], ord)
+				}
+			}
+		}
+		for _, list := range delta {
+			slices.Sort(list)
+		}
+		postings = delta
 	}
 	return col.resolveSecondary(ctx, postings, keys)
 }
@@ -210,8 +252,8 @@ func (col *persistedCollection) resolveSecondary(ctx context.Context, postings o
 			if err := ctx.Err(); err != nil {
 				return nil, false, err
 			}
-			if d := col.demand; d != nil {
-				_, id, err := d.identify(d.Collections[d.names[col.ID]].Ordinals, uint64(ord))
+			if col.demand != nil {
+				id, err := col.pagedID(ord)
 				if err != nil {
 					return nil, false, err
 				}
@@ -233,4 +275,80 @@ func fitsGraph(entries []indexBlockEntry, graph indexBlockEntry) bool {
 		size += 21 + len(entry.name) + len(entry.payload)
 	}
 	return size <= maxChunkSize && len(graph.payload) <= maxIndexEntrySize
+}
+
+type postingField struct{ name, field string }
+
+// Index the byte offsets once. A point lookup decodes only its posting
+// lists, and a command that never uses a secondary index pays no decode cost.
+func (d *demandView) indexPostings() error {
+	d.postingOffsets = make(map[postingField]map[string]uint32)
+	for _, span := range d.Secondary {
+		raw, err := d.checked(span, false)
+		if err != nil {
+			return err
+		}
+		dec := util.BinaryDecoder{Data: raw}
+		name, err := dec.ReadString()
+		if err != nil {
+			return ErrPageCorrupt
+		}
+		c := d.Collections[name]
+		id, err := dec.ReadUint64()
+		if err != nil || c == nil || c.ID != id {
+			return ErrPageCorrupt
+		}
+		field, err := dec.ReadString()
+		if err != nil || !slices.Contains(c.Config.IndexedFields, field) {
+			return ErrPageCorrupt
+		}
+		n, err := dec.ReadUint32()
+		if err != nil || uint64(n)*12 > uint64(len(raw)-dec.Off) {
+			return ErrPageCorrupt
+		}
+		offsets := make(map[string]uint32, n)
+		for range n {
+			key, err := dec.ReadString()
+			if err != nil || offsets[key] != 0 {
+				return ErrPageCorrupt
+			}
+			offsets[key] = span.Off + uint32(dec.Off)
+			count, err := dec.ReadUint32()
+			if err != nil || count == 0 || uint64(count)*4 > uint64(len(raw)-dec.Off) {
+				return ErrPageCorrupt
+			}
+			dec.Off += int(count) * 4
+		}
+		if dec.Off != len(raw) {
+			return ErrPageCorrupt
+		}
+		d.postingOffsets[postingField{name, field}] = offsets
+	}
+	return nil
+}
+
+func (d *demandView) postings(name, field string, keys []string) (ordinalPostings, error) {
+	defer runtime.KeepAlive(d)
+	d.postingOnce.Do(func() { d.postingErr = d.indexPostings() })
+	if d.postingErr != nil {
+		return nil, d.postingErr
+	}
+	offsets := d.postingOffsets[postingField{name, field}]
+	if offsets == nil {
+		return nil, nil
+	}
+	out := make(ordinalPostings, len(keys))
+	for _, key := range keys {
+		off, ok := offsets[key]
+		if !ok {
+			continue
+		}
+		dec := util.BinaryDecoder{Data: d.index.data, Off: int(off)}
+		list := decodeOrdinals(&dec, d.Collections[name].Next)
+		if list == nil {
+			return nil, ErrPageCorrupt
+		}
+		out[key] = list
+	}
+	return out, nil
 }

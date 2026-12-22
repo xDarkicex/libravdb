@@ -53,6 +53,11 @@ func (e *Engine) lockFile() error {
 		if same {
 			return nil
 		}
+		// Reconcile against the original image before releasing its descriptor.
+		if err := e.materializeLocked(); err != nil {
+			e.unlockFile()
+			return err
+		}
 		e.unlockFile()
 		replacement, err := openDatabaseFile(e.path, os.O_RDWR, 0)
 		if err != nil {
@@ -231,6 +236,10 @@ func (e *Engine) beginCommit() error {
 	if err := e.materializeLocked(); err != nil {
 		return err
 	}
+	return e.lockAndRefresh()
+}
+
+func (e *Engine) lockAndRefresh() error {
 	e.commitDepth++
 	if e.commitDepth != 1 {
 		// An outer section already holds the lock, and it already refreshed:
@@ -240,6 +249,16 @@ func (e *Engine) beginCommit() error {
 	if err := e.lockFile(); err != nil {
 		e.commitDepth--
 		return err
+	}
+	if e.demand != nil {
+		stat, err := e.file.Stat()
+		if err == nil && (e.fileChanged || stat.Size() != e.walAppliedOffset) {
+			err = e.materializeLocked()
+		}
+		if err != nil {
+			e.endCommit()
+			return err
+		}
 	}
 	if e.fileChanged {
 		if err := e.reloadReplacementLocked(); err != nil {
