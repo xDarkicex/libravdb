@@ -1,16 +1,15 @@
 package singlefile
 
 import (
+	"bytes"
+	"encoding/gob"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"os"
 
 	"github.com/xDarkicex/libravdb/internal/storage"
 )
-
-// Keep short, synced CLI transactions in the ordinary WAL. The bound is
-// cumulative across opens, so repeated small commits still reach a checkpoint.
-const maxPagedWAL = 1 << 20
 
 func (d *demandView) end() int64 {
 	return int64(d.meta.IndexOffset + 16 + d.meta.IndexLength + d.GraphBytes)
@@ -20,36 +19,50 @@ func (d *demandView) end() int64 {
 // Before binding any live indexes, reject catalog changes, torn frames or a
 // replacement checkpoint and let standard recovery handle them.
 func (d *demandView) acceptTail(f *os.File, size int64) bool {
-	n := size - d.end()
-	if n == 0 {
-		return true
-	}
-	if n < 0 || n > maxPagedWAL {
-		return false
-	}
-	raw := make([]byte, n)
-	if _, err := f.ReadAt(raw, d.end()); err != nil {
-		return false
-	}
-	for len(raw) > 0 {
-		frame, rest, err := nextGraphFrame(raw)
-		if err != nil || frame.Header.LSN <= d.LSN {
+	// Inspect only framing here. replayWALRange validates both checksums
+	// before applying each record. Avoid allocating a contiguous copy of the WAL.
+	reader := replayReader{file: f, end: size}
+	var buf [16 + 40]byte
+	off := d.end()
+	d.replayStart = off
+	base := d.LSN
+	for off < size {
+		if reader.read(buf[:], off, true) != nil {
 			return false
 		}
-		switch frame.Header.RecordType {
+		h := decodeChunkHeader(buf[:16])
+		if h.Magic == chunkMagic && h.Kind == chunkPagedRun && h.PayloadLen <= maxChunkSize && int64(h.PayloadLen) <= size-off-16 {
+			data := make([]byte, h.PayloadLen)
+			var r pagedRun
+			if reader.read(data, off+16, true) == nil && crc32.Checksum(data, castagnoli) == h.Checksum && gob.NewDecoder(bytes.NewReader(data)).Decode(&r) == nil && r.Start == d.replayStart && r.End == off && r.Base == base {
+				d.runs = append(d.runs, r)
+				d.replayStart = off + 16 + int64(h.PayloadLen)
+				base = r.LSN
+			}
+			off += 16 + int64(h.PayloadLen)
+			continue
+		}
+		if h.Magic != chunkMagic || h.Kind != chunkTypeWAL || h.PayloadLen < 40 || h.PayloadLen > maxChunkSize || int64(h.PayloadLen) > size-off-16 {
+			return false
+		}
+		frame := decodeWALHeader(buf[16:])
+		if frame.LSN <= d.LSN || frame.PayloadLen != h.PayloadLen-40 {
+			return false
+		}
+		switch frame.RecordType {
 		case recordTypeTxBegin, recordTypeTxCommit, recordTypeTxAbort,
 			recordTypeGraphIDReserve, recordTypeOrdinalReserve, recordTypeRecordPut, recordTypeRecordDelete,
 			recordTypeGraphEdgeAdd, recordTypeGraphEdgeRemove, recordTypeGraphNodeDrop, recordTypeGraphVertexLabel:
 		default:
 			return false
 		}
-		raw = rest
+		off += 16 + int64(h.PayloadLen)
 	}
-	return true
+	return off == size
 }
 
 func (e *Engine) keepPagedWAL() bool {
-	return e.demand != nil && e.walSync && !e.catalogDirty && len(e.pendingCommunityChunk) == 0 && e.walAppliedOffset-e.demand.end() <= maxPagedWAL
+	return e.demand != nil && e.walSync && !e.catalogDirty && len(e.pendingCommunityChunk) == 0
 }
 
 // Seed only the prior rows a write needs. Reads check this map first,
@@ -109,10 +122,23 @@ func (e *Engine) beginRowCommit() error {
 	if e.demand.corrupt.Load() {
 		return ErrPageCorrupt
 	}
-	// Crossing the sparse limit must not serialize a yet-unpublished
-	// index delta. Promote on the next operation or checkpoint at close.
 	if !e.keepPagedWAL() {
 		return e.beginCommit()
 	}
-	return e.lockAndRefresh()
+	if err := e.lockAndRefresh(); err != nil {
+		return err
+	}
+	// Only publish a summary of the exact prefix captured on open. The
+	// following WAL sync covers both the optional chunk and the new write.
+	if d := e.demand; d != nil && d.pendingRun != nil {
+		data := d.pendingRun
+		d.pendingRun = nil
+		if _, err := e.appendChunkLocked(chunkPagedRun, data); err != nil {
+			rollback := e.file.Truncate(e.walAppliedOffset)
+			e.endCommit()
+			return errors.Join(err, rollback)
+		}
+		e.walAppliedOffset += 16 + int64(len(data))
+	}
+	return nil
 }

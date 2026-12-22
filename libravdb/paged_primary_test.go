@@ -11,6 +11,8 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/xDarkicex/libravdb/internal/index"
+	"github.com/xDarkicex/libravdb/internal/index/btree"
 	"github.com/xDarkicex/libravdb/internal/storage/singlefile"
 )
 
@@ -247,7 +249,7 @@ func TestPagedPeerVacuum(t *testing.T) {
 	}
 }
 
-func TestPagedCheckpointAfterLargeWrite(t *testing.T) {
+func TestPagedRetainLargeWrite(t *testing.T) {
 	db, c := pagedDocuments(t, true)
 	path := db.config.StoragePath
 	ctx := context.Background()
@@ -264,13 +266,161 @@ func TestPagedCheckpointAfterLargeWrite(t *testing.T) {
 		t.Fatalf("missing large put, err=%v type=%T length=%d", err, row.Metadata["kind"], len(fmt.Sprint(row.Metadata["kind"])))
 	}
 	p, ok := restored.currentIndex().(*pagedPrimary)
-	if !ok {
-		t.Fatal("close did not checkpoint the large WAL")
+	if !ok || p.ready.Load() || p.delta == nil {
+		t.Fatal("expected sparse replay of large WAL")
 	}
 	if err := p.ensure(); err != nil {
 		t.Fatal(err)
 	}
 	if p.Size() != 4101 {
 		t.Fatalf("checkpoint tree contains %d entries", p.Size())
+	}
+}
+
+func TestPagedIncrementalRuns(t *testing.T) {
+	db, c := pagedDocuments(t, true)
+	path := db.config.StoragePath
+	ctx := context.Background()
+	old, err := db.LatestCommitLSN(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopen := func() {
+		t.Helper()
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		db, c = openIndexedDocuments(t, path)
+		if p, ok := c.currentIndex().(*pagedPrimary); !ok || p.ready.Load() {
+			t.Fatal("full primary restore")
+		}
+	}
+	documentQuery(t, db, "INSERT INTO GRAPH_EDGES VALUES ('row-00001','DOC_LINK','a')")
+	documentQuery(t, db, "DELETE FROM entities WHERE id='c'")
+	var offset int64
+	for round := range 3 {
+		rows := make([]VectorEntry, 1100)
+		for i := range rows {
+			rows[i] = VectorEntry{ID: fmt.Sprintf("run-%d-%d", round, i), Metadata: map[string]any{"document_id": "run", "kind": strings.Repeat("x", 1024)}}
+		}
+		if err := c.InsertBatch(ctx, rows); err != nil {
+			t.Fatal(err)
+		}
+		reopen()
+		st, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		offset = st.Size()
+		documentQuery(t, db, fmt.Sprintf("UPDATE entities SET document_id='page%d' WHERE id='a'", round))
+		reopen()
+		if n := db.storage.(*singlefile.Engine).RecoveryStats().ReplayedTransactions; n != 1 {
+			t.Fatalf("replayed %d transactions", n)
+		}
+		if got := c.currentIndex().Size(); got != 4099+1100*(round+1) {
+			t.Fatalf("size %d", got)
+		}
+	}
+	verify := func() {
+		t.Helper()
+		for round := range 3 {
+			row, err := c.Get(ctx, fmt.Sprintf("run-%d-88", round))
+			if err != nil || row.Metadata["kind"] != strings.Repeat("x", 1024) {
+				t.Fatalf("run %d: %v", round, err)
+			}
+		}
+		if got := documentQuery(t, db, "SELECT id FROM entities WHERE id='c'"); got.Total != 0 {
+			t.Fatal("resurrected row")
+		}
+		if got := documentQuery(t, db, documentJoin+"a.id='row-00001'"); got.Total != 1 {
+			t.Fatalf("edge lost %v", got)
+		}
+	}
+	verify()
+	if row, err := db.storage.(*singlefile.Engine).GetRecordAtLSN("entities", "a", old); err != nil || row == nil || row.Metadata["document_id"] != "page1" {
+		t.Fatalf("history %v %v", row, err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var b [1]byte
+	if _, err = f.ReadAt(b[:], offset+16); err != nil {
+		t.Fatal(err)
+	}
+	b[0] ^= 1
+	if _, err = f.WriteAt(b[:], offset+16); err != nil {
+		t.Fatal(err)
+	}
+	if err = f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, c = openIndexedDocuments(t, path)
+	verify()
+}
+
+func TestPagedSmallTransactionRun(t *testing.T) {
+	db, _ := pagedDocuments(t, true)
+	path := db.config.StoragePath
+	for i := range 512 {
+		documentQuery(t, db, fmt.Sprintf("UPDATE entities SET document_id='v%d' WHERE id='a'", i))
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, _ = openIndexedDocuments(t, path)
+	if n := db.storage.(*singlefile.Engine).RecoveryStats().ReplayedTransactions; n != 512 {
+		t.Fatalf("before run: %d", n)
+	}
+	documentQuery(t, db, "DELETE FROM entities WHERE id='b'")
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, c := openIndexedDocuments(t, path)
+	if n := db.storage.(*singlefile.Engine).RecoveryStats().ReplayedTransactions; n != 1 {
+		t.Fatalf("after run: %d", n)
+	}
+	row, err := c.Get(context.Background(), "a")
+	if err != nil || row.Metadata["document_id"] != "v511" {
+		t.Fatalf("latest update %v %v", row, err)
+	}
+}
+
+func TestPagedPrimaryPublication(t *testing.T) {
+	_, c := pagedDocuments(t, true)
+	p := c.currentIndex().(*pagedPrimary)
+	ctx := context.Background()
+	prepare := func(id string) index.PreparedMutation {
+		t.Helper()
+		m, err := p.PrepareMutations(ctx, []*index.VectorEntry{{ID: id}, {ID: id}}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	for i := range 3 {
+		n := p.Size()
+		a, b := prepare(fmt.Sprintf("new-%d", i)), prepare("stale")
+		if p.Size() != n {
+			t.Fatal("prepared entries visible")
+		}
+		if err := a.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.Commit(); !errors.Is(err, btree.ErrGenerationChanged) {
+			t.Fatalf("stale commit %v", err)
+		}
+		if err := b.Abort(); err != nil {
+			t.Fatal(err)
+		}
+		if p.Size() != n+1 {
+			t.Fatal("incorrect size")
+		}
+		if _, _, _, err := p.Get(ctx, "stale"); err == nil {
+			t.Fatal("stale entry visible")
+		}
 	}
 }

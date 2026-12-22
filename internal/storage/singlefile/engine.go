@@ -2366,11 +2366,8 @@ func (e *Engine) replayCommittedGraphFrames(frames []walRecord) error {
 	return nil
 }
 
-func decodeWALRecord(payload []byte) (walRecord, error) {
-	if len(payload) < 40 {
-		return walRecord{}, fmt.Errorf("wal payload too small")
-	}
-	header := walFrameHeader{
+func decodeWALHeader(payload []byte) walFrameHeader {
+	return walFrameHeader{
 		Magic:      binary.LittleEndian.Uint32(payload[0:4]),
 		Version:    binary.LittleEndian.Uint16(payload[4:6]),
 		RecordType: binary.LittleEndian.Uint16(payload[6:8]),
@@ -2380,6 +2377,13 @@ func decodeWALRecord(payload []byte) (walRecord, error) {
 		PayloadLen: binary.LittleEndian.Uint32(payload[32:36]),
 		Checksum:   binary.LittleEndian.Uint32(payload[36:40]),
 	}
+}
+
+func decodeWALRecord(payload []byte) (walRecord, error) {
+	if len(payload) < 40 {
+		return walRecord{}, fmt.Errorf("wal payload too small")
+	}
+	header := decodeWALHeader(payload)
 	body := payload[40:]
 	if uint32(len(body)) != header.PayloadLen {
 		return walRecord{}, fmt.Errorf("wal payload length mismatch")
@@ -3364,6 +3368,7 @@ func (e *Engine) applyRecordDelete(collectionName, id string, lsn uint64) {
 	}
 	if collection.demand != nil {
 		collection.changedOrdinals[current.Ordinal] = ""
+		collection.demand.noteDeletion(collectionName, current.Ordinal)
 	}
 	if int(current.Ordinal) < len(collection.ordinalToID) {
 		collection.ordinalToID[current.Ordinal] = ""

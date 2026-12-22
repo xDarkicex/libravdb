@@ -13,7 +13,7 @@ import (
 	"github.com/xDarkicex/libravdb/internal/storage"
 )
 
-// Point probes consult the small immutable delta before checkpoint leaves.
+// Point probes consult the committed changes before checkpoint leaves.
 // Preparation releases the writer lock before storage admission. As with
 // B-tree COW deltas, publication checks that the base generation still
 // matches before making the new entries visible.
@@ -22,8 +22,8 @@ type pagedPrimary struct {
 	count  int
 	lookup func(string) (uint32, uint32, uint64, error)
 	image  func() ([]byte, error)
-	writer sync.Mutex
-	delta  atomic.Pointer[primaryDelta]
+	writer sync.RWMutex
+	delta  *primaryDelta
 	once   sync.Once
 	ready  atomic.Bool
 	err    error
@@ -58,7 +58,7 @@ func (p *pagedPrimary) ensureLocked() error {
 				return ord, ver, node, err == nil
 			})
 		}
-		if changes := p.delta.Load(); changes != nil && err == nil {
+		if changes := p.delta; changes != nil && err == nil {
 			var puts []*index.VectorEntry
 			var deletes []string
 			for id, v := range changes.entries {
@@ -81,8 +81,10 @@ func (p *pagedPrimary) ensureLocked() error {
 }
 
 func (p *pagedPrimary) Size() int {
+	p.writer.RLock()
+	defer p.writer.RUnlock()
 	if !p.ready.Load() {
-		if d := p.delta.Load(); d != nil {
+		if d := p.delta; d != nil {
 			return d.count
 		}
 		return p.count
@@ -91,8 +93,10 @@ func (p *pagedPrimary) Size() int {
 }
 
 func (p *pagedPrimary) Get(ctx context.Context, id string) (uint32, uint32, uint64, error) {
+	p.writer.RLock()
+	defer p.writer.RUnlock()
 	if !p.ready.Load() {
-		return p.probe(p.delta.Load(), id)
+		return p.probe(p.delta, id)
 	}
 	return p.Index.(interface {
 		Get(context.Context, string) (uint32, uint32, uint64, error)
@@ -122,10 +126,16 @@ func (m *stagedPrimary) Commit() error {
 	if m.next == nil {
 		return fmt.Errorf("primary mutation already closed")
 	}
-	if p.ready.Load() || p.delta.Load() != m.base {
+	if p.ready.Load() || p.delta != m.base {
 		return btree.ErrGenerationChanged
 	}
-	p.delta.Store(m.next)
+	// Merge only this transaction under the lock. The new pointer is the
+	// generation token for any other staged mutations.
+	if m.base != nil {
+		maps.Copy(m.base.entries, m.next.entries)
+		m.next.entries = m.base.entries
+	}
+	p.delta = m.next
 	m.next = nil
 	return nil
 }
@@ -172,21 +182,14 @@ func (p *pagedPrimary) Delete(ctx context.Context, id string) error {
 func (p *pagedPrimary) PrepareMutations(ctx context.Context, puts []*index.VectorEntry, deletes []string) (index.PreparedMutation, error) {
 	p.writer.Lock()
 	defer p.writer.Unlock()
-	prev := p.delta.Load()
+	prev := p.delta
 	n := len(puts) + len(deletes)
-	if prev != nil {
-		n += len(prev.entries)
-	}
-	if p.ready.Load() || n > 1024 {
-		err := p.ensureLocked()
-		if err != nil {
-			return nil, err
-		}
+	if p.ready.Load() {
 		return p.Index.(index.DeltaIndex).PrepareMutations(ctx, puts, deletes)
 	}
 	next := &primaryDelta{entries: make(map[string]primaryValue, n), count: p.count}
 	if prev != nil {
-		maps.Copy(next.entries, prev.entries)
+
 		next.count = prev.count
 	}
 	update := func(id string, v primaryValue) error {
@@ -196,7 +199,12 @@ func (p *pagedPrimary) PrepareMutations(ctx context.Context, puts []*index.Vecto
 		if id == "" {
 			return fmt.Errorf("btree entry ID cannot be empty")
 		}
-		_, _, _, err := p.probe(next, id)
+		var err error
+		if _, staged := next.entries[id]; staged {
+			_, _, _, err = p.probe(next, id)
+		} else {
+			_, _, _, err = p.probe(prev, id)
+		}
 		if err != nil && !errors.Is(err, storage.ErrRecordNotFound) {
 			return err
 		}
@@ -226,7 +234,10 @@ func (p *pagedPrimary) PrepareMutations(ctx context.Context, puts []*index.Vecto
 }
 
 func (p *pagedPrimary) SerializeToBytes() ([]byte, error) {
-	if !p.ready.Load() && p.delta.Load() == nil {
+	p.writer.RLock()
+	pristine := !p.ready.Load() && p.delta == nil
+	p.writer.RUnlock()
+	if pristine {
 		return p.image()
 	}
 	if err := p.ensure(); err != nil {

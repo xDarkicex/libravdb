@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"os"
 	"runtime"
 	"sort"
 	"sync"
@@ -17,11 +18,15 @@ import (
 )
 
 type demandView struct {
-	postingOnce    sync.Once
-	postingErr     error
-	postingOffsets map[postingField]map[string]uint32
-	corrupt        atomic.Bool
-	leaves         sync.Map
+	deletedOrdinals map[string]map[uint32]struct{}
+	runs            []pagedRun
+	pendingRun      []byte
+	replayStart     int64
+	postingOnce     sync.Once
+	postingErr      error
+	postingOffsets  map[postingField]map[string]uint32
+	corrupt         atomic.Bool
+	leaves          sync.Map
 	demandRoot
 	meta           metaPage
 	index, payload *pageRegion
@@ -166,13 +171,28 @@ func (e *Engine) attachDemand() error {
 	if err != nil {
 		return err
 	}
+	if err := e.restoreRuns(); err != nil {
+		return err
+	}
+	start, base := d.replayStart, e.lastLSN.Load()
+	graph, tombs := len(e.deferredGraphFrames), len(e.state.TombstonedGraphNodeIDs)
 	if stat.Size() > d.end() {
 		e.status.Store(int32(storage.StatusReplayingWAL))
-		if err := e.replayWALRange(d.LSN, d.end(), stat.Size()); err != nil {
+		d.deletedOrdinals = make(map[string]map[uint32]struct{})
+		if err := e.replayWALRange(base, start, stat.Size()); err != nil {
 			return err
 		}
 		e.walAppliedOffset = stat.Size()
 		e.nextGraphNodeID.Store(e.state.NextGraphNodeID)
+	}
+	if stat.Size()-start >= runBytes || e.replayedTxs >= runTransactions {
+		if err := e.prepareRun(start, base, graph, tombs); err != nil {
+			return err
+		}
+	}
+	d.deletedOrdinals = nil
+	if traceEnabled() {
+		fmt.Fprintf(os.Stderr, "singlefile: paged recovery wal_bytes=%d txs=%d\n", stat.Size()-start, e.replayedTxs)
 	}
 	e.status.Store(int32(storage.StatusReady))
 	return nil
