@@ -368,3 +368,20 @@ func (b *indexPersistenceBridge) createIndexFromEngineConfig(config *storage.Col
 	}
 	return createIndexForCollection(libraConfig, nil)
 }
+
+// SecondaryKeys is called under the storage lock, including during Close.
+// Keep key generation independent of the runtime database and its locks.
+func (*indexPersistenceBridge) SecondaryKeys(field string, metadata map[string]any) []string {
+	return secondaryKeys(field, metadata)
+}
+
+func secondaryKeys(field string, metadata map[string]any) []string {
+	value, ok := metadata[field]
+	if !ok {
+		value, ok = logicalRecordColumnValue(&Record{Metadata: metadata}, field)
+	}
+	if !ok {
+		return nil
+	}
+	return metadataPostingKeys(value)
+}

@@ -283,7 +283,8 @@ func (e *Engine) NarrowNumericGraphRows(collection string, snapshot uint64) bool
 }
 
 type persistedCollection struct {
-	labels         labelCache // engine lock, never persisted
+	secondary      *secondaryImage        // optional derived checkpoint data
+	labels         labelCache             // engine lock, never persisted
 	encodedHistory map[string]historySpan // private background snapshot only
 	// Monotone until reopen. Never serialized or used to decide visibility.
 	complexGraphRows bool
@@ -301,9 +302,9 @@ type persistedCollection struct {
 	// a single database-sized instance therefore should not be used as a
 	// collection's speculative maximum. A full segment stays live for its
 	// existing vector slots while later slots move to the next segment.
-	vectorSFLs          []vectorSegment
-	Config              storage.CollectionConfig `json:"config"`
-	ordinalToID         []string
+	vectorSFLs  []vectorSegment
+	Config      storage.CollectionConfig `json:"config"`
+	ordinalToID []string
 	// Slots within a segment have the same width. Keep the base pointer
 	// only, and rebuild the allocator's exact span when returning a slot.
 	vectorSlots         []*byte
@@ -326,7 +327,7 @@ type recordValue struct {
 	Ordinal     uint32                 `json:"ordinal"`
 	GraphNodeID uint64                 `json:"graph_node_id"`
 	Deleted     bool                   `json:"deleted"`
-	labelSlot   uint16 // one-based index in the owning collection, zero for uncached metadata
+	labelSlot   uint16                 // one-based index in the owning collection, zero for uncached metadata
 }
 
 // recordVersion is a retained historical snapshot of a record's vector and
@@ -432,6 +433,7 @@ type Engine struct {
 	recoveryErr       atomic.Value
 	ctx               context.Context
 	indexProvider     IndexSnapshotProvider
+	secondaryKeys     secondaryKeyProvider
 	cancel            context.CancelFunc
 	file              *os.File
 	catalogData       []byte // persisted catalog binary, written to page 3 at checkpoint
@@ -796,6 +798,7 @@ func WithReverseDirectoryLimit(limit int) Option {
 func WithIndexSnapshotProvider(provider IndexSnapshotProvider) Option {
 	return func(e *Engine) error {
 		e.indexProvider = provider
+		e.secondaryKeys, _ = provider.(secondaryKeyProvider)
 		if es, ok := provider.(interface{ SetEngine(storage.Engine) }); ok {
 			es.SetEngine(e)
 		}
@@ -1250,6 +1253,10 @@ func (e *Engine) loadIndexes(chosen *metaPage) error {
 
 	// Per-collection validation and deserialization.
 	for _, entry := range entries {
+		if entry.name == "" && entry.indexType == secondaryType {
+			e.restoreSecondary(entry, chosen.LastAppliedLSN)
+			continue
+		}
 		collection := e.state.Collections[entry.name]
 		if collection == nil {
 			continue // stale collection, skip
@@ -3975,31 +3982,9 @@ func (e *Engine) publishCheckpointLocked(prepared []byte, prefix *checkpointPoin
 	}
 
 	// STEP 2: serialize and write index chunk (after snapshot, before metapage)
-	var indexBlock []byte
-	var indexChecksum uint32
-	// The background worker cannot take database locks under e.mu.
-	// As on close, recovery rebuilds derived indexes from records.
-	if prepared == nil && e.indexProvider != nil {
-		names := make([]string, 0, len(e.state.Collections))
-		for name := range e.state.Collections {
-			names = append(names, name)
-		}
-		sort.Strings(names)
-		entries := make([]indexBlockEntry, 0, len(names))
-		for _, name := range names {
-			entry, present, err := e.serializeIndexEntry(name, e.lastLSN.Load())
-			if err != nil {
-				return fmt.Errorf("serialize index for %s: %w", name, err)
-			}
-			if !present {
-				continue // empty collection (no index to persist); rebuilt from Records on recovery
-			}
-			entries = append(entries, entry)
-		}
-		if len(entries) > 0 {
-			indexBlock = encodeIndexBlock(entries)
-			indexChecksum = crc32.Checksum(indexBlock, castagnoli)
-		}
+	indexBlock, indexChecksum, err := e.checkpointIndexes(e.state, applied, prepared == nil)
+	if err != nil {
+		return fmt.Errorf("serialize indexes: %w", err)
 	}
 	var indexOffset uint64
 	var indexLength uint64
@@ -4258,31 +4243,10 @@ func (e *Engine) Backup(ctx context.Context, destPath string) error {
 		return fmt.Errorf("backup snapshot size %d exceeds limit %d", len(snapshotBytes), maxChunkSize)
 	}
 
-	var indexBlock []byte
-	var indexChecksum uint32
-	if e.indexProvider != nil {
-		names := make([]string, 0, len(snapshotState.Collections))
-		for name := range snapshotState.Collections {
-			names = append(names, name)
-		}
-		sort.Strings(names)
-		entries := make([]indexBlockEntry, 0, len(names))
-		for _, name := range names {
-			entry, present, err := e.serializeIndexEntry(name, phase1LSN)
-			if err != nil {
-				return fmt.Errorf("backup serialize index %s: %w", name, err)
-			}
-			if !present {
-				continue
-			}
-			entries = append(entries, entry)
-		}
-		if len(entries) > 0 {
-			indexBlock = encodeIndexBlock(entries)
-			indexChecksum = crc32.Checksum(indexBlock, castagnoli)
-		}
+	indexBlock, indexChecksum, err := e.checkpointIndexes(snapshotState, phase1LSN, true)
+	if err != nil {
+		return fmt.Errorf("serialize indexes: %w", err)
 	}
-
 	destFile, err := os.OpenFile(destPath, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0644)
 	if err != nil {
 		return fmt.Errorf("backup create file: %w", err)
@@ -4650,42 +4614,23 @@ func (e *Engine) compactThroughLocked(prepared []byte, prefix *checkpointPoint, 
 	}
 
 	// Build index block (same as checkpointLocked).
-	var indexBlock []byte
-	var indexChecksum uint32
-	if prepared == nil && e.indexProvider != nil {
-		names := make([]string, 0, len(e.state.Collections))
-		for name := range e.state.Collections {
-			names = append(names, name)
-		}
-		sort.Strings(names)
-		entries := make([]indexBlockEntry, 0, len(names))
-		for _, name := range names {
-			entry, present, err := e.serializeIndexEntry(name, e.lastLSN.Load())
-			if err != nil {
-				return fmt.Errorf("compact: serialize index for %s: %w", name, err)
-			}
-			if !present {
-				continue
-			}
-			entries = append(entries, entry)
-		}
-		if len(entries) > 0 {
-			indexBlock = encodeIndexBlock(entries)
-			indexChecksum = crc32.Checksum(indexBlock, castagnoli)
-		}
+	applied := e.lastLSN.Load()
+	if prefix != nil {
+		applied = prefix.lsn
 	}
-
+	indexBlock, indexChecksum, err := e.checkpointIndexes(e.state, applied, prepared == nil)
+	if err != nil {
+		return fmt.Errorf("serialize indexes: %w", err)
+	}
 	// Graph topology is maintained by external graph instances and is not
 	// represented in the persisted record snapshot. Preserve committed graph
 	// WAL transactions across compaction so a freshly attached graph can
 	// reconstruct its topology after reopen.
-	applied := e.lastLSN.Load()
 	var graphWAL []byte
 	var suffix int64
 	if prefix != nil {
 		// Keep graph-only frames through the captured LSN, then the exact
 		// bytes of every subsequent transaction (including graph frames).
-		applied = prefix.lsn
 		suffix = e.walAppliedOffset - prefix.offset
 		graphWAL, err = e.graphWALThrough(prefix.offset)
 	} else {
@@ -7115,7 +7060,7 @@ func (e *Engine) Close() error {
 	// that is locked by our caller; the index rebuilds on recovery.
 	if e.dirty || e.catalogDirty {
 		savedProvider := e.indexProvider
-		e.indexProvider = nil // skip index serialization (rebuilt on recovery)
+		e.indexProvider = nil // skip vector serialization, retain secondary keys
 		// Best-effort: WAL replay will recover on next Open.
 		_ = e.checkpointLocked()
 		e.indexProvider = savedProvider
