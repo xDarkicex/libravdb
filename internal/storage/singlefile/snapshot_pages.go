@@ -62,8 +62,11 @@ func (w *pageWriter) seal() {
 	}
 }
 
+func (r *recordValue) externalPayload() bool {
+	return r.pending != nil || r.pages != nil || len(r.Metadata) > 4 || len(r.Vector) > 11
+}
 func (w *pageWriter) write(enc *util.BinaryEncoder, r *recordValue) error {
-	if w == nil || (r.pending == nil && r.pages == nil && len(r.Metadata) <= 4 && len(r.Vector) <= 11) {
+	if w == nil || !r.externalPayload() {
 		return r.writePayload(enc)
 	}
 	off := len(w.data.Buf)

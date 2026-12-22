@@ -2415,6 +2415,7 @@ func (g *graphStore) Close() error {
 	}
 	g.lifecycleMu.Lock()
 	defer g.lifecycleMu.Unlock()
+	g.checkpoint.disk = nil
 	g.checkpoint.batches = nil
 	// Stop new graph writers, then wait for every reader's Hyaline interval
 	// before unmapping the indexes or freeing any page pool. Readers hold

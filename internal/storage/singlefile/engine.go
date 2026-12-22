@@ -74,6 +74,10 @@ const (
 
 // ReserveGraphNodeIDs reserves n sequential graph node IDs atomically.
 func (e *Engine) ReserveGraphNodeIDs(ctx context.Context, n int) (uint64, error) {
+	if err := e.materialize(); err != nil {
+		return 0, err
+	}
+
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
@@ -283,6 +287,7 @@ func (e *Engine) NarrowNumericGraphRows(collection string, snapshot uint64) bool
 }
 
 type persistedCollection struct {
+	demand          *demandView
 	missingGraphIDs bool
 	secondary       *secondaryImage        // optional derived checkpoint data
 	labels          labelCache             // engine lock, never persisted
@@ -433,6 +438,8 @@ type indexBlockEntry struct {
 
 // Engine is the single-file storage engine.
 type Engine struct {
+	demand            *demandView
+	paged             atomic.Bool
 	repeatScratch     atomic.Pointer[[]*recordValue]
 	recoveryErr       atomic.Value
 	ctx               context.Context
@@ -582,6 +589,10 @@ func (e *Engine) SetGraphTemporalLSNCallback(fn func(lsn uint64)) {
 // EndLSN <= retainLSN and entirely before the boundary are removed.
 // The commit catalog is compacted to match.
 func (e *Engine) CompactTemporalHistory(retainLSN uint64) (uint64, error) {
+	if err := e.materialize(); err != nil {
+		return 0, err
+	}
+
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
@@ -645,6 +656,10 @@ func (e *Engine) CompactTemporalHistory(retainLSN uint64) (uint64, error) {
 
 // OldestRetained returns the earliest timestamp and LSN still available.
 func (e *Engine) OldestRetained() (time.Time, uint64, error) {
+	if err := e.materialize(); err != nil {
+		return time.Time{}, 0, err
+	}
+
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	if len(e.commitCatalog) == 0 {
@@ -676,6 +691,10 @@ func (e *Engine) OldestRetainedLSN() uint64 {
 // version fields represented by the snapshot codec (temporal bounds,
 // ordinal, vector, and metadata) and excludes WAL/index/process overhead.
 func (e *Engine) RetainedHistoryStats() (uint64, uint64, error) {
+	if err := e.materialize(); err != nil {
+		return 0, 0, err
+	}
+
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 
@@ -1118,6 +1137,9 @@ func (e *Engine) openExistingWithHeader(header *fileHeader) error {
 	// is only published after the newest complete snapshot has been decoded.
 	e.status.Store(int32(storage.StatusRecoveringSnapshot))
 
+	if e.demand != nil {
+		return e.attachDemand()
+	}
 	// Phase 2: load or rebuild indexes
 	e.status.Store(int32(storage.StatusRecoveringIndexes))
 	e.graphImage = graphImage{}
@@ -1146,7 +1168,7 @@ func (e *Engine) openExistingWithHeader(header *fileHeader) error {
 	if traceEnabled() {
 		total := 0
 		for _, c := range e.state.Collections {
-			total += len(c.Records)
+			total += int(c.LiveCount)
 		}
 		log.Printf("singlefile: after recovery the state has %d records (lastLSN=%d)", total, e.lastLSN.Load())
 	}
@@ -1512,6 +1534,9 @@ func (e *Engine) ResolveNodeID(ctx context.Context, id uint64) (string, string, 
 }
 
 func (e *Engine) resolveNodeIDLocked(id uint64) (string, string, error) {
+	if d := e.demand; d != nil {
+		return d.identify(d.Nodes, id)
+	}
 	if e.reverseDir == nil {
 		return "", "", storage.ErrUnknownGraphNodeID
 	}
@@ -1581,6 +1606,13 @@ func (e *Engine) GetNodeID(ctx context.Context, collection, id string) (uint64, 
 	if col == nil || col.Deleted {
 		return 0, fmt.Errorf("collection %s not found", collection)
 	}
+	if d := e.demand; d != nil {
+		r, err := d.primary(collection, id)
+		if err != nil {
+			return 0, err
+		}
+		return r.node, nil
+	}
 	rec := col.Records[id]
 	if rec == nil || rec.Deleted {
 		return 0, fmt.Errorf("%w: %s", storage.ErrRecordNotFound, id)
@@ -1594,6 +1626,10 @@ func (e *Engine) GetNodeID(ctx context.Context, collection, id string) (uint64, 
 // GraphNodeIDForRecordVersion resolves the identity of a visible record version.
 // A deletion gap separates incarnations even when storage reuses the ordinal.
 func (e *Engine) GraphNodeIDForRecordVersion(collection, id string, ordinal uint32, snapshot uint64) (uint64, error) {
+	if err := e.materialize(); err != nil {
+		return 0, err
+	}
+
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	col := e.state.Collections[collection]
@@ -1893,7 +1929,7 @@ func (e *Engine) selectRecoveryCandidate() (*recoveryCandidate, error) {
 			total := 0
 			if candidate != nil {
 				for _, c := range candidate.state.Collections {
-					total += len(c.Records)
+					total += int(c.LiveCount)
 				}
 			}
 			log.Printf("singlefile: recovery candidate page=%d epoch=%d snapshotLen=%d lastApplied=%d records=%d err=%v",
@@ -1940,6 +1976,10 @@ func (e *Engine) decodeRecoveryCandidate(meta *metaPage) (*recoveryCandidate, er
 	}
 	if meta.SnapshotOffset < 3*pageSize {
 		return nil, fmt.Errorf("metapage %d snapshot offset %d overlaps fixed pages", page, meta.SnapshotOffset)
+	}
+	if state := e.openDemand(meta); state != nil {
+		e.paged.Store(true)
+		return &recoveryCandidate{meta: meta, state: state}, nil
 	}
 	state, err := e.readSnapshotRegion(meta)
 	if err != nil {
@@ -3071,6 +3111,10 @@ type temporalRecord struct {
 
 // A nil destination requests only existence.
 func (e *Engine) readRecordAtLSN(collectionName, id string, snapshotLSN uint64, dst *storage.TemporalRecord) (bool, error) {
+	if err := e.materialize(); err != nil {
+		return false, err
+	}
+
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 
@@ -3121,6 +3165,10 @@ func historicalAtLSN(versions []recordVersion, id string, snapshotLSN uint64, ds
 
 // listVisibleAtLSN iterates all records visible at snapshotLSN.
 func (e *Engine) listVisibleAtLSN(collectionName string, snapshotLSN uint64, fn func(*temporalRecord) bool) error {
+	if err := e.materialize(); err != nil {
+		return err
+	}
+
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 
@@ -3174,6 +3222,10 @@ func (e *Engine) ListVersionsBetween(collectionName string, startLSN, endLSN uin
 
 // ListOwnedVersionsBetween only copies payloads the caller will consume.
 func (e *Engine) ListOwnedVersionsBetween(collectionName string, startLSN, endLSN uint64, opts storage.TemporalRangeOptions, fn func(*storage.TemporalVersion) bool) error {
+	if err := e.materialize(); err != nil {
+		return err
+	}
+
 	if fn == nil {
 		return fmt.Errorf("temporal version callback is nil")
 	}
@@ -3972,7 +4024,7 @@ func (e *Engine) publishCheckpointLocked(prepared []byte, prefix *checkpointPoin
 	if traceEnabled() {
 		total := 0
 		for _, c := range e.state.Collections {
-			total += len(c.Records)
+			total += int(c.LiveCount)
 		}
 		log.Printf("singlefile: checkpoint snapshot has %d records, lastLSN=%d, lastTxID=%d, appliedOffset=%d",
 			total, e.lastLSN.Load(), e.lastTxID.Load(), e.walAppliedOffset)
@@ -4016,7 +4068,7 @@ func (e *Engine) publishCheckpointLocked(prepared []byte, prefix *checkpointPoin
 	}
 
 	// STEP 2: serialize and write index chunk (after snapshot, before metapage)
-	indexBlock, indexChecksum, err := e.snapshotIndexes(applied, prefix)
+	indexBlock, indexChecksum, err := e.snapshotIndexes(applied, prefix, snapshot)
 	if err != nil {
 		return fmt.Errorf("serialize indexes: %w", err)
 	}
@@ -4261,6 +4313,10 @@ func (e *Engine) Vacuum(ctx context.Context) error {
 // Backup creates a point-in-time copy of the active database to destPath.
 // It copies a checkpoint and catches up with appended WAL.
 func (e *Engine) Backup(ctx context.Context, destPath string) error {
+	if err := e.materialize(); err != nil {
+		return err
+	}
+
 	capture, err := e.captureBackup(ctx)
 	if err != nil {
 		return err
@@ -4688,6 +4744,10 @@ func (e *Engine) compactThroughLocked(prepared []byte, prefix *checkpointPoint, 
 	indexBlock, indexChecksum, err := e.indexesWithGraph(e.state, applied, prepared == nil, graphWAL, true)
 	if err != nil {
 		return fmt.Errorf("serialize indexes: %w", err)
+	}
+	if prefix == nil && prepared == nil {
+		indexBlock = e.demandBlock(snapshot, indexBlock, len(graphWAL), len(graphWAL) > 0)
+		indexChecksum = crc32.Checksum(indexBlock, castagnoli)
 	}
 	tmpFile := staged
 	if tmpFile == nil {
@@ -5265,6 +5325,10 @@ func (e *Engine) commitTimestampForLSN(lsn uint64) (int64, bool) {
 // ErrRetentionExpired is returned. If t is after the latest commit, the
 // latest commit is returned.
 func (e *Engine) ResolveTimestamp(t time.Time) (uint64, time.Time, error) {
+	if err := e.materialize(); err != nil {
+		return 0, time.Time{}, err
+	}
+
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 
@@ -5306,6 +5370,10 @@ func (e *Engine) ResolveTimestamp(t time.Time) (uint64, time.Time, error) {
 
 // ResolveLSN returns the commit timestamp for an exact LSN.
 func (e *Engine) ResolveLSN(lsn uint64) (time.Time, error) {
+	if err := e.materialize(); err != nil {
+		return time.Time{}, err
+	}
+
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 
@@ -6963,6 +7031,11 @@ func (e *Engine) CollectionDataLSN(name string) (uint64, error) {
 // Marks the engine dirty so that the catalog page is written during the next
 // checkpoint and survives Close/Reopen.
 func (e *Engine) SetCatalogData(data []byte) {
+	if err := e.materialize(); err != nil {
+		e.fail(err)
+		return
+	}
+
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if err := e.stageCatalogDataLocked(data); err != nil {
@@ -7384,6 +7457,9 @@ func (c *Collection) InsertDurableRange(ctx context.Context, entry *index.Vector
 }
 
 func (c *Collection) assignOrdinal(entry *index.VectorEntry) error {
+	if err := c.engine.materialize(); err != nil {
+		return err
+	}
 	c.engine.mu.RLock()
 	defer c.engine.mu.RUnlock()
 	if c.closed.Load() || c.engine.closed.Load() {
@@ -7481,6 +7557,13 @@ func (c *Collection) readInto(id string, updates map[string]any, dst *index.Vect
 		return nil, fmt.Errorf("collection %s not found", c.name)
 	}
 	record := persisted.Records[id]
+	if d := persisted.demand; d != nil {
+		var err error
+		record, err = d.lookup(c.name, id)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if record == nil || record.Deleted {
 		return nil, fmt.Errorf("entry %s not found", id)
 	}
@@ -7533,6 +7616,10 @@ func (c *Collection) GetOrdinal(ctx context.Context, id string) (uint32, error) 
 		return 0, fmt.Errorf("collection %s not found", c.name)
 	}
 	record := persisted.Records[id]
+	if d := persisted.demand; d != nil {
+		row, err := d.primary(c.name, id)
+		return row.ordinal, err
+	}
 	if record == nil || record.Deleted {
 		return 0, fmt.Errorf("entry %s not found", id)
 	}
@@ -7551,6 +7638,13 @@ func (c *Collection) Exists(ctx context.Context, id string) (bool, error) {
 		return false, fmt.Errorf("collection %s not found", c.name)
 	}
 	record := persisted.Records[id]
+	if d := persisted.demand; d != nil {
+		_, err := d.primary(c.name, id)
+		if errors.Is(err, storage.ErrRecordNotFound) {
+			return false, nil
+		}
+		return err == nil, err
+	}
 	return record != nil && !record.Deleted, nil
 }
 
@@ -7583,6 +7677,17 @@ func (c *Collection) GetByOrdinal(ordinal uint32) ([]float32, error) {
 	persisted := c.engine.state.Collections[c.name]
 	if persisted == nil || persisted.Deleted {
 		return nil, fmt.Errorf("collection %s not found", c.name)
+	}
+	if d := persisted.demand; d != nil {
+		_, id, err := d.identify(d.Collections[c.name].Ordinals, uint64(ordinal))
+		if err != nil {
+			return nil, err
+		}
+		row, err := d.lookup(c.name, id)
+		if err != nil {
+			return nil, err
+		}
+		return row.readVector(), nil
 	}
 	if int(ordinal) >= len(persisted.ordinalToID) {
 		return nil, fmt.Errorf("ordinal %d not found", ordinal)
@@ -7624,6 +7729,10 @@ func (c *Collection) GetIDByOrdinal(ctx context.Context, ordinal uint32) (string
 	persisted := c.engine.state.Collections[c.name]
 	if persisted == nil || persisted.Deleted {
 		return "", fmt.Errorf("collection %s not found", c.name)
+	}
+	if d := persisted.demand; d != nil {
+		_, key, err := d.identify(d.Collections[c.name].Ordinals, uint64(ordinal))
+		return key, err
 	}
 	if int(ordinal) >= len(persisted.ordinalToID) {
 		return "", fmt.Errorf("ordinal %d not found", ordinal)
@@ -7700,6 +7809,10 @@ func (c *Collection) IterateEqual(ctx context.Context, eq *filter.EqualityFilter
 }
 
 func (c *Collection) iterateEntries(ctx context.Context, columns []string, fields map[string]struct{}, eq *filter.EqualityFilter, fn func(*index.VectorEntry) error) error {
+	if err := c.engine.materialize(); err != nil {
+		return err
+	}
+
 	if fn == nil {
 		return fmt.Errorf("iterate callback cannot be nil")
 	}
@@ -7832,6 +7945,9 @@ func (c *Collection) Close() error {
 }
 
 func (c *Collection) assignOrdinals(entries []*index.VectorEntry) error {
+	if err := c.engine.materialize(); err != nil {
+		return err
+	}
 	c.engine.mu.RLock()
 	defer c.engine.mu.RUnlock()
 	if c.closed.Load() || c.engine.closed.Load() {

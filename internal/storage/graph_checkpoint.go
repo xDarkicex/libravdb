@@ -41,3 +41,12 @@ func (r GraphRow) Apply(t GraphRecoveryTarget) error {
 		return t.ReplayEdgeAdd(r.Src, r.Tgt, r.Weight, r.Kind, r.Data, r.LSN)
 	}
 }
+
+// GraphPages supplies immutable adjacency lists in commit order. Positions
+// are shared by the inbound and outbound copies of an edge.
+type GraphPages interface {
+	EdgeCount() uint32
+	VisitEdges(node uint64, reverse, all bool, visit func(uint32, GraphRow) error) error
+}
+
+type GraphPageTarget interface{ AttachGraphPages(GraphPages) error }

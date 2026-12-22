@@ -245,6 +245,10 @@ func (e *Engine) validateChangePosition(p changePosition) (int, error) {
 
 // ChangeCheckpoint returns the position after all currently committed mutations.
 func (e *Engine) ChangeCheckpoint(ctx context.Context) (string, error) {
+	if err := e.materialize(); err != nil {
+		return "", err
+	}
+
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -270,6 +274,10 @@ func (e *Engine) changeTail() changePosition {
 // ReadChanges returns at most limit mutation references. The empty cursor starts
 // at StartLSN, which may be later than database creation after an upgrade.
 func (e *Engine) ReadChanges(ctx context.Context, after string, limit int) (storage.ChangePage, error) {
+	if err := e.materialize(); err != nil {
+		return storage.ChangePage{}, err
+	}
+
 	var page storage.ChangePage
 	if err := ctx.Err(); err != nil {
 		return page, err
@@ -352,6 +360,10 @@ func isChangeStart(p changePosition) bool {
 // at most 512 commits under the read lock and returns an exclusive cursor
 // for the next page. A zero kind requests every commit in (after, through].
 func (e *Engine) GraphCommitLSNs(ctx context.Context, after, through uint64, kind uint8) ([]uint64, uint64, error) {
+	if err := e.materialize(); err != nil {
+		return nil, 0, err
+	}
+
 	if err := ctx.Err(); err != nil {
 		return nil, 0, err
 	}

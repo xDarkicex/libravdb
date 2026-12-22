@@ -19,6 +19,10 @@ type TextKeyProjection struct {
 // ProjectTextKey reads one consistent view. Unsupported column representations
 // fall back to the executor's general key encoder.
 func (c *Collection) ProjectTextKey(ctx context.Context, column string, keys, ids map[string]struct{}) (TextKeyProjection, bool, error) {
+	if err := c.engine.materialize(); err != nil {
+		return TextKeyProjection{}, false, err
+	}
+
 	c.engine.mu.RLock()
 	defer c.engine.mu.RUnlock()
 	var out TextKeyProjection

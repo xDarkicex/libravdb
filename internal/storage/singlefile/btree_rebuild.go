@@ -10,6 +10,10 @@ import (
 // the current committed records. The callback publishes the rebuilt index
 // before the engine can refresh the WAL again, and must not reenter it.
 func (e *Engine) WithCurrentBTreeEntries(name string, publish func([]*index.VectorEntry) error) error {
+	if err := e.materialize(); err != nil {
+		return err
+	}
+
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	if e.closed.Load() {

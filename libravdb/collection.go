@@ -2333,6 +2333,9 @@ func (c *Collection) Get(ctx context.Context, id string) (Record, error) {
 	if native, ok := store.(*singlefile.Collection); ok {
 		var dst index.VectorEntry
 		entry, err := native.GetForMergeInto(ctx, id, nil, &dst)
+		if errors.Is(err, singlefile.ErrPageCorrupt) {
+			return Record{}, err
+		}
 		if err != nil {
 			return Record{}, fmt.Errorf("%w: %s", ErrRecordNotFound, id)
 		}
@@ -5516,4 +5519,12 @@ func (g *collectionGraph) RestoreGraphRows(rows []storage.GraphRow) error {
 		return fmt.Errorf("graph does not support checkpoint recovery")
 	}
 	return storage.RestoreGraphRows(target, rows)
+}
+
+func (g *collectionGraph) AttachGraphPages(p storage.GraphPages) error {
+	target, ok := g.Graph.(storage.GraphPageTarget)
+	if !ok {
+		return fmt.Errorf("graph does not support paged adjacency")
+	}
+	return target.AttachGraphPages(p)
 }

@@ -210,6 +210,14 @@ func (col *persistedCollection) resolveSecondary(ctx context.Context, postings o
 			if err := ctx.Err(); err != nil {
 				return nil, false, err
 			}
+			if d := col.demand; d != nil {
+				_, id, err := d.identify(d.Collections[d.names[col.ID]].Ordinals, uint64(ord))
+				if err != nil {
+					return nil, false, err
+				}
+				ids = append(ids, id)
+				continue
+			}
 			if int(ord) >= len(col.ordinalToID) || col.ordinalToID[ord] == "" {
 				return nil, false, nil
 			}

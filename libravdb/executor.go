@@ -2372,6 +2372,17 @@ func (e *Executor) executeRelational(ctx context.Context, plan *optimizer.Physic
 			seen[string(key)] = struct{}{}
 			trackSQLIndexHit(ctx, 1)
 			trackSQLRowsExamined(ctx, 1)
+			if paged, ok := idx.(*pagedPrimary); ok && !paged.ready.Load() {
+				ord, ver, _, err := paged.Get(ctx, string(key))
+				if errors.Is(err, storage.ErrRecordNotFound) {
+					continue
+				}
+				if err != nil {
+					return nil, err
+				}
+				results = append(results, &SearchResult{ID: string(key), Version: uint64(ver), Score: 1, Ordinal: ord})
+				continue
+			}
 			val, err := tree.Tree().Search(ctx, key)
 			if err != nil {
 				continue
@@ -2389,6 +2400,11 @@ func (e *Executor) executeRelational(ctx context.Context, plan *optimizer.Physic
 		}
 	}
 
+	if paged, ok := idx.(*pagedPrimary); ok {
+		if err := paged.ensure(); err != nil {
+			return nil, err
+		}
+	}
 	// Range scan or full scan via cursor
 	var c *btree.Cursor
 	if plan.IsDesc {

@@ -61,7 +61,7 @@ extend a page beyond that target. On macOS and Linux the reader can map
 immutable snapshots read-only. It uses a buffered copy when mapping is
 unavailable or legacy catalog relocation could move the snapshot.
 
-Open verifies the chunk checksum, each page checksum, record boundaries
+The full recovery path verifies the chunk checksum, each page checksum, record boundaries
 and metadata encoding before publishing the directory. A damaged candidate
 leaves the previous metapage eligible for recovery. The engine decodes
 vectors and metadata independently on first access and keeps validated
@@ -69,6 +69,29 @@ vectors and metadata independently on first access and keeps validated
 by offset. This still requires reading the snapshot during recovery. When
 measuring startup, report the first query separately and specify whether
 the OS file cache was warm.
+
+### Demand paging on writable opens
+
+A synchronous checkpoint or vacuum can append an optional
+[page directory](../../internal/storage/singlefile/demand_build.go) to the
+index chunk in the same file. This requires v10, complete B-tree images,
+bounded ordinal and node ranges, no tombstones, and an empty or add-only
+graph history. The extra data includes sorted primary leaves, ordinal and
+reverse lookup pages, and both directions of graph adjacency. Large row
+values still live in the original snapshot pages.
+
+On macOS and Linux, a clean open checks the root checksum, snapshot identity
+and WAL boundary, then maps the immutable regions. Secondary postings are
+restored at open. Point reads and traversal check CRC32C on first access to
+each referenced page. A corrupt page can therefore surface as a query error
+after a successful open. Missing roots, uncovered WAL, unsupported images
+and unavailable mappings use full recovery.
+
+The handle accepts writes immediately. The first mutation validates and
+materializes the full record snapshot and reverse directory before WAL
+admission. Scans and historical operations can also trigger this work.
+Range cursors and mutations restore the affected mutable B-tree. Measure
+first-write and first-query latency separately from open.
 
 ## Retained history
 

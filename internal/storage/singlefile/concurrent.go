@@ -228,6 +228,9 @@ func (e *Engine) refreshReplacementIndexesLocked(old *persistedState) error {
 //
 // It must be paired with endCommit. The caller holds e.mu.
 func (e *Engine) beginCommit() error {
+	if err := e.materializeLocked(); err != nil {
+		return err
+	}
 	e.commitDepth++
 	if e.commitDepth != 1 {
 		// An outer section already holds the lock, and it already refreshed:

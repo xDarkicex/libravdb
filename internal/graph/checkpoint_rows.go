@@ -17,6 +17,7 @@ type checkpointAdjacency struct {
 type checkpointLinks struct{ head, next []uint32 }
 
 type checkpointPages struct {
+	disk            []diskAdjacency
 	mu              sync.Mutex
 	batches         []checkpointAdjacency
 	historyComplete bool
@@ -124,6 +125,12 @@ func (g *graphStore) loadDegreeHistory() {
 			g.installVersion(b, j)
 		}
 	}
+	for i := range g.checkpoint.disk {
+		b := &g.checkpoint.disk[i]
+		if err := b.pages.VisitEdges(0, false, true, func(pos uint32, r storage.GraphRow) error { b.version(g, pos, r); return nil }); err != nil {
+			return
+		}
+	}
 	g.checkpoint.historyComplete = true
 }
 
@@ -131,11 +138,16 @@ func (g *graphStore) loadDegreeHistory() {
 // cursor at the first uninstalled row. Never publish a duplicate on retry.
 // Caller holds lifecycleMu for the lifetime of the underlying page pools.
 func (g *graphStore) loadAdjacency(id uint64, reverse bool) error {
-	if len(g.checkpoint.batches) == 0 {
+	if len(g.checkpoint.disk) == 0 && len(g.checkpoint.batches) == 0 {
 		return nil
 	}
 	g.checkpoint.mu.Lock()
 	defer g.checkpoint.mu.Unlock()
+	for i := range g.checkpoint.disk {
+		if err := g.checkpoint.disk[i].load(g, id, reverse); err != nil {
+			return err
+		}
+	}
 	for i := range g.checkpoint.batches {
 		b := &g.checkpoint.batches[i]
 		links := b.forward
@@ -169,6 +181,19 @@ func (g *graphStore) installRow(r storage.GraphRow, stamp uint32, reverse bool) 
 }
 
 func (g *graphStore) loadForwardPages() error {
+	for i := range g.checkpoint.disk {
+		b := &g.checkpoint.disk[i]
+		var last uint64
+		if err := b.pages.VisitEdges(0, false, true, func(pos uint32, r storage.GraphRow) error {
+			if r.Src == last {
+				return nil
+			}
+			last = r.Src
+			return g.loadAdjacency(last, false)
+		}); err != nil {
+			return err
+		}
+	}
 	for i := range g.checkpoint.batches {
 		for node := range g.checkpoint.batches[i].forward.head {
 			if err := g.loadAdjacency(uint64(node), false); err != nil {
@@ -177,4 +202,60 @@ func (g *graphStore) loadForwardPages() error {
 		}
 	}
 	return nil
+}
+
+// Both directions use the same stamp and temporal identity. Remember progress
+// across retries so a pool allocation failure cannot duplicate earlier edges.
+type diskAdjacency struct {
+	pages   storage.GraphPages
+	base    uint32
+	loaded  [2]map[uint64]uint32
+	visible map[uint32]bool
+}
+
+func (g *graphStore) AttachGraphPages(p storage.GraphPages) error {
+	g.lifecycleMu.Lock()
+	defer g.lifecycleMu.Unlock()
+	if !g.graphAvailableUnlocked() {
+		return ErrGraphClosed
+	}
+	n := p.EdgeCount()
+	b := diskAdjacency{pages: p, base: g.globalStamp.Add(n) - n, visible: make(map[uint32]bool)}
+	for i := range b.loaded {
+		b.loaded[i] = make(map[uint64]uint32)
+	}
+	g.checkpoint.disk = append(g.checkpoint.disk, b)
+	g.metrics.edgesAdded.Add(uint64(n))
+	g.checkpoint.historyComplete = false
+	return nil
+}
+func (b *diskAdjacency) version(g *graphStore, pos uint32, r storage.GraphRow) {
+	if !b.visible[pos] {
+		g.RecordEdgeAddLSN(r.Src, r.Tgt, r.Weight, r.Kind, r.Data, r.LSN)
+		b.visible[pos] = true
+	}
+}
+func (b *diskAdjacency) load(g *graphStore, id uint64, reverse bool) error {
+	progress := b.loaded[0]
+	if reverse {
+		progress = b.loaded[1]
+	}
+	if progress[id] == ^uint32(0) {
+		return nil
+	}
+	err := b.pages.VisitEdges(id, reverse, false, func(pos uint32, r storage.GraphRow) error {
+		if pos < progress[id] {
+			return nil
+		}
+		if err := g.installRow(r, b.base+pos+1, reverse); err != nil {
+			return err
+		}
+		b.version(g, pos, r)
+		progress[id] = pos + 1
+		return nil
+	})
+	if err == nil {
+		progress[id] = ^uint32(0)
+	}
+	return err
 }

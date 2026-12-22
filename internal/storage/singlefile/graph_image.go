@@ -238,7 +238,7 @@ func (e *Engine) graphCheckpoint(raw []byte, lsn uint64, relocated bool) (indexB
 	return graphEntry(raw, lsn, e.lastTxID.Load(), skip)
 }
 
-func (e *Engine) snapshotIndexes(applied uint64, prefix *checkpointPoint) ([]byte, uint32, error) {
+func (e *Engine) snapshotIndexes(applied uint64, prefix *checkpointPoint, snapshot []byte) ([]byte, uint32, error) {
 	if prefix != nil {
 		raw, err := e.graphWALThrough(prefix.offset)
 		if err != nil {
@@ -257,7 +257,15 @@ func (e *Engine) snapshotIndexes(applied uint64, prefix *checkpointPoint) ([]byt
 	if err != nil {
 		return nil, 0, err
 	}
-	return e.indexesWithGraph(e.state, applied, true, raw, false)
+	block, checksum, err := e.indexesWithGraph(e.state, applied, true, raw, false)
+	if err != nil {
+		return nil, 0, err
+	}
+	if len(snapshot) > 0 && snapshot[0] == pageCodec {
+		block = e.demandBlock(snapshot, block, 0, len(raw) > 0)
+		checksum = crc32.Checksum(block, castagnoli)
+	}
+	return block, checksum, nil
 }
 
 func (e *Engine) indexesWithGraph(state *persistedState, lsn uint64, vectors bool, raw []byte, relocated bool) ([]byte, uint32, error) {
@@ -270,6 +278,16 @@ func (e *Engine) indexesWithGraph(state *persistedState, lsn uint64, vectors boo
 
 func (e *Engine) restoreGraphOwner(collection string, t storage.GraphRecoveryTarget) error {
 	for _, owner := range []string{"", collection} {
+		if d := e.demand; d != nil && d.Graph[owner] != nil {
+			target, ok := t.(storage.GraphPageTarget)
+			if !ok {
+				return fmt.Errorf("missing graph page target")
+			}
+			if err := target.AttachGraphPages(adjacencyPages{d, d.Graph[owner]}); err != nil {
+				return err
+			}
+			delete(d.Graph, owner)
+		}
 		rows := e.graphImage.owners[owner]
 		if len(rows) == 0 {
 			continue
