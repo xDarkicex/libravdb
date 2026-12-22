@@ -255,6 +255,32 @@ OPTIONAL MATCH (source)-[:FOLLOWS]->(target)
 ORDER BY source_id;
 ```
 
+#### Index a source filter
+
+For repeated lookups by document, declare an index once on the source
+table's text column. For example, given a graph table named `entities`
+and a `COLUMN_HEADER_OF` edge type, run these statements separately.
+
+```sql
+CREATE INDEX entities_document_idx ON entities (document_id);
+
+SELECT a.id AS header_id, b.id AS cell_id
+FROM entities a
+JOIN MATCH (a)-[:COLUMN_HEADER_OF]->(b:entities)
+WHERE a.document_id = $document_id;
+```
+
+For a single live join, an exact string ID takes priority. Otherwise the
+executor can use a declared text index for a source equality. It checks
+the full source filter on the candidates and fetches reached destinations
+independently. Transactions and historical queries keep their visibility
+rules. A source filter without an eligible index still scans the collection.
+
+The declaration persists across opens. The first indexed read after opening
+the database or invalidating the index builds posting lists in memory.
+Measure that scan separately from repeated lookups. In Go, check
+`Collection.MetadataLookupStats()` for rebuilds and candidate counts.
+
 ### `GRAPH_TABLE`
 
 `GRAPH_TABLE` provides a graph-first relation inside a normal SQL statement:

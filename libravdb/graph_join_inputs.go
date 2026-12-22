@@ -3,6 +3,7 @@ package libravdb
 import (
 	"context"
 	"errors"
+	"strings"
 
 	"github.com/xDarkicex/libravdb/internal/optimizer"
 )
@@ -44,6 +45,58 @@ func filteredGraphSeeds(ctx context.Context, col *Collection, predicates []optim
 		}
 		return []Record{row}, nil
 	}
+	if rows, used, err := indexedGraphSeeds(ctx, col, predicates); used || err != nil {
+		return rows, err
+	}
+	return scanGraphSeeds(ctx, col, predicates)
+}
+
+// A posting list restricts candidates only. Recheck every source conjunct,
+// including the indexed comparison, against the current owned record.
+func indexedGraphSeeds(ctx context.Context, col *Collection, predicates []optimizer.RelationalPredicate) ([]Record, bool, error) {
+	for _, pred := range predicates {
+		field, ok := col.graphTextIndex(pred)
+		if !ok {
+			continue
+		}
+		rows, used, err := col.lookupIndexedMetadata(ctx, field, string(pred.PredicateValue().Bytes()))
+		if err != nil || !used {
+			return nil, used, err
+		}
+		trackSQLIndexHit(ctx, 1)
+		trackSQLRowsExamined(ctx, len(rows))
+		seeds := rows[:0]
+		for _, row := range rows {
+			if recordMatchesPredicatesTracked(ctx, row, predicates) {
+				seeds = append(seeds, row)
+			}
+		}
+		clear(rows[len(seeds):])
+		return seeds, true, ctx.Err()
+	}
+	return nil, false, nil
+}
+
+func (c *Collection) graphTextIndex(pred optimizer.RelationalPredicate) (string, bool) {
+	if !isPlainEquality(pred) || strings.EqualFold(pred.Column, "uuid") {
+		return "", false
+	}
+	value := pred.PredicateValue()
+	if value.Kind != optimizer.ScalarString && value.Kind != optimizer.ScalarBytes {
+		return "", false
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	for _, field := range c.config.IndexedFields {
+		kind, declared := c.config.MetadataSchema[field]
+		if declared && kind == StringField && strings.EqualFold(field, pred.Column) {
+			return field, true
+		}
+	}
+	return "", false
+}
+
+func scanGraphSeeds(ctx context.Context, col *Collection, predicates []optimizer.RelationalPredicate) ([]Record, error) {
 	var seeds []Record
 	examined := 0
 	err := col.scanReadOnly(ctx, func(row Record) error {

@@ -1766,6 +1766,35 @@ func (c *Collection) updateNonSharded(ctx context.Context, id string, vector []f
 		return fmt.Errorf("vector with ID %s not found", id)
 	}
 
+	updatedEntry := mergedUpdateEntry(existingEntry, id, vector, metadata)
+	if deleter, ok := c.index.(interface {
+		DeleteByOrdinal(context.Context, uint32) error
+	}); ok {
+		if err := deleter.DeleteByOrdinal(ctx, updatedEntry.Ordinal); err != nil {
+			return fmt.Errorf("failed to delete existing vector from index: %w", err)
+		}
+	} else if err := c.index.Delete(ctx, id); err != nil {
+		return fmt.Errorf("failed to delete existing vector from index: %w", err)
+	}
+
+	if err := c.storage.Insert(ctx, updatedEntry); err != nil {
+		return fmt.Errorf("failed to write update to storage: %w", err)
+	}
+	if err := c.index.Insert(ctx, entryForIndex(c.config.Metric, updatedEntry)); err != nil {
+		return fmt.Errorf("failed to insert updated vector into index: %w", err)
+	}
+
+	// Update metrics
+	if c.metrics != nil {
+		c.metrics.VectorUpdates.Add(1)
+	}
+
+	// Update publishes the posting change once, after releasing c.mu.
+	// Taking metadataIndexMu here would invert the index builder's lock order.
+	return nil
+}
+
+func mergedUpdateEntry(existingEntry *index.VectorEntry, id string, vector []float32, metadata map[string]interface{}) *index.VectorEntry {
 	// Prepare the updated entry
 	updatedEntry := &index.VectorEntry{
 		ID:       id,
@@ -1793,33 +1822,7 @@ func (c *Collection) updateNonSharded(ctx context.Context, id string, vector []f
 		}
 	}
 	updatedEntry.Ordinal = existingEntry.Ordinal
-	if deleter, ok := c.index.(interface {
-		DeleteByOrdinal(context.Context, uint32) error
-	}); ok {
-		if err := deleter.DeleteByOrdinal(ctx, updatedEntry.Ordinal); err != nil {
-			return fmt.Errorf("failed to delete existing vector from index: %w", err)
-		}
-	} else if err := c.index.Delete(ctx, id); err != nil {
-		return fmt.Errorf("failed to delete existing vector from index: %w", err)
-	}
-
-	if err := c.storage.Insert(ctx, updatedEntry); err != nil {
-		return fmt.Errorf("failed to write update to storage: %w", err)
-	}
-	if err := c.index.Insert(ctx, entryForIndex(c.config.Metric, updatedEntry)); err != nil {
-		return fmt.Errorf("failed to insert updated vector into index: %w", err)
-	}
-
-	// Update metrics
-	if c.metrics != nil {
-		c.metrics.VectorUpdates.Add(1)
-	}
-
-	// Incrementally update metadata posting index.
-	c.removeFromMetadataIndex(id, existingEntry.Metadata)
-	c.addToMetadataIndex(id, updatedEntry.Metadata)
-
-	return nil
+	return updatedEntry
 }
 
 // Upsert writes a record regardless of whether it exists, replacing if it does.
@@ -3962,16 +3965,49 @@ func (c *Collection) hasIndexedMetadataField(field string) bool {
 // lazily after a mutation, so steady-state filtered queries do not scan every
 // vector or copy every vector payload just to construct an ordinal bitmap.
 func (c *Collection) lookupIndexedMetadata(ctx context.Context, field string, value interface{}) ([]Record, bool, error) {
+	ids, indexed, err := c.metadataPostingIDs(ctx, field, value)
+	if err != nil || !indexed {
+		return nil, indexed, err
+	}
+	c.metadataLookupCandidates.Add(uint64(len(ids)))
+	records := make([]Record, 0, len(ids))
+	for _, id := range ids {
+		if err := ctx.Err(); err != nil {
+			return nil, true, err
+		}
+		record, err := c.Get(ctx, id)
+		if err != nil {
+			// A concurrent delete can invalidate a posting after the snapshot.
+			// Skipping it preserves correctness; the mutation epoch forces the
+			// next lookup to rebuild the posting lists.
+			if isNotFoundError(err) || errors.Is(err, ErrRecordNotFound) {
+				continue
+			}
+			return nil, true, err
+		}
+		records = append(records, record)
+	}
+	return records, true, nil
+}
+
+// Copy candidate keys while the posting lists are locked. Release both
+// locks before calling Get on any destination or source record.
+func (c *Collection) metadataPostingIDs(ctx context.Context, field string, value interface{}) ([]string, bool, error) {
+	c.metadataIndexMu.Lock()
+	defer c.metadataIndexMu.Unlock()
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.closed {
+		return nil, false, ErrCollectionClosed
+	}
 	if !c.hasIndexedMetadataField(field) {
 		return nil, false, nil
 	}
 	c.metadataLookupIndexed.Add(1)
 
-	c.metadataIndexMu.Lock()
 	epoch := c.metadataMutationEpoch.Load()
 	if c.metadataIndex == nil || c.metadataIndexBuiltAt != epoch {
 		if err := c.rebuildMetadataIndexLocked(ctx, epoch); err != nil {
-			c.metadataIndexMu.Unlock()
 			return nil, true, err
 		}
 	}
@@ -3988,26 +4024,11 @@ func (c *Collection) lookupIndexedMetadata(ctx context.Context, field string, va
 			ids = append(ids, id)
 		}
 	}
-	c.metadataIndexMu.Unlock()
 
-	c.metadataLookupCandidates.Add(uint64(len(ids)))
-	records := make([]Record, 0, len(ids))
-	for _, id := range ids {
-		record, err := c.Get(ctx, id)
-		if err != nil {
-			// A concurrent delete can invalidate a posting after the snapshot.
-			// Skipping it preserves correctness; the mutation epoch forces the
-			// next lookup to rebuild the posting lists.
-			if isNotFoundError(err) || errors.Is(err, ErrRecordNotFound) {
-				continue
-			}
-			return nil, true, err
-		}
-		records = append(records, record)
-	}
-	return records, true, nil
+	return ids, true, nil
 }
 
+// The caller holds metadataIndexMu and the collection read lock.
 func (c *Collection) rebuildMetadataIndexLocked(ctx context.Context, epoch uint64) error {
 	c.metadataIndexRebuilds.Add(1)
 	postings := make(map[string]map[string][]string, len(c.config.IndexedFields))
@@ -4015,41 +4036,48 @@ func (c *Collection) rebuildMetadataIndexLocked(ctx context.Context, epoch uint6
 		postings[field] = make(map[string][]string)
 	}
 
-	add := func(entry *index.VectorEntry) error {
+	add := func(row Record) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		c.metadataIndexRecords.Add(1)
-		for field, values := range postings {
-			value, ok := entry.Metadata[field]
-			if !ok {
-				continue
-			}
-			for _, key := range metadataPostingKeys(value) {
-				values[key] = append(values[key], entry.ID)
-			}
-		}
+		addMetadataPostings(postings, row)
 		return nil
-	}
-
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	if c.closed {
-		return ErrCollectionClosed
 	}
 	if c.shards != nil {
 		for i := range c.shards {
-			if err := c.shards[i].storage.Iterate(ctx, add); err != nil {
+			if err := scanReadOnlyStorage(ctx, c.shards[i].storage, add); err != nil {
 				return fmt.Errorf("build metadata index for shard %d: %w", i, err)
 			}
 		}
-	} else if err := c.storage.Iterate(ctx, add); err != nil {
+	} else if err := scanReadOnlyStorage(ctx, c.storage, add); err != nil {
 		return fmt.Errorf("build metadata index: %w", err)
 	}
 
 	c.metadataIndex = postings
 	c.metadataIndexBuiltAt = epoch
 	return nil
+}
+
+// The read-only scanner lends its payload only for the callback. Keep an
+// owned key and ID, never a reference to the row's nested metadata or vector.
+func addMetadataPostings(postings map[string]map[string][]string, row Record) {
+	var id string
+	for field, values := range postings {
+		value, ok := row.Metadata[field]
+		if !ok {
+			value, ok = logicalRecordColumnValue(&row, field)
+		}
+		if !ok {
+			continue
+		}
+		if id == "" {
+			id = strings.Clone(row.ID)
+		}
+		for _, key := range metadataPostingKeys(value) {
+			values[key] = append(values[key], id)
+		}
+	}
 }
 
 // metadataPostingKeys deliberately includes the SQL text-comparison key and,

@@ -2478,7 +2478,11 @@ func exactStringID(predicates []optimizer.RelationalPredicate) (string, bool) {
 }
 
 func isExactIDPredicate(pred optimizer.RelationalPredicate) bool {
-	if !strings.EqualFold(pred.Column, "id") || pred.Operator != 12 || pred.Not {
+	return strings.EqualFold(pred.Column, "id") && isPlainEquality(pred)
+}
+
+func isPlainEquality(pred optimizer.RelationalPredicate) bool {
+	if pred.Operator != 12 || pred.Not {
 		return false
 	}
 	return !pred.ValueIsNull && pred.NullTest == optimizer.NullTestNone && !pred.InList && len(pred.InValues) == 0 && !pred.Like && !pred.ILike
