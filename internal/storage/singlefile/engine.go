@@ -320,6 +320,8 @@ type persistedCollection struct {
 }
 
 type recordValue struct {
+	pages       *pageRegion
+	pageOffset  uint32
 	pending     *snapshotPayload
 	Metadata    map[string]interface{} `json:"metadata"`
 	Vector      []float32              `json:"vector"`
@@ -1395,7 +1397,7 @@ func (e *Engine) rebuildReverseDirectoryFromRecords() error {
 				continue
 			}
 			if !rec.Deleted {
-				if rec.pending != nil {
+				if rec.pending != nil || rec.pages != nil {
 					col.complexGraphRows = true
 				}
 				col.observeGraphRow(rec.Vector, rec.Metadata)
@@ -1471,6 +1473,7 @@ type ambiguousWriteError struct {
 }
 
 func (e *ambiguousWriteError) Error() string { return e.err.Error() }
+
 func (e *ambiguousWriteError) Unwrap() error { return e.err }
 
 // isAmbiguousWriteError reports whether err came from a WAL append that may
@@ -1938,14 +1941,7 @@ func (e *Engine) decodeRecoveryCandidate(meta *metaPage) (*recoveryCandidate, er
 	if meta.SnapshotOffset < 3*pageSize {
 		return nil, fmt.Errorf("metapage %d snapshot offset %d overlaps fixed pages", page, meta.SnapshotOffset)
 	}
-	payload, err := e.readChunkAtKind(meta.SnapshotOffset, chunkTypeSnapshot)
-	if err != nil {
-		return nil, fmt.Errorf("metapage %d snapshot: %w", page, err)
-	}
-	if uint64(len(payload)) != meta.SnapshotLength {
-		return nil, fmt.Errorf("metapage %d snapshot length %d does not match chunk length %d", page, meta.SnapshotLength, len(payload))
-	}
-	state, err = decodeSnapshot(payload, true)
+	state, err := e.readSnapshotRegion(meta)
 	if err != nil {
 		return nil, fmt.Errorf("metapage %d decode snapshot: %w", page, err)
 	}
@@ -1957,37 +1953,53 @@ func (e *Engine) readChunkAt(offset uint64) ([]byte, error) {
 }
 
 func (e *Engine) readChunkAtKind(offset uint64, expectedKind uint16) ([]byte, error) {
-	if offset > math.MaxInt64-16 {
-		return nil, fmt.Errorf("chunk offset %d exceeds file address range", offset)
-	}
-	headerBuf := make([]byte, 16)
-	if _, err := e.file.ReadAt(headerBuf, int64(offset)); err != nil {
-		return nil, err
-	}
-	header := decodeChunkHeader(headerBuf)
-	if header.Magic != chunkMagic {
-		return nil, fmt.Errorf("invalid chunk magic at offset %d", offset)
-	}
-	if expectedKind != 0 && header.Kind != expectedKind {
-		return nil, fmt.Errorf("chunk kind %d at offset %d, want %d", header.Kind, offset, expectedKind)
-	}
-	if header.Version == 0 || header.Version > formatVersion {
-		return nil, fmt.Errorf("unsupported chunk version %d at offset %d", header.Version, offset)
-	}
-	if header.PayloadLen > maxChunkSize {
-		return nil, fmt.Errorf("chunk size %d exceeds limit %d at offset %d", header.PayloadLen, maxChunkSize, offset)
-	}
-	chunkEnd := offset + 16 + uint64(header.PayloadLen)
-	if chunkEnd < offset {
-		return nil, fmt.Errorf("chunk at offset %d overflows file address range", offset)
-	}
-	stat, err := e.file.Stat()
+	header, err := e.checkedChunkHeader(offset, expectedKind)
 	if err != nil {
 		return nil, err
 	}
-	if stat.Size() < 0 || chunkEnd > uint64(stat.Size()) {
-		return nil, fmt.Errorf("chunk at offset %d ends at %d beyond file size %d", offset, chunkEnd, stat.Size())
+	return e.readCheckedPayload(offset, header)
+}
+
+func (e *Engine) checkedChunkHeader(offset uint64, expectedKind uint16) (chunkHeader, error) {
+	if offset > math.MaxInt64-16 {
+		return chunkHeader{}, fmt.Errorf("chunk offset %d exceeds file address range", offset)
 	}
+	headerBuf := make([]byte, 16)
+	if _, err := e.file.ReadAt(headerBuf, int64(offset)); err != nil {
+		return chunkHeader{}, err
+	}
+	header := decodeChunkHeader(headerBuf)
+	if header.Magic != chunkMagic {
+		return chunkHeader{}, fmt.Errorf("invalid chunk magic at offset %d", offset)
+	}
+	if expectedKind != 0 && header.Kind != expectedKind {
+		return chunkHeader{}, fmt.Errorf("chunk kind %d at offset %d, want %d", header.Kind, offset, expectedKind)
+	}
+	if header.Version == 0 || header.Version > formatVersion {
+		return chunkHeader{}, fmt.Errorf("unsupported chunk version %d at offset %d", header.Version, offset)
+	}
+	if header.PayloadLen > maxChunkSize {
+		return chunkHeader{}, fmt.Errorf("chunk size %d exceeds limit %d at offset %d", header.PayloadLen, maxChunkSize, offset)
+	}
+	return e.validateChunkExtent(offset, header)
+}
+
+func (e *Engine) validateChunkExtent(offset uint64, header chunkHeader) (chunkHeader, error) {
+	chunkEnd := offset + 16 + uint64(header.PayloadLen)
+	if chunkEnd < offset {
+		return chunkHeader{}, fmt.Errorf("chunk at offset %d overflows file address range", offset)
+	}
+	stat, err := e.file.Stat()
+	if err != nil {
+		return chunkHeader{}, err
+	}
+	if stat.Size() < 0 || chunkEnd > uint64(stat.Size()) {
+		return chunkHeader{}, fmt.Errorf("chunk at offset %d ends at %d beyond file size %d", offset, chunkEnd, stat.Size())
+	}
+	return header, nil
+}
+
+func (e *Engine) readCheckedPayload(offset uint64, header chunkHeader) ([]byte, error) {
 	payload := make([]byte, header.PayloadLen)
 	if _, err := e.file.ReadAt(payload, int64(offset)+16); err != nil {
 		return nil, err
@@ -2594,7 +2606,7 @@ func (e *Engine) applyDeleteCollection(name string, lsn uint64) {
 		// dereference freed memory while encoding the snapshot.
 		for _, rec := range collection.Records {
 			if rec != nil {
-				rec.pending = nil
+				rec.pending, rec.pages = nil, nil
 				rec.Vector = nil
 				rec.Metadata, rec.labelSlot = nil, 0
 			}
@@ -2893,7 +2905,7 @@ func (e *Engine) applyRecordPutFields(collectionName, id string, ordinal uint32,
 	if err != nil {
 		return fmt.Errorf("store vector off-heap: %w", err)
 	}
-	current.pending = nil
+	current.pending, current.pages = nil, nil
 	current.Vector = owned
 	current.Metadata, current.labelSlot = collection.labels.intern(metadata)
 	collection.invalidateNumber(current.GraphNodeID)
@@ -3266,7 +3278,7 @@ func (e *Engine) applyRecordDelete(collectionName, id string, lsn uint64) {
 	collection.invalidateNumber(current.GraphNodeID)
 	current.UpdatedLSN = lsn
 	// Clear live vector reference but retain slot for historical reads.
-	current.pending = nil
+	current.pending, current.pages = nil, nil
 	current.Vector = nil
 	current.Metadata, current.labelSlot = nil, 0
 	if collection.LiveCount > 0 {
@@ -7644,7 +7656,7 @@ func (c *Collection) MemoryUsage(ctx context.Context) (int64, error) {
 			continue
 		}
 		usage += int64(len(id))
-		if record.pending != nil {
+		if record.pending != nil || record.pages != nil {
 			usage += int64(record.encodedSize())
 			continue
 		}

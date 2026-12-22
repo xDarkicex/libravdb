@@ -45,6 +45,31 @@ does not establish that background indexing has finished.
 3. Index restoration uses persisted index data where available. Include
    rebuild time when measuring startup on a database without saved indexes.
 
+### Page-addressable snapshots
+
+When a collection reaches 4,096 stored records, the next checkpoint can
+write [snapshot codec v10](../../internal/storage/singlefile/snapshot_pages.go).
+The writer retains v9 for smaller stores and falls back to v9 if page
+overhead would exceed the snapshot chunk limit. This reader accepts earlier
+formats. **Keep a pre-upgrade copy if you may need to roll back.** Older
+binaries cannot read v10 checkpoints. A backup made by the new binary can
+also use v10.
+
+The record directory holds relative byte offsets for large live payloads.
+Pages target 64 KiB and end at record boundaries. A single large record can
+extend a page beyond that target. On macOS and Linux the reader can map
+immutable snapshots read-only. It uses a buffered copy when mapping is
+unavailable or legacy catalog relocation could move the snapshot.
+
+Open verifies the chunk checksum, each page checksum, record boundaries
+and metadata encoding before publishing the directory. A damaged candidate
+leaves the previous metapage eligible for recovery. The engine decodes
+vectors and metadata independently on first access and keeps validated
+[change references](../../internal/storage/singlefile/snapshot_changes.go)
+by offset. This still requires reading the snapshot during recovery. When
+measuring startup, report the first query separately and specify whether
+the OS file cache was warm.
+
 ## Retained history
 
 A snapshot handle pins a read view. Close it promptly to release the pin.

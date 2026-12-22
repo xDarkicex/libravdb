@@ -3,6 +3,7 @@ package singlefile
 import (
 	"encoding/binary"
 	"fmt"
+	"runtime"
 	"sync"
 
 	"github.com/xDarkicex/libravdb/internal/util"
@@ -11,6 +12,7 @@ import (
 // A checkpoint owns its validated chunk. Snapshot copies can share these
 // immutable slices and their caches. Mutations replace the entire payload.
 type snapshotPayload struct {
+	region                     *pageRegion
 	vectorBytes, metadataBytes []byte
 	vectorOnce, metadataOnce   sync.Once
 	vector                     []float32
@@ -18,7 +20,7 @@ type snapshotPayload struct {
 }
 
 func (r *recordValue) readVector() []float32 {
-	p := r.pending
+	p := r.payloadForRead()
 	if p == nil || p.vectorBytes == nil {
 		return r.Vector
 	}
@@ -27,11 +29,12 @@ func (r *recordValue) readVector() []float32 {
 		// The length and byte span were checked before publication.
 		p.vector, _ = d.ReadVector()
 	})
+	runtime.KeepAlive(p)
 	return p.vector
 }
 
 func (r *recordValue) readMetadata() map[string]any {
-	p := r.pending
+	p := r.payloadForRead()
 	if p == nil || p.metadataBytes == nil {
 		return r.Metadata
 	}
@@ -40,10 +43,16 @@ func (r *recordValue) readMetadata() map[string]any {
 		// SkipMetadata validated the full immutable value during recovery.
 		p.metadata, _ = d.ReadMetadata()
 	})
+	runtime.KeepAlive(p)
 	return p.metadata
 }
 
 func (r *recordValue) encodedSize() int {
+	if r.pages != nil {
+		size := len(r.pageSlot())
+		runtime.KeepAlive(r.pages)
+		return size
+	}
 	v, m := 4+4*len(r.Vector), 0
 	if p := r.pending; p != nil {
 		if p.vectorBytes != nil {
@@ -58,6 +67,11 @@ func (r *recordValue) encodedSize() int {
 }
 
 func (r *recordValue) writePayload(enc *util.BinaryEncoder) error {
+	if r.pages != nil {
+		enc.Buf = append(enc.Buf, r.pageSlot()...)
+		runtime.KeepAlive(r.pages)
+		return nil
+	}
 	p := r.pending
 	if p != nil && p.vectorBytes != nil {
 		enc.Buf = append(enc.Buf, p.vectorBytes...)
@@ -66,6 +80,7 @@ func (r *recordValue) writePayload(enc *util.BinaryEncoder) error {
 	}
 	if p != nil && p.metadataBytes != nil {
 		enc.Buf = append(enc.Buf, p.metadataBytes...)
+		runtime.KeepAlive(p)
 		return nil
 	}
 	return enc.WriteMetadata(r.Metadata)

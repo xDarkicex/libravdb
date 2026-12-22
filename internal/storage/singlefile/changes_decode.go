@@ -153,6 +153,7 @@ func packPuts(pending []changeMutation) *putBlock {
 
 // Only references are retained; hot scalar columns stay separate from strings.
 type changeColumns struct {
+	frozen                       *changePages
 	LSNs, Sources, Targets       []uint64
 	Collections, IDs, Operations []string
 	Kinds                        []uint8
@@ -160,7 +161,7 @@ type changeColumns struct {
 	tail                         int
 }
 
-func (rows *changeColumns) count() int { return len(rows.Operations) + rows.tail }
+func (rows *changeColumns) count() int { return rows.prefixCount() + len(rows.Operations) + rows.tail }
 
 func (rows *changeColumns) append(m changeMutation) {
 	rows.LSNs = append(rows.LSNs, m.LSN)
@@ -214,9 +215,10 @@ func (rows *changeColumns) appendMutations(mutations []changeMutation) {
 func (rows changeColumns) snapshot() changeColumns {
 	n := len(rows.Operations)
 	if n == 0 {
-		return changeColumns{}
+		return changeColumns{frozen: rows.frozen}
 	}
 	return changeColumns{
+		frozen:      rows.frozen,
 		LSNs:        rows.LSNs[:n:n],
 		Sources:     rows.Sources[:n:n],
 		Targets:     rows.Targets[:n:n],
@@ -229,6 +231,11 @@ func (rows changeColumns) snapshot() changeColumns {
 	}
 }
 func (rows *changeColumns) at(i uint64) changeMutation {
+	n := uint64(rows.prefixCount())
+	if i < n {
+		return rows.frozen.row(i)
+	}
+	i -= n
 	if i >= uint64(len(rows.Operations)) {
 		i -= uint64(len(rows.Operations))
 		if i >= uint64(rows.tail) {

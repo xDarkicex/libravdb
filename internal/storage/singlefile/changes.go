@@ -391,19 +391,8 @@ func (e *Engine) GraphCommitLSNs(ctx context.Context, after, through uint64, kin
 						return nil, 0, err
 					}
 				}
-				var op string
-				var edgeKind uint8
-				if i < uint64(len(rows.Operations)) {
-					op, edgeKind = rows.Operations[i], rows.Kinds[i]
-				} else {
-					j := i - uint64(len(rows.Operations))
-					b := rows.blocks[j/changeBlockRows]
-					if b.fields == nil { // uniform record puts
-						relevant = true
-						break
-					}
-					op, edgeKind = b.fields.Operations[j%changeBlockRows], b.fields.Kinds[j%changeBlockRows]
-				}
+				m := rows.at(i)
+				op, edgeKind := m.Operation, m.Kind
 				if (op != "edge_add" && op != "edge_remove") || edgeKind == kind {
 					relevant = true
 					break
