@@ -50,7 +50,7 @@ func (p *pagedPrimary) ensureLocked() error {
 	p.once.Do(func() {
 		raw, err := p.image()
 		if err == nil {
-			err = p.Index.DeserializeFromBytes(context.Background(), raw)
+			err = p.DeserializeFromBytes(context.Background(), raw)
 		}
 		if err == nil {
 			err = p.Tree().ReconcilePrimary(uint64(p.count), func(key []byte) (uint32, uint32, uint64, bool) {
