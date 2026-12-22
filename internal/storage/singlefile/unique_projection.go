@@ -47,7 +47,7 @@ func (c *Collection) ProjectTextKey(ctx context.Context, column string, keys, id
 func (p *TextKeyProjection) add(id string, rec *recordValue, column string, keys, ids map[string]struct{}) bool {
 	p.Examined++
 	_, wanted := ids[id]
-	for name, value := range rec.Metadata {
+	for name, value := range rec.readMetadata() {
 		if !strings.EqualFold(name, column) || value == nil {
 			continue
 		}

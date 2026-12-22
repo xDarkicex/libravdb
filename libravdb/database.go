@@ -1626,7 +1626,7 @@ func (db *Database) Close() error {
 		}
 	}
 
-	// Close all collections
+	closeStorage := db.prepareStorageClose()
 	for _, collection := range db.collections {
 		if err := collection.Close(); err != nil {
 			errors = append(errors, err)
@@ -1641,7 +1641,7 @@ func (db *Database) Close() error {
 		db.temporalCache.close()
 	}
 	// Close storage
-	if err := db.storage.Close(); err != nil {
+	if err := closeStorage(); err != nil {
 		errors = append(errors, err)
 	}
 

@@ -111,7 +111,9 @@ func encodeStateInto(state *persistedState, enc *util.BinaryEncoder) ([]byte, er
 	return enc.DetachBytes(), nil
 }
 
-func decodeStateBinary(data []byte) (*persistedState, error) {
+func decodeStateBinary(data []byte) (*persistedState, error) { return decodeSnapshot(data, false) }
+
+func decodeSnapshot(data []byte, lazy bool) (*persistedState, error) {
 	dec := &util.BinaryDecoder{Data: data}
 	version, err := dec.ReadByte()
 	if err != nil {
@@ -223,7 +225,7 @@ func decodeStateBinary(data []byte) (*persistedState, error) {
 		if err != nil {
 			return nil, err
 		}
-		collection, err := readCollection(dec, version)
+		collection, err := readCollection(dec, version, lazy)
 		if err != nil {
 			return nil, err
 		}
@@ -908,8 +910,7 @@ func writeCollection(enc *util.BinaryEncoder, collection *persistedCollection) e
 		enc.WriteBool(record.Deleted)
 		enc.WriteUint32(record.Ordinal)
 		enc.WriteUint64(record.GraphNodeID)
-		enc.WriteVector(record.Vector)
-		if err := enc.WriteMetadata(record.Metadata); err != nil {
+		if err := record.writePayload(enc); err != nil {
 			return err
 		}
 	}
@@ -1012,8 +1013,7 @@ func estimateCollectionSize(collection *persistedCollection) int {
 	for id, record := range collection.Records {
 		size += 4 + len(id)
 		size += 8 + 8 + 8 + 1 + 4 + 8 // version, createdLSN, updatedLSN, deleted, ordinal, graphNodeID
-		size += 4 + len(record.Vector)*4
-		size += util.EstimateMetadataSize(record.Metadata)
+		size += record.encodedSize()
 	}
 	size += 4
 	for id, versions := range collection.HistoricalVersions {
@@ -1224,7 +1224,7 @@ func graphConfigField(namespace string) []byte {
 	return field
 }
 
-func readCollection(dec *util.BinaryDecoder, snapshotVersion byte) (*persistedCollection, error) {
+func readCollection(dec *util.BinaryDecoder, snapshotVersion byte, lazy bool) (*persistedCollection, error) {
 	id, err := dec.ReadUint64()
 	if err != nil {
 		return nil, err
@@ -1292,26 +1292,11 @@ func readCollection(dec *util.BinaryDecoder, snapshotVersion byte) (*persistedCo
 				return nil, err
 			}
 		}
-		vector, err := dec.ReadVector()
-		if err != nil {
+		row := &recordValue{Version: version, CreatedLSN: recordCreatedLSN, UpdatedLSN: recordUpdatedLSN, Deleted: recordDeleted, Ordinal: ordinal, GraphNodeID: graphNodeID}
+		if err := row.loadPayload(dec, &labels, lazy); err != nil {
 			return nil, err
 		}
-		metadata, err := dec.ReadMetadata()
-		if err != nil {
-			return nil, err
-		}
-		metadata, slot := labels.intern(metadata)
-		records[recordID] = &recordValue{
-			labelSlot:   slot,
-			Version:     version,
-			CreatedLSN:  recordCreatedLSN,
-			UpdatedLSN:  recordUpdatedLSN,
-			Deleted:     recordDeleted,
-			Ordinal:     ordinal,
-			GraphNodeID: graphNodeID,
-			Vector:      vector,
-			Metadata:    metadata,
-		}
+		records[recordID] = row
 	}
 	collection := &persistedCollection{
 		labels:      labels,

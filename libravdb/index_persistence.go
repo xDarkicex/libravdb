@@ -110,42 +110,91 @@ func (b *indexPersistenceBridge) DeserializeIndex(collectionName string, indexBy
 			idx.Close()
 			return err
 		}
-		source, canShare := col.(interface {
-			WithRecoveryVectors(func(func(string) []float32) error) error
-		})
-		dest, canRestore := idx.(interface {
-			RestoreWithVectors(context.Context, []byte, func(string, []float32) ([]float32, error)) error
-		})
-		if canShare && canRestore {
-			restore = func(ctx context.Context, data []byte) error {
-				return source.WithRecoveryVectors(func(lookup func(string) []float32) error {
-					if lookup == nil {
-						return idx.DeserializeFromBytes(ctx, data)
-					}
-					// A checksum and node count do not prove the graph represents
-					// these records. Check the same normalization used for inserts.
-					return dest.RestoreWithVectors(ctx, data, func(id string, indexed []float32) ([]float32, error) {
-						raw := lookup(id)
-						if !matchesIndexVector(DistanceMetric(config.Metric), raw, indexed) {
-							return nil, fmt.Errorf("HNSW snapshot disagrees with record %q", id)
-						}
-						return raw, nil
-					})
-				})
-			}
-		}
+		restore = recoveryVectorLoader(col, idx, DistanceMetric(config.Metric))
 	}
 	if err := restore(context.Background(), indexBytes); err != nil {
 		idx.Close()
 		return fmt.Errorf("deserialize: load index for %s: %w", collectionName, err)
 	}
-	if size := idx.Size(); count >= 0 && count != size {
+	if err := b.validateRestoredIndex(collectionName, idx, count); err != nil {
 		idx.Close()
-		return fmt.Errorf("HNSW snapshot has %d nodes for %d records", size, count)
+		return err
 	}
 	b.mu.Lock()
 	b.cache[collectionName] = idx
 	b.mu.Unlock()
+	return nil
+}
+
+func recoveryVectorLoader(col storage.Collection, idx index.Index, metric DistanceMetric) func(context.Context, []byte) error {
+	restore := idx.DeserializeFromBytes
+	source, canShare := col.(interface {
+		WithRecoveryVectors(func(func(string) []float32) error) error
+	})
+	dest, canRestore := idx.(interface {
+		RestoreWithVectors(context.Context, []byte, func(string, []float32) ([]float32, error)) error
+	})
+	if canShare && canRestore {
+		restore = func(ctx context.Context, data []byte) error {
+			return source.WithRecoveryVectors(func(lookup func(string) []float32) error {
+				if lookup == nil {
+					return idx.DeserializeFromBytes(ctx, data)
+				}
+				// A checksum and node count do not prove the graph represents
+				// these records. Check the same normalization used for inserts.
+				return dest.RestoreWithVectors(ctx, data, func(id string, indexed []float32) ([]float32, error) {
+					raw := lookup(id)
+					if !matchesIndexVector(metric, raw, indexed) {
+						return nil, fmt.Errorf("HNSW snapshot disagrees with record %q", id)
+					}
+					return raw, nil
+				})
+			})
+		}
+	}
+
+	return restore
+}
+
+func recoveryEntries(ctx context.Context, col storage.Collection, kind IndexType) ([]*index.VectorEntry, error) {
+	var entries []*index.VectorEntry
+	visit := func(entry *index.VectorEntry) error {
+		// Legacy sentinel records were never indexed.
+		if entry.ID != "" {
+			entries = append(entries, entry)
+		}
+		return nil
+	}
+	projected, ok := col.(interface {
+		IterateProjected(context.Context, []string, func(*index.VectorEntry) error) error
+	})
+	if kind == BTree && ok {
+		// B-trees need only ID, ordinal, version and graph node ID.
+		// An empty projection keeps these fields. Nil requests the full record.
+		err := projected.IterateProjected(ctx, []string{}, visit)
+		return entries, err
+	}
+	err := col.Iterate(ctx, visit)
+	return entries, err
+}
+
+func populateRecoveredIndex(ctx context.Context, collectionName string, idx index.Index, metric DistanceMetric, entries []*index.VectorEntry) error {
+	if len(entries) == 0 {
+		return nil
+	}
+	if err := prepareIndexForEntries(ctx, idx, metric, entries); err != nil {
+		return fmt.Errorf("rebuild: prepare entries for %s: %w", collectionName, err)
+	}
+	// Single-file Iterate clones each record and its vector. Reuse these
+	// private copies after training instead of cloning the whole batch again.
+	if metric == CosineDistance {
+		for _, entry := range entries {
+			entry.Vector = cosineVectorInto(entry.Vector, entry.Vector)
+		}
+	}
+	if err := idx.BatchInsert(ctx, entries); err != nil {
+		return fmt.Errorf("rebuild: insert entries for %s: %w", collectionName, err)
+	}
 	return nil
 }
 
@@ -162,37 +211,16 @@ func (b *indexPersistenceBridge) RebuildIndex(collectionName string, config *sto
 		return fmt.Errorf("rebuild: get storage for %s: %w", collectionName, err)
 	}
 
-	// Build list of entries from storage records. Skip legacy entries
-	// with empty IDs that were never indexed (sentinel/root records).
-	var entries []*index.VectorEntry
-	err = col.Iterate(context.Background(), func(entry *index.VectorEntry) error {
-		if entry.ID != "" {
-			entries = append(entries, entry)
-		}
-		return nil
-	})
+	ctx := context.Background()
+	entries, err := recoveryEntries(ctx, col, IndexType(config.IndexType))
 	if err != nil {
 		idx.Close()
 		return fmt.Errorf("rebuild: iterate records for %s: %w", collectionName, err)
 	}
 
-	if len(entries) > 0 {
-		metric := DistanceMetric(config.Metric)
-		if err := prepareIndexForEntries(context.Background(), idx, metric, entries); err != nil {
-			idx.Close()
-			return fmt.Errorf("rebuild: prepare entries for %s: %w", collectionName, err)
-		}
-		// Single-file Iterate clones each record and its vector. Reuse these
-		// private copies after training instead of cloning the whole batch again.
-		if metric == CosineDistance {
-			for _, entry := range entries {
-				entry.Vector = cosineVectorInto(entry.Vector, entry.Vector)
-			}
-		}
-		if err := idx.BatchInsert(context.Background(), entries); err != nil {
-			idx.Close()
-			return fmt.Errorf("rebuild: insert entries for %s: %w", collectionName, err)
-		}
+	if err := populateRecoveredIndex(ctx, collectionName, idx, DistanceMetric(config.Metric), entries); err != nil {
+		idx.Close()
+		return err
 	}
 
 	b.mu.Lock()

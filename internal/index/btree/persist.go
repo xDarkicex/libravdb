@@ -278,3 +278,30 @@ func (t *BTree) LoadFromDisk(ctx context.Context, path string) error {
 	}
 	return t.DeserializeFromBytes(ctx, data)
 }
+
+// ReconcilePrimary refreshes leaf values before a restored tree is published.
+// A live index can have been prepared before storage assigned the final
+// version. Retain the saved topology only if its keys match the checkpoint.
+func (t *BTree) ReconcilePrimary(count uint64, lookup func([]byte) (uint32, uint32, uint64, bool)) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if uint64(t.nodeCount.Load()) != count {
+		return errors.New("btree: primary count mismatch")
+	}
+	for _, id := range t.pageReg.snapshotIDs() {
+		page := t.pageReg.get(id)
+		if page == nil || !page.IsLeaf() {
+			continue
+		}
+		for i := 0; i < int(page.Header.Count); i++ {
+			n := page.NodeAt(i)
+			ordinal, version, node, ok := lookup(n.Key())
+			value := n.Value()
+			if !ok || len(value) != ValueEncodedLen {
+				return errors.New("btree: invalid primary entry")
+			}
+			AppendValue(value[:0], ordinal, version, node)
+		}
+	}
+	return nil
+}

@@ -75,5 +75,5 @@ func visitReadOnlyOrdinal(persisted *persistedCollection, ordinal uint32, fn fun
 	if record == nil || record.Deleted || record.Ordinal != ordinal {
 		return nil
 	}
-	return fn(id, ordinal, record.Version, record.Vector, record.Metadata)
+	return fn(id, ordinal, record.Version, record.readVector(), record.readMetadata())
 }

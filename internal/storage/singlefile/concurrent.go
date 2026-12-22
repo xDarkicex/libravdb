@@ -193,7 +193,7 @@ func (e *Engine) refreshReplacementIndexesLocked(old *persistedState) error {
 				if replace {
 					ordinal = before.Ordinal
 				}
-				entry := &index.VectorEntry{ID: id, Vector: record.Vector, Metadata: record.Metadata, Version: record.Version, Ordinal: record.Ordinal}
+				entry := &index.VectorEntry{ID: id, Vector: record.readVector(), Metadata: record.readMetadata(), Version: record.Version, Ordinal: record.Ordinal}
 				if err := delta.ApplyIndexPut(name, entry, replace, ordinal, &current.Config); err != nil {
 					return err
 				}

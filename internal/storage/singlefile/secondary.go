@@ -27,7 +27,7 @@ type secondaryImage struct {
 }
 
 func (e *Engine) checkpointIndexes(state *persistedState, lsn uint64, vectors bool) ([]byte, uint32, error) {
-	var entries []indexBlockEntry
+	entries := e.frozenIndexes(state, lsn)
 	for _, name := range slices.Sorted(maps.Keys(state.Collections)) {
 		if vectors && e.indexProvider != nil {
 			entry, present, err := e.serializeIndexEntry(name, lsn)
@@ -84,7 +84,7 @@ func encodeSecondary(name, field string, col *persistedCollection, provider seco
 		if row.Deleted {
 			continue
 		}
-		for _, key := range provider.SecondaryKeys(field, row.Metadata) {
+		for _, key := range provider.SecondaryKeys(field, row.readMetadata()) {
 			postings[key] = append(postings[key], row.Ordinal)
 		}
 	}
