@@ -2460,6 +2460,10 @@ func exactIDPredicate(predicates []optimizer.RelationalPredicate) (string, bool)
 	if len(predicates) < 2 {
 		return "", false
 	}
+	return exactStringID(predicates)
+}
+
+func exactStringID(predicates []optimizer.RelationalPredicate) (string, bool) {
 	for _, pred := range predicates {
 		if !isExactIDPredicate(pred) {
 			continue
@@ -6416,32 +6420,10 @@ func (e *Executor) executeGraphJoin(ctx context.Context, plan *optimizer.Physica
 			plan.GraphJoins[i].LeftCollection = col.name
 		}
 	}
-	var targetTable *Collection
-	if graphPlanSupportsSingleHopEdgeProjection(plan) {
-		join := plan.GraphJoins[0]
-		if !join.PredicateMatch && len(join.TerminalLabels) == 1 && !strings.EqualFold(join.TerminalLabel, plan.CollectionName) {
-			// A graph-only label retains the ordinary label filter.
-			targetTable, _ = e.db.GetCollection(join.TerminalLabel)
-		}
-	}
-	// Epoch guard: route JOIN MATCH through epoch-aware path when inside an epoch.
+
+	targetTable := e.graphJoinTarget(plan)
 	if epoch := epochFromContext(ctx); epoch != nil {
-		if graphPlanHasPathProjection(plan) {
-			return e.executePathGraphJoinEpoch(ctx, plan, epoch)
-		}
-		if graphPlanHasEdgeProjection(plan) && !graphPlanSupportsSingleHopEdgeProjection(plan) {
-			return nil, fmt.Errorf("edge projections require a single-hop JOIN MATCH")
-		}
-		if targetTable != nil || (len(plan.GraphProjections) > 0 && graphPlanSupportsSingleHopEdgeProjection(plan)) {
-			return e.executeProjectedGraphJoinEpoch(ctx, plan, epoch, targetTable)
-		}
-		if graphJoinsFormCommonNeighbor(plan.GraphJoins) {
-			return e.executeCommonNeighborGraphJoinEpoch(ctx, plan, epoch)
-		}
-		if len(plan.GraphJoins) > 1 && graphJoinsFormChain(plan.GraphJoins) {
-			return e.executeChainedGraphJoinEpoch(ctx, plan, epoch)
-		}
-		return e.executeGraphJoinEpoch(ctx, plan, epoch)
+		return e.routeEpochGraphJoin(ctx, plan, epoch, targetTable)
 	}
 	if graphPlanHasPathProjection(plan) {
 		return e.executePathGraphJoin(ctx, plan)
@@ -6452,6 +6434,46 @@ func (e *Executor) executeGraphJoin(ctx context.Context, plan *optimizer.Physica
 	if len(plan.GraphJoins) == 1 && plan.GraphJoins[0].Shortest {
 		return e.executeShortestGraphJoin(ctx, plan)
 	}
+
+	return e.routeGraphJoin(ctx, plan, targetTable)
+}
+
+func (e *Executor) graphJoinTarget(plan *optimizer.PhysicalPlan) *Collection {
+	var targetTable *Collection
+	if graphPlanSupportsSingleHopEdgeProjection(plan) {
+		join := plan.GraphJoins[0]
+		if !join.PredicateMatch && len(join.TerminalLabels) == 1 && !strings.EqualFold(join.TerminalLabel, plan.CollectionName) {
+			// A graph-only label retains the ordinary label filter.
+			targetTable, _ = e.db.GetCollection(join.TerminalLabel)
+		}
+	}
+
+	return targetTable
+}
+
+func (e *Executor) routeEpochGraphJoin(ctx context.Context, plan *optimizer.PhysicalPlan, epoch *EpochTx, targetTable *Collection) (*SearchResults, error) {
+	if graphPlanHasPathProjection(plan) {
+		return e.executePathGraphJoinEpoch(ctx, plan, epoch)
+	}
+	if graphPlanHasEdgeProjection(plan) && !graphPlanSupportsSingleHopEdgeProjection(plan) {
+		return nil, fmt.Errorf("edge projections require a single-hop JOIN MATCH")
+	}
+	if targetTable != nil || (len(plan.GraphProjections) > 0 && graphPlanSupportsSingleHopEdgeProjection(plan)) {
+		return e.executeProjectedGraphJoinEpoch(ctx, plan, epoch, targetTable)
+	}
+	if graphJoinsFormCommonNeighbor(plan.GraphJoins) {
+		return e.executeCommonNeighborGraphJoinEpoch(ctx, plan, epoch)
+	}
+	if graphJoinChain(plan) {
+		return e.executeChainedGraphJoinEpoch(ctx, plan, epoch)
+	}
+	return e.executeGraphJoinEpoch(ctx, plan, epoch)
+}
+func graphJoinChain(plan *optimizer.PhysicalPlan) bool {
+	return len(plan.GraphJoins) > 1 && graphJoinsFormChain(plan.GraphJoins)
+}
+
+func (e *Executor) routeGraphJoin(ctx context.Context, plan *optimizer.PhysicalPlan, targetTable *Collection) (*SearchResults, error) {
 	if graphPlanHasEdgeProjection(plan) && !graphPlanSupportsSingleHopEdgeProjection(plan) {
 		return nil, fmt.Errorf("edge projections require a single-hop JOIN MATCH")
 	}
@@ -6465,6 +6487,10 @@ func (e *Executor) executeGraphJoin(ctx context.Context, plan *optimizer.Physica
 		return e.executeChainedGraphJoin(ctx, plan)
 	}
 
+	return e.runGraphJoin(ctx, plan)
+}
+
+func (e *Executor) runGraphJoin(ctx context.Context, plan *optimizer.PhysicalPlan) (*SearchResults, error) {
 	leftCol, err := e.db.GetCollection(plan.CollectionName)
 	if err != nil {
 		return nil, err
@@ -6474,18 +6500,13 @@ func (e *Executor) executeGraphJoin(ctx context.Context, plan *optimizer.Physica
 		return nil, fmt.Errorf("JOIN MATCH left collection %q has no graph", plan.CollectionName)
 	}
 
-	leftRecords, err := recordsVisibleInContext(ctx, leftCol)
+	inputs, err := loadGraphJoinInputs(ctx, leftCol, plan)
 	if err != nil {
 		return nil, err
 	}
-	if len(leftRecords) == 0 || len(plan.GraphJoins) == 0 {
+	if len(inputs.seeds) == 0 || len(plan.GraphJoins) == 0 {
 		return &SearchResults{Columns: plan.Projections, ColumnTypes: graphProjectionColumnTypes(plan)}, nil
 	}
-	recordsByID := make(map[string]*Record, len(leftRecords))
-	for i := range leftRecords {
-		recordsByID[leftRecords[i].ID] = &leftRecords[i]
-	}
-
 	// Acquire pooled off-heap buffers only after loading visible rows and
 	// release immediately after traversal finishes.
 	bitset, err := g.GetBitset()
@@ -6499,156 +6520,24 @@ func (e *Executor) executeGraphJoin(ctx context.Context, plan *optimizer.Physica
 	}
 	defer g.PutFrontierBuf(frontier)
 
-	var results []*SearchResult
-	for _, gjp := range plan.GraphJoins {
-		isLeftJoin := gjp.JoinType == 1 // parser.JoinLeft
-		sourcePredicates := graphJoinSourcePredicates(plan.Predicates, gjp, plan.CollectionName)
+	run := graphJoinRun{executor: e, plan: plan, inputs: inputs, g: g, bitset: bitset, frontier: frontier}
+	return run.execute(ctx)
+}
 
-		// Convert optimizer.GraphEdgePlan to graph.EdgePlan
-		// (the graph join owns the edge plans; plan.GraphEdges is populated
-		// only for WHERE MATCH/standalone graph plans).
-		edges := make([]EdgePlan, len(gjp.GraphEdges))
-		totalMinDepth := 0
-		for i, gep := range gjp.GraphEdges {
-			edges[i] = graphEdgePlanForTraversal(gep)
-			totalMinDepth += edges[i].Min
+func (run *graphJoinRun) execute(ctx context.Context) (*SearchResults, error) {
+	plan := run.plan
+	for _, join := range plan.GraphJoins {
+		if err := run.expand(ctx, join); err != nil {
+			return nil, err
 		}
-
-		var packed *packedGraph
-		var masks []uint64
-		if len(edges) == 1 && edges[0].Max >= 3 && edges[0].Max <= 128 && len(leftRecords) >= 32 && len(leftRecords) <= 8192 && len(sourcePredicates) == 0 && len(gjp.SeedLabels) == 0 && plan.Limit <= 0 {
-			packed = e.packGraph(ctx, g, plan.CollectionName, leftRecords, edges[0])
-		}
-		for pos, leftRecord := range leftRecords {
-			if packed != nil && pos%64 == 0 {
-				masks, err = packed.walk(ctx, pos, min(pos+64, len(leftRecords)), edges[0].Min, edges[0].Max, nil)
-				if err != nil {
-					return nil, err
-				}
-			}
-			leftKey := leftRecord.ID
-			if len(sourcePredicates) > 0 && !recordMatchesPredicatesTracked(ctx, leftRecord, sourcePredicates) {
-				continue
-			}
-
-			// Resolve this row's key to a graph node (the anchor).
-			nodeID, err := e.db.GetNodeID(ctx, plan.CollectionName, leftKey)
-			if err != nil {
-				// Row is not a graph node — no traversal possible.
-				if isLeftJoin {
-					resultID := leftKey + "|"
-					results = append(results, &SearchResult{
-						ID: resultID, Score: 1.0,
-						Metadata: graphJoinProjectionMetadata(leftRecord, nil, resultID, gjp, plan),
-					})
-				}
-				continue
-			}
-			if len(gjp.SeedLabels) > 0 && !graphLabelsMatch(g, nodeID, gjp.SeedLabels) {
-				continue
-			}
-
-			seedID := nodeID
-			type seenGraphNode struct {
-				final bool
-			}
-			seen := make(map[uint64]seenGraphNode) // nodeID → path reach state
-
-			if packed != nil {
-				for j, m := range masks {
-					if m&(uint64(1)<<uint(pos%64)) != 0 {
-						seen[packed.ids[j]] = seenGraphNode{final: true}
-					}
-				}
-			} else if len(edges) == 0 {
-				seen[nodeID] = seenGraphNode{final: true}
-			} else if err := g.BFSPattern(nodeID, edges, gjp.MaxHops, func(vid uint64, band int, step int) bool {
-				trackSQLGraphExpansion(ctx, 1)
-				// BFSPattern visits intermediate states as well as final
-				// matches. Keep valid intermediate-band rows (the existing
-				// JOIN MATCH contract exposes them), but exclude states below
-				// the current band's minimum hop count. Without this check a
-				// single-band *3..5 pattern incorrectly emitted 0, 1, and 2
-				// hop rows as matches.
-				if step < edges[band].Min {
-					return plan.Limit <= 0 || len(results) < plan.Limit
-				}
-				// Include the seed only if the first band allows zero-hop
-				// matches (Min == 0 for ->*).  Otherwise exclude the seed
-				// initialization visit — it must be reached via expansion
-				// or band transition to count.
-				isFinal := band == len(edges)-1
-				if vid == seedID && band == 0 && step == 0 {
-					if edges[0].Min == 0 {
-						seen[vid] = seenGraphNode{final: isFinal}
-					}
-				} else {
-					state := seen[vid]
-					state.final = state.final || isFinal
-					seen[vid] = state
-				}
-				return plan.Limit <= 0 || len(results) < plan.Limit
-			}, bitset, frontier); err != nil {
-				return nil, err
-			}
-
-			bitset.Clear()
-			frontier.Clear()
-
-			// Emit joined rows: leftKey|vertexRecID, filtering by min depth.
-			emitted := false
-			for vid, reach := range seen {
-				_, recID, err := e.db.ResolveNodeID(ctx, vid)
-				if err != nil {
-					continue
-				}
-				record, terminalOK := recordsByID[recID]
-				if !terminalOK {
-					continue
-				}
-				terminal := *record
-				if len(gjp.TerminalPredicates) > 0 && !recordMatchesPredicatesTracked(ctx, terminal, gjp.TerminalPredicates) {
-					continue
-				}
-				// Terminal labels apply to rows reached at the final path
-				// band. Intermediate rows are still part of the JOIN MATCH
-				// result contract and must not be tested against the final
-				// vertex label.
-				if reach.final && len(gjp.TerminalLabels) > 0 && !graphLabelsMatch(g, vid, gjp.TerminalLabels) {
-					continue
-				}
-				if len(plan.PredicateAlternatives) > 0 && !graphJoinMatchesAlternativesTracked(ctx, plan, map[string]Record{
-					gjp.LeftAlias:     leftRecord,
-					gjp.TerminalAlias: terminal,
-				}, gjp.LeftAlias) {
-					continue
-				}
-				resultID := leftKey + "|" + recID
-				results = append(results, &SearchResult{
-					ID: resultID, Score: 1.0,
-					Metadata: graphJoinProjectionMetadata(leftRecord, &terminal, resultID, gjp, plan),
-				})
-				emitted = true
-				if plan.Limit > 0 && len(results) >= plan.Limit {
-					break
-				}
-			}
-			if !emitted && isLeftJoin {
-				resultID := leftKey + "|"
-				results = append(results, &SearchResult{
-					ID: resultID, Score: 1.0,
-					Metadata: graphJoinProjectionMetadata(leftRecord, nil, resultID, gjp, plan),
-				})
-			}
-
-			if plan.Limit > 0 && len(results) >= plan.Limit {
-				break
-			}
-		}
-		if plan.Limit > 0 && len(results) >= plan.Limit {
+		if run.full() {
 			break
 		}
 	}
+	return finishGraphJoin(plan, run.results)
+}
+
+func finishGraphJoin(plan *optimizer.PhysicalPlan, results []*SearchResult) (*SearchResults, error) {
 	out := &SearchResults{Results: results, Total: len(results), Columns: plan.Projections, ColumnTypes: graphProjectionColumnTypes(plan)}
 	if plan.Distinct {
 		out.Results = distinctSearchResults(out.Results, plan.Projections)
