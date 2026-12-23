@@ -11,6 +11,8 @@ const runBytes = 1 << 20
 const runTransactions = 512
 
 type pagedRun struct {
+	Intervals           uint32
+	PackedThrough       int64
 	Free                []freeSlot
 	alloc               runAllocator
 	graphData           []byte
@@ -89,6 +91,12 @@ func (e *Engine) prepareRun(start int64, base uint64, graph, tombs int) error {
 	if err := e.demand.consolidate(&r); err != nil {
 		return err
 	}
+	r.Intervals = 1
+	if dirs := e.demand.directories; len(dirs) > 0 {
+		r.Intervals += dirs[0].Intervals
+		r.PackedThrough = dirs[0].PackedThrough
+	}
+	e.demand.packDue = r.Intervals%packInterval == 0
 	data, err := encodeRunDirectory(&r)
 	if err != nil {
 		return err

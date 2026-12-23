@@ -1803,8 +1803,8 @@ func (e *Engine) readHeaderAllowLegacy() (*fileHeader, error) {
 		return nil, fmt.Errorf("invalid database file magic")
 	}
 	version := binary.LittleEndian.Uint16(buf[8:10])
-	if version != formatVersion && (version != 1 || string(buf[:8]) != legacyFileMagic) {
-		return nil, fmt.Errorf("unsupported database format version %d (reader supports %d)", version, formatVersion)
+	if version != formatVersion && (version != packedHeaderVersion || string(buf[:8]) != fileMagic) && (version != 1 || string(buf[:8]) != legacyFileMagic) {
+		return nil, fmt.Errorf("unsupported database format version %d (reader supports %d and %d)", version, formatVersion, packedHeaderVersion)
 	}
 	header := &fileHeader{}
 	copy(header.Magic[:], buf[:8])
@@ -1814,7 +1814,7 @@ func (e *Engine) readHeaderAllowLegacy() (*fileHeader, error) {
 	header.FileID = binary.LittleEndian.Uint64(buf[16:24])
 	header.CreatedUnixNano = binary.LittleEndian.Uint64(buf[24:32])
 
-	if version == formatVersion {
+	if version == formatVersion || version == packedHeaderVersion {
 		// V2 header: 96-byte data with Creator field, checksum at 96:100.
 		expected := crc32.Checksum(buf[:96], castagnoli)
 		if got := binary.LittleEndian.Uint32(buf[96:100]); got != expected {
@@ -2390,6 +2390,15 @@ func decodeWALRecord(payload []byte) (walRecord, error) {
 	}
 	if crc32.Checksum(body, castagnoli) != header.Checksum {
 		return walRecord{}, fmt.Errorf("invalid wal frame checksum")
+	}
+	if header.RecordType == recordTypeRecordPut && len(body) > 0 && body[0] == packedPut {
+		decoded, err := expandPackedPut(body)
+		if err != nil {
+			return walRecord{}, err
+		}
+		body = decoded
+		header.PayloadLen = uint32(len(body))
+		header.Checksum = crc32.Checksum(body, castagnoli)
 	}
 	return walRecord{Header: header, Payload: body}, nil
 }
@@ -3664,6 +3673,7 @@ func (e *Engine) SetGraphRecoveryTarget(collection string, target storage.GraphR
 		return
 	}
 
+	e.restoreClosedEdges(collection, target)
 	// Replay deferred frames for this collection.
 	// Frames that fail replay are retained and the engine transitions to
 	// a failed state so the caller cannot silently ignore replay corruption.

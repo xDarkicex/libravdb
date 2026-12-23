@@ -18,16 +18,18 @@ import (
 )
 
 type demandView struct {
-	deletedOrdinals map[string]map[uint32]struct{}
-	directories     []*runDirectory
-	pendingRun      []byte
-	pendingReuse    []reuseWrite
-	replayStart     int64
-	postingOnce     sync.Once
-	postingErr      error
-	postingOffsets  map[postingField]map[string]uint32
-	corrupt         atomic.Bool
-	leaves          sync.Map
+	initialGraphFrames int
+	packDue            bool
+	deletedOrdinals    map[string]map[uint32]struct{}
+	directories        []*runDirectory
+	pendingRun         []byte
+	pendingReuse       []reuseWrite
+	replayStart        int64
+	postingOnce        sync.Once
+	postingErr         error
+	postingOffsets     map[postingField]map[string]uint32
+	corrupt            atomic.Bool
+	leaves             sync.Map
 	demandRoot
 	meta           metaPage
 	index, payload *pageRegion
@@ -209,6 +211,7 @@ func (e *Engine) attachDemand() error {
 			return err
 		}
 	}
+	d.initialGraphFrames = len(e.deferredGraphFrames)
 	d.deletedOrdinals = nil
 	if traceEnabled() {
 		fmt.Fprintf(os.Stderr, "singlefile: paged recovery wal_bytes=%d txs=%d\n", stat.Size()-start, e.replayedTxs)

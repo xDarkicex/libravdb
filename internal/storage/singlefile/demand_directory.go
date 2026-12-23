@@ -53,7 +53,7 @@ type runDirectory struct {
 }
 
 func encodeRunDirectory(r *pagedRun) ([]byte, error) {
-	var data, root bytes.Buffer
+	var data bytes.Buffer
 	if len(r.Graph) > 0 {
 		if err := r.mergeGraph(nil); err != nil {
 			return nil, err
@@ -115,6 +115,10 @@ func encodeRunDirectory(r *pagedRun) ([]byte, error) {
 		r.Collections[name] = c
 	}
 	r.Free = r.alloc.finish()
+	return encodeRoot(r, &data)
+}
+func encodeRoot(r *pagedRun, data *bytes.Buffer) ([]byte, error) {
+	var root bytes.Buffer
 	if err := gob.NewEncoder(&root).Encode(r); err != nil {
 		return nil, err
 	}

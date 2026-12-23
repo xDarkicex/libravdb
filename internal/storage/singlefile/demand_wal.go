@@ -158,6 +158,19 @@ func (e *Engine) beginRowCommit() error {
 			e.endCommit()
 			return err
 		}
+		if d.packDue {
+			prior := e.file
+			if err := e.packTailLocked(d); err != nil {
+				if prior != e.file || errors.Is(err, ErrPageCorrupt) {
+					e.endCommit()
+					return err
+				}
+				if traceEnabled() {
+					fmt.Fprintf(os.Stderr, "singlefile: tail compaction skipped: %v\n", err)
+				}
+			}
+		}
+
 	}
 	return nil
 }

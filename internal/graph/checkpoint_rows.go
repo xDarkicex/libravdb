@@ -259,3 +259,14 @@ func (b *diskAdjacency) load(g *graphStore, id uint64, reverse bool) error {
 	}
 	return err
 }
+
+// RestoreClosedEdge records a complete historical interval without allocating
+// two live adjacency pages just to retire them at the next commit.
+func (g *graphStore) RestoreClosedEdge(r storage.GraphRow, end uint64) bool {
+	if g.isUndirectedKind(r.Kind) {
+		return false
+	}
+	g.RecordEdgeAddLSN(r.Src, r.Tgt, r.Weight, r.Kind, r.Data, r.LSN)
+	g.RecordEdgeRemoveLSN(r.Src, r.Tgt, r.Kind, end)
+	return true
+}

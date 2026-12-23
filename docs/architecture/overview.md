@@ -49,3 +49,29 @@ destination before applying a global limit. The [binding tests](../../libravdb/s
 cover the interaction of filtering, distance and row identity.
 
 See [storage and transactions](storage.md) for publication and recovery.
+
+## Single-file retention and WAL compaction
+
+The default retention duration is zero, which keeps all historical versions.
+With a positive `WithTemporalRetention`, calling `CompactHistory` computes
+the cutoff, limits it to the oldest pinned snapshot on the handle and
+publishes the retained state using the storage engine's compaction path.
+Plan for a full snapshot rewrite when explicitly pruning history.
+
+For ordinary synchronous writes on a paged checkpoint, every fourth
+incremental checkpoint also attempts a lossless rewrite of the WAL tail.
+It keeps transaction boundaries, commit timestamps and graph operations,
+compresses eligible record puts, and copies only reachable checkpoint
+pages. The writer leaves the previous packed WAL prefix intact.
+
+This fast path uses filesystem cloning on macOS and reflinks on Linux.
+A temporary sibling holds the new generation during the rewrite. The
+writer truncates that copy, syncs it, replaces the database atomically and
+syncs the parent directory. Existing readers keep their original mappings.
+The database needs no persistent sidecar. Without clone support, or when
+the section to rewrite exceeds 64 MiB, the writer skips this optimization.
+Use `Vacuum` for a full rewrite.
+
+**Compatibility.** Before upgrading writers, upgrade all readers that
+share a database. A packed WAL can upgrade the file header to version 3.
+Older readers reject that header. Retain a pre-upgrade backup for rollback.

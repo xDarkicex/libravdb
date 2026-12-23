@@ -5528,3 +5528,10 @@ func (g *collectionGraph) AttachGraphPages(p storage.GraphPages) error {
 	}
 	return target.AttachGraphPages(p)
 }
+
+func (g *collectionGraph) RestoreClosedEdge(r storage.GraphRow, end uint64) bool {
+	t, ok := g.Graph.(interface {
+		RestoreClosedEdge(storage.GraphRow, uint64) bool
+	})
+	return ok && t.RestoreClosedEdge(r, end)
+}

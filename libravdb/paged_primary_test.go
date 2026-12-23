@@ -471,3 +471,52 @@ func TestPagedDirectoryIndexPromotion(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestPagedPackedHistory(t *testing.T) {
+	db, c := pagedDocuments(t, true)
+	path := db.config.StoragePath
+	ctx := context.Background()
+	var lsns []uint64
+	for i := range 8 {
+		text := strings.Repeat(string(rune('a'+i)), 220<<10)
+		if err := c.Update(ctx, "a", nil, map[string]any{"kind": text, "a": text, "b": text, "c": text, "d": text, "document_id": "page1"}); err != nil {
+			t.Fatal(err)
+		}
+		lsn, err := db.LatestCommitLSN(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lsns = append(lsns, lsn)
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		db, c = openIndexedDocuments(t, path)
+	}
+	// Publish the eighth interval, then exercise both the hint and a full
+	// WAL fallback from an independent copy.
+	documentQuery(t, db, "UPDATE entities SET document_id='other' WHERE id='b'")
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	lost := t.TempDir() + "/no-hint.libravdb"
+	copyFile(t, path, lost)
+	f, err := os.OpenFile(lost, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.WriteAt(make([]byte, 40), 512); err != nil {
+		t.Fatal(err)
+	}
+	if err = f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, src := range []string{path, lost} {
+		d, _ := openIndexedDocuments(t, src)
+		for i, lsn := range lsns {
+			row, err := d.storage.(*singlefile.Engine).GetRecordAtLSN("entities", "a", lsn)
+			if err != nil || row == nil || row.Metadata["kind"] != strings.Repeat(string(rune('a'+i)), 220<<10) {
+				t.Fatalf("version %d at %d: %v", i, lsn, err)
+			}
+		}
+	}
+}

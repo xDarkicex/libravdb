@@ -114,3 +114,27 @@ func TestCheckpointConcurrentExpansion(t *testing.T) {
 		t.Fatalf("versions %d", n)
 	}
 }
+
+func TestCheckpointClosedEdgeHistory(t *testing.T) {
+	g := restoredChain(t)
+	row := storage.GraphRow{Src: 5000, Tgt: 1, Weight: 3, Kind: 1, Data: []byte{1, '{', '}'}, LSN: 40}
+	if !g.RestoreClosedEdge(row, 50) {
+		t.Fatal("closed interval rejected")
+	}
+	for _, s := range []struct {
+		lsn  uint64
+		want int
+	}{{39, 0}, {40, 1}, {49, 1}, {50, 0}} {
+		out, err := g.NeighborsAtLSNWithProperties(5000, s.lsn)
+		if err != nil || len(out) != s.want {
+			t.Fatalf("outbound %d: %v %v", s.lsn, out, err)
+		}
+		in, err := g.InboundNeighborsAtLSNWithProperties(1, s.lsn)
+		if err != nil || len(in) != s.want {
+			t.Fatalf("inbound %d: %v %v", s.lsn, in, err)
+		}
+	}
+	if live, err := g.Neighbors(5000); err != nil || len(live) != 0 {
+		t.Fatal("expired edge in live adjacency")
+	}
+}

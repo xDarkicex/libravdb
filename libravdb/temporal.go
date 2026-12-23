@@ -344,9 +344,19 @@ func (db *Database) CompactHistory(ctx context.Context) (uint64, error) {
 		boundary = pinned
 	}
 
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	newBoundary, err := eng.CompactTemporalHistory(boundary)
 	if err != nil {
 		return 0, err
+	}
+	// Persist the retained snapshot and remove superseded WAL using the
+	// engine's atomic replacement protocol while the pin floor is stable.
+	if store, ok := db.storage.(*singlefile.Engine); ok {
+		if err := store.Compact(); err != nil {
+			return newBoundary, err
+		}
 	}
 	return newBoundary, nil
 }
