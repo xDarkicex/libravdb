@@ -142,6 +142,7 @@ func Open(opts ...Option) (*Database, error) {
 	bridge := &indexPersistenceBridge{cache: make(map[string]index.Index)}
 	storageOptions := []singlefile.Option{
 		singlefile.WithIndexSnapshotProvider(bridge),
+		singlefile.WithHistoryCheckpoints(config.Temporal.RetainDuration == 0),
 		singlefile.WithWALSync(config.Durability == DurabilitySynchronous),
 	}
 	if config.AsyncIndexQueueDepth > 0 {

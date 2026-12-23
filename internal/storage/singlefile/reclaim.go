@@ -9,8 +9,8 @@ import (
 	"github.com/xDarkicex/libravdb/internal/storage"
 )
 
-// Measure the whole physical tail, including packed prefixes and optional
-// directories. Neither compression nor reopening resets this watermark.
+// Measure bytes after the durable base, including optional directories.
+// Only a published checkpoint can advance that base across opens.
 const reclaimThreshold = 64 << 20
 
 func (e *Engine) reclaimDueLocked() bool {

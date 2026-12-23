@@ -74,9 +74,21 @@ syncs the parent directory. Existing readers keep their original mappings.
 The database needs no persistent sidecar. Without clone support, or when
 the section to rewrite exceeds 64 MiB, the writer skips this optimization.
 
-### Automatic reclamation on close
+### Automatic checkpoints and reclamation
 
-A synchronous writer opened from a paged checkpoint measures the entire
+With the default unlimited retention, a synchronous paged writer promotes
+each successful lossless pack to a durable checkpoint. The clone keeps
+the original snapshot and all transaction frames preceding the previous
+sealed directory. Packing starts at that directory, discards superseded
+directories and copies the new transactions and reachable pages. The
+header records the new directory bounds and preserves the existing
+history floor, even when switching from positive retention. Only bytes
+after this durable checkpoint count toward the 64 MiB fallback. Ordinary
+reopen uses the directory and replays its suffix. Historical reads can
+still materialize the original snapshot and replay all retained frames.
+Storage grows with history even when the live key set stays constant.
+
+With positive retention, a synchronous paged writer measures the entire
 tail after the base image, including compressed WAL and incremental
 directories. Starting at 32 MiB, the first single-transaction reopen
 after packing can promote the consolidated directory to a durable base.
@@ -104,7 +116,8 @@ The writer validates replay through the committed frontier before
 publishing. With positive retention, it keeps the last commit at or
 before the cutoff and all newer versions. The earliest pin on this
 handle limits pruning. If the pin lock is busy, the rewrite preserves
-all history. With zero retention all versions move into the snapshot.
+all history. With zero retention this full rewrite moves all versions
+into the snapshot.
 Eligible expired graph transactions that added an edge from a new
 source and then dropped that source are removed as a pair. The graph
 WAL needed to reconstruct other topology and history remains in the
@@ -120,5 +133,6 @@ Use `Vacuum` to request a full rewrite explicitly.
 
 **Compatibility.** Before upgrading writers, upgrade all readers that
 share a database. A packed WAL can upgrade the file header to version 3.
-Incremental base replacement upgrades the header to version 4.
+Expiring checkpoints use header version 4. Lossless history checkpoints
+require version 5, which permits a floor at or before the snapshot LSN.
 Older readers reject these headers. Retain a pre-upgrade backup for rollback.

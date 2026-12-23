@@ -189,6 +189,9 @@ func (e *Engine) attachDemand() error {
 	}
 	e.lastTxID.Store(d.Tx)
 	e.pagedBaseEnd = d.end()
+	if e.historyCheckpoints && d.seal.Base == d.LSN {
+		e.pagedBaseEnd = max(e.pagedBaseEnd, d.seal.End)
+	}
 	e.walAppliedOffset = d.end()
 	stat, err := e.file.Stat()
 	if err != nil {

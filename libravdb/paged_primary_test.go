@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand"
 	"os"
 	"slices"
@@ -664,11 +665,10 @@ func TestPagedSealedBaseRecovery(t *testing.T) {
 			t.Fatal(err)
 		}
 		commits = append(commits, lsn)
-		db.config.Temporal.RetainDuration = time.Nanosecond
 		if err = db.Close(); err != nil {
 			t.Fatal(err)
 		}
-		db, c = openIndexedDocuments(t, path)
+		db, c = openIndexedDocuments(t, path, WithTemporalRetention(time.Nanosecond))
 	}
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
@@ -750,5 +750,133 @@ func TestPagedSealedBaseRecovery(t *testing.T) {
 				}
 			}
 		})
+	}
+	// Switching back to unlimited history must preserve an existing floor.
+	for i := range 5 {
+		reopened, live := openIndexedDocuments(t, path)
+		if _, err := rng.Read(b); err != nil {
+			t.Fatal(err)
+		}
+		text := string(b)
+		if err := live.Update(ctx, "a", nil, map[string]any{"kind": fmt.Sprint(i + 65), "document_id": "page1", "a": text, "b": text, "c": text, "d": text, "e": text}); err != nil {
+			t.Fatal(err)
+		}
+		if err := reopened.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f, err = os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = f.ReadAt(h[:], 0)
+	f.Close()
+	if err != nil || le.Uint16(h[8:]) != 5 || le.Uint64(h[108:]) != floor {
+		t.Fatal("lost previous floor on unlimited promotion", err)
+	}
+	reopened, _ := openIndexedDocuments(t, path)
+	eng := reopened.storage.(*singlefile.Engine)
+	if _, err := eng.GetRecordAtLSN("entities", "a", floor-1); !errors.Is(err, ErrRetentionExpired) {
+		t.Fatal("resurrected expired version", err)
+	}
+	if got, err := eng.GetRecordAtLSN("entities", "a", floor); err != nil || got == nil || got.Metadata["kind"] != fmt.Sprint(idx) {
+		t.Fatal("lost anchor", err)
+	}
+}
+
+// Cross the physical reclamation threshold while keeping every version.
+// Losing the mutable hint must leave a durable checkpoint and a usable
+// ordered history, even after many replacements of the same row.
+func TestPagedUnlimitedHistoryCheckpoints(t *testing.T) {
+	if testing.Short() {
+		t.Skip("writes more than 64 MiB")
+	}
+	db, c := pagedDocuments(t, true)
+	path := db.config.StoragePath
+	ctx := t.Context()
+	rng := rand.New(rand.NewSource(87))
+	buf := make([]byte, 1050<<10)
+	// Each string stays below the per-field metadata limit.
+	fields := func(i int) map[string]any {
+		meta := map[string]any{"kind": fmt.Sprint(i), "document_id": "page1"}
+		const size = 210 << 10
+		for j := range 5 {
+			meta[fmt.Sprintf("part%d", j)] = string(buf[j*size : (j+1)*size])
+		}
+		return meta
+	}
+	var commits []uint64
+	var prior uint64
+	var seals int
+	for i := range 70 {
+		if _, err := rng.Read(buf); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Update(ctx, "a", nil, fields(i)); err != nil {
+			t.Fatal(err)
+		}
+		lsn, err := db.LatestCommitLSN(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		commits = append(commits, lsn)
+		if err = db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		f, err := os.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var h [136]byte
+		_, err = f.ReadAt(h[:], 0)
+		f.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		le := binary.LittleEndian
+		if le.Uint16(h[8:]) == 5 {
+			end := le.Uint64(h[124:])
+			if end < prior || end <= le.Uint64(h[116:]) || le.Uint64(h[108:]) != 0 {
+				t.Fatal("invalid lossless checkpoint", i)
+			}
+			if end != prior {
+				seals++
+			}
+			prior = end
+		} else if prior != 0 || le.Uint16(h[8:]) != 2 {
+			t.Fatal("missing lossless checkpoint", i)
+		}
+		if i < 69 {
+			db, c = openIndexedDocuments(t, path)
+		}
+	}
+	if seals == 1 {
+		t.Fatal("checkpoint did not advance")
+	}
+	if seals == 0 {
+		t.Log("filesystem did not publish a clone, checking fallback history")
+	}
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = f.WriteAt(make([]byte, 40), 512)
+	f.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, c = openIndexedDocuments(t, path)
+	if got, err := c.Get(ctx, "a"); err != nil || got.Metadata["kind"] != "69" {
+		t.Fatal("lost latest row", err)
+	}
+	rng = rand.New(rand.NewSource(87))
+	for i, lsn := range commits {
+		if _, err := rng.Read(buf); err != nil {
+			t.Fatal(err)
+		}
+		got, err := db.storage.(*singlefile.Engine).GetRecordAtLSN("entities", "a", lsn)
+		if err != nil || got == nil || !maps.Equal(got.Metadata, fields(i)) {
+			t.Fatal("lost version", i, err)
+		}
 	}
 }

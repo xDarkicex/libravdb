@@ -18,6 +18,19 @@ import (
 // The mutable recovery hint can disappear without losing either.
 const sealedVersion = 4
 
+// V5 separates the physical checkpoint frontier from temporal expiration.
+// The floor may predate the original snapshot, including zero.
+const historyVersion = 5
+
+// WithHistoryCheckpoints promotes lossless packs on unlimited-retention stores.
+// Expiring stores must continue counting the whole tail toward pruning.
+func WithHistoryCheckpoints(enabled bool) Option {
+	return func(e *Engine) error {
+		e.historyCheckpoints = enabled
+		return nil
+	}
+}
+
 type baseSeal struct {
 	Base, Floor uint64
 	Offset, End int64
@@ -31,7 +44,7 @@ func (s baseSeal) encode(b []byte) {
 	le.PutUint64(b[124:], uint64(s.End))
 	le.PutUint32(b[132:], crc32.Checksum(b[:132], castagnoli))
 }
-func (s *baseSeal) decode(b []byte) bool {
+func (s *baseSeal) decode(b []byte, history bool) bool {
 	le := binary.LittleEndian
 	if le.Uint32(b[132:]) != crc32.Checksum(b[:132], castagnoli) {
 		return false
@@ -40,7 +53,7 @@ func (s *baseSeal) decode(b []byte) bool {
 	s.Floor = le.Uint64(b[108:])
 	s.Offset = int64(le.Uint64(b[116:]))
 	s.End = int64(le.Uint64(b[124:]))
-	return *s == (baseSeal{}) || s.Offset > 0 && s.End > s.Offset && s.Floor > s.Base
+	return *s == (baseSeal{}) || s.Offset > 0 && s.End > s.Offset && (history || s.Floor > s.Base)
 }
 
 // Fold a covered prefix into a replayable delta. Keep every commit,

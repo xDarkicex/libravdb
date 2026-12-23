@@ -164,6 +164,13 @@ func (e *Engine) packTailLocked(d *demandView) error {
 	// The clone already contains earlier packed transactions. Leave that
 	// prefix intact so work depends on new WAL and live checkpoint pages.
 	start := max(d.end(), root.PackedThrough, d.seal.End)
+	// The clone retains all prior history through the start of the sealed
+	// directory. Replace that directory along with newer obsolete pages.
+	// A new seal and its relocated pages are published in the same rename.
+	promote := e.historyCheckpoints && e.walSync && root.pin != nil && root.origin == d.end()
+	if promote {
+		start = max(d.end(), d.seal.Offset)
+	}
 	if start > root.End || size-start > 64<<20 {
 		return nil
 	}
@@ -178,7 +185,7 @@ func (e *Engine) packTailLocked(d *demandView) error {
 		return err
 	}
 	final := off + 16 + int64(len(payload))
-	if final >= size {
+	if final >= size && !promote {
 		return nil
 	}
 	tmp, err := cloneForPack(e.file, e.path)
@@ -202,12 +209,18 @@ func (e *Engine) packTailLocked(d *demandView) error {
 	if _, err = dst.appendChunkLocked(directoryChunk, payload); err != nil {
 		return err
 	}
-	if compressed {
+	seal := d.seal
+	if compressed || promote {
 		h, err := e.readHeader()
 		if err != nil {
 			return err
 		}
 		h.FormatVersion = max(h.FormatVersion, packedHeaderVersion)
+		if promote {
+			seal = baseSeal{Base: d.LSN, Floor: e.oldestRetainedLSN, Offset: off, End: final}
+			h.FormatVersion = historyVersion
+			h.Seal = seal
+		}
 		if err = writeFixedPage(tmp, 0, encodeHeader(h, make([]byte, pageSize))); err != nil {
 			return err
 		}
@@ -226,6 +239,13 @@ func (e *Engine) packTailLocked(d *demandView) error {
 	}
 	published = true
 	e.walAppliedOffset = final
+	if promote {
+		e.seal, d.seal = seal, seal
+		e.pagedBaseEnd = final
+		if traceEnabled() {
+			fmt.Fprintf(os.Stderr, "singlefile: history_checkpoint start=%d offset=%d end=%d oldest=%d\n", start, off, final, seal.Floor)
+		}
+	}
 	if traceEnabled() {
 		fmt.Fprintf(os.Stderr, "singlefile: packed_bytes=%d before=%d after=%d\n", size-final, size, final)
 	}

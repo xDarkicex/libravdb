@@ -115,3 +115,22 @@ func TestDeltaRepeatFallsBack(t *testing.T) {
 		t.Fatal("accepted repeat anchor")
 	}
 }
+
+func TestHistorySealFloor(t *testing.T) {
+	for _, floor := range []uint64{0, 2, 9, 11} {
+		seal := baseSeal{Base: 9, Floor: floor, Offset: 512, End: 1024}
+		var data [136]byte
+		seal.encode(data[:])
+		var got baseSeal
+		if !got.decode(data[:], true) || got != seal {
+			t.Fatal("lost floor", floor)
+		}
+		if got.decode(data[:], false) != (floor > seal.Base) {
+			t.Fatal("changed v4 rules", floor)
+		}
+		data[116] ^= 1
+		if got.decode(data[:], true) {
+			t.Fatal("accepted damaged seal")
+		}
+	}
+}

@@ -5,9 +5,9 @@ import (
 	"testing"
 )
 
-func openIndexedDocuments(t *testing.T, path string) (*Database, *Collection) {
+func openIndexedDocuments(t *testing.T, path string, opts ...Option) (*Database, *Collection) {
 	t.Helper()
-	db, err := Open(WithStoragePath(path))
+	db, err := Open(append([]Option{WithStoragePath(path)}, opts...)...)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -518,6 +518,7 @@ type Engine struct {
 	// writes until close and reopen recovery. Never reset in-process: reserved
 	// GraphNodeID capacity stays reserved.
 	writesDisabled        atomic.Bool
+	historyCheckpoints    bool
 	walSync               bool
 	groupCommitTarget     int32
 	groupCommitMaxDelay   time.Duration
@@ -1770,7 +1771,7 @@ func encodeHeader(header *fileHeader, buf []byte) []byte {
 	binary.LittleEndian.PutUint64(buf[88:96], header.WALTailPage)
 	checksum := crc32.Checksum(buf[:96], castagnoli)
 	binary.LittleEndian.PutUint32(buf[96:100], checksum)
-	if header.FormatVersion == sealedVersion {
+	if header.FormatVersion >= sealedVersion {
 		header.Seal.encode(buf)
 	}
 	return buf
@@ -1823,8 +1824,8 @@ func (e *Engine) readHeaderAllowLegacy() (*fileHeader, error) {
 		return nil, fmt.Errorf("invalid database file magic")
 	}
 	version := binary.LittleEndian.Uint16(buf[8:10])
-	if version != formatVersion && ((version != packedHeaderVersion && version != sealedVersion) || string(buf[:8]) != fileMagic) && (version != 1 || string(buf[:8]) != legacyFileMagic) {
-		return nil, fmt.Errorf("unsupported database format version %d (reader supports %d through %d)", version, formatVersion, sealedVersion)
+	if version != formatVersion && ((version < packedHeaderVersion || version > historyVersion) || string(buf[:8]) != fileMagic) && (version != 1 || string(buf[:8]) != legacyFileMagic) {
+		return nil, fmt.Errorf("unsupported database format version %d (reader supports %d through %d)", version, formatVersion, historyVersion)
 	}
 	header := &fileHeader{}
 	copy(header.Magic[:], buf[:8])
@@ -1834,8 +1835,8 @@ func (e *Engine) readHeaderAllowLegacy() (*fileHeader, error) {
 	header.FileID = binary.LittleEndian.Uint64(buf[16:24])
 	header.CreatedUnixNano = binary.LittleEndian.Uint64(buf[24:32])
 
-	if version == sealedVersion {
-		if !header.Seal.decode(buf) {
+	if version >= sealedVersion {
+		if !header.Seal.decode(buf, version == historyVersion) {
 			return nil, ErrPageCorrupt
 		}
 	}
