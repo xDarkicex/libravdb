@@ -85,7 +85,11 @@ func TestGraphJoinTransactionHidesDeletedDestination(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer tx.Rollback(ctx)
+	defer func() {
+		if err := tx.Rollback(ctx); err != nil {
+			t.Errorf("rollback: %v", err)
+		}
+	}()
 	if err := tx.Delete(ctx, "docs", "b"); err != nil {
 		t.Fatal(err)
 	}

@@ -2,6 +2,19 @@
 
 All releases follow [Go module versioning](https://go.dev/doc/modules/version-numbers). The Go module path is `github.com/xDarkicex/libravdb` (major version 1). Human release numbers are mapped to Go module versions below.
 
+## 1.6.54 - 2026-12-22
+
+### Writable single-file recovery ([#54](https://github.com/xDarkicex/libravdb/pull/54))
+
+**Upgrade all readers before writers and keep a pre-upgrade backup.** New checkpoints can use snapshot codec v10 and file headers through v5. Older binaries may reject upgraded databases. Existing databases remain readable by the new engine.
+
+- Restore primary B-trees, secondary postings and graph adjacency from checkpoints. Eligible writable databases load record and index pages on demand and check their integrity on first access.
+- Resolve historical point reads by ID and commit time without replaying the entire retained history on indexed files. General scans and uncovered history can still require full recovery.
+- Spread WAL packing across commits and reclaim obsolete checkpoint pages while preserving retained versions. Default unlimited retention still grows with history. Atomic replacement uses a temporary sibling on supported clone filesystems.
+- Improve JOIN MATCH filtering and destination lookup while respecting transaction-local changes.
+
+In fresh-process PCF runs with 1.5 GiB of input per workload, median open was 6.99 ms for mixed writes and 5.57 ms for overwrites. Two of 18,432 opens exceeded 100 ms. Neither workload required a full rewrite. See [storage and retention details](docs/architecture/overview.md#single-file-retention-and-wal-compaction).
+
 ## 1.6.53 - 2026-12-18
 
 ### Vector storage and batch writes ([#53](https://github.com/xDarkicex/libravdb/pull/53))
