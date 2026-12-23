@@ -16,6 +16,7 @@ func (d *demandView) consolidate(r *pagedRun) error {
 	}
 	r.Start, r.Base = d.end(), d.LSN
 	prevRoot := dirs[0]
+	r.alloc.sealedEnd = d.seal.End
 	r.alloc.free = slices.Clone(prevRoot.Free)
 	if prevRoot.pin != nil {
 		r.alloc.retire(prevRoot.End, prevRoot.End+32, extent{Size: prevRoot.rootSize})

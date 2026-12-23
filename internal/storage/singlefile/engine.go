@@ -172,6 +172,7 @@ func init() {
 }
 
 type fileHeader struct {
+	Seal              baseSeal
 	Magic             [8]byte
 	FormatVersion     uint16
 	PageSize          uint16
@@ -435,6 +436,7 @@ type indexBlockEntry struct {
 
 // Engine is the single-file storage engine.
 type Engine struct {
+	seal              baseSeal
 	pagedBaseEnd      int64 // survives temporal reads that materialize a paged handle
 	demand            *demandView
 	paged             atomic.Bool
@@ -1066,6 +1068,16 @@ func (e *Engine) openExisting() error {
 func (e *Engine) openExistingWithHeader(header *fileHeader) error {
 	e.status.Store(int32(storage.StatusStarting))
 	e.fileID = header.FileID
+	e.seal = header.Seal
+	if e.seal.End > 0 {
+		info, err := e.file.Stat()
+		if err != nil {
+			return err
+		}
+		if info.Size() < e.seal.End {
+			return fmt.Errorf("%w: truncated incremental base", ErrPageCorrupt)
+		}
+	}
 
 	chosen, err := e.selectRecoveryCandidate()
 	if err != nil {
@@ -1088,7 +1100,7 @@ func (e *Engine) openExistingWithHeader(header *fileHeader) error {
 	}
 	e.commitCatalog = append([]commitEntry(nil), e.state.CommitCatalog...)
 	e.normalizeCommitCatalogLocked()
-	e.oldestRetainedLSN = e.state.OldestRetainedLSN
+	e.oldestRetainedLSN = max(e.state.OldestRetainedLSN, header.Seal.Floor)
 
 	// A pre-catalog writer could relocate the legacy chunk tail more than
 	// once. In that failure mode page 3 contains a repeated stale prefix and
@@ -1758,6 +1770,9 @@ func encodeHeader(header *fileHeader, buf []byte) []byte {
 	binary.LittleEndian.PutUint64(buf[88:96], header.WALTailPage)
 	checksum := crc32.Checksum(buf[:96], castagnoli)
 	binary.LittleEndian.PutUint32(buf[96:100], checksum)
+	if header.FormatVersion == sealedVersion {
+		header.Seal.encode(buf)
+	}
 	return buf
 }
 
@@ -1808,8 +1823,8 @@ func (e *Engine) readHeaderAllowLegacy() (*fileHeader, error) {
 		return nil, fmt.Errorf("invalid database file magic")
 	}
 	version := binary.LittleEndian.Uint16(buf[8:10])
-	if version != formatVersion && (version != packedHeaderVersion || string(buf[:8]) != fileMagic) && (version != 1 || string(buf[:8]) != legacyFileMagic) {
-		return nil, fmt.Errorf("unsupported database format version %d (reader supports %d and %d)", version, formatVersion, packedHeaderVersion)
+	if version != formatVersion && ((version != packedHeaderVersion && version != sealedVersion) || string(buf[:8]) != fileMagic) && (version != 1 || string(buf[:8]) != legacyFileMagic) {
+		return nil, fmt.Errorf("unsupported database format version %d (reader supports %d through %d)", version, formatVersion, sealedVersion)
 	}
 	header := &fileHeader{}
 	copy(header.Magic[:], buf[:8])
@@ -1819,7 +1834,12 @@ func (e *Engine) readHeaderAllowLegacy() (*fileHeader, error) {
 	header.FileID = binary.LittleEndian.Uint64(buf[16:24])
 	header.CreatedUnixNano = binary.LittleEndian.Uint64(buf[24:32])
 
-	if version == formatVersion || version == packedHeaderVersion {
+	if version == sealedVersion {
+		if !header.Seal.decode(buf) {
+			return nil, ErrPageCorrupt
+		}
+	}
+	if version >= formatVersion {
 		// V2 header: 96-byte data with Creator field, checksum at 96:100.
 		expected := crc32.Checksum(buf[:96], castagnoli)
 		if got := binary.LittleEndian.Uint32(buf[96:100]); got != expected {

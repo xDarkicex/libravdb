@@ -129,6 +129,12 @@ func encodeRoot(r *pagedRun, data *bytes.Buffer) ([]byte, error) {
 }
 
 func (d *demandView) publishHint(f *os.File, off int64) error {
+	h := d.hint(off)
+	_, err := f.WriteAt(h[:], hintOffset)
+	return err
+}
+
+func (d *demandView) hint(off int64) [40]byte {
 	var h [40]byte
 	copy(h[:], directoryMagic)
 	binary.LittleEndian.PutUint64(h[8:], uint64(d.end()))
@@ -136,14 +142,22 @@ func (d *demandView) publishHint(f *os.File, off int64) error {
 	binary.LittleEndian.PutUint64(h[24:], uint64(off))
 	binary.LittleEndian.PutUint32(h[32:], d.meta.IndexChecksum)
 	binary.LittleEndian.PutUint32(h[36:], crc32.Checksum(h[:36], castagnoli))
-	_, err := f.WriteAt(h[:], hintOffset)
-	return err
+	return h
 }
 
 func (d *demandView) readDirectories(f *os.File, size int64) {
 	var h [40]byte
+	if _, err := f.ReadAt(h[:], hintOffset); err == nil {
+		d.readHint(f, size, h)
+	}
+	if len(d.directories) == 0 && d.seal.Base == d.LSN && d.seal.Offset > 0 {
+		d.readHint(f, size, d.hint(d.seal.Offset))
+	}
+}
+
+func (d *demandView) readHint(f *os.File, size int64, h [40]byte) {
 	le := binary.LittleEndian
-	if _, err := f.ReadAt(h[:], hintOffset); err != nil || (string(h[:8]) != directoryMagic && string(h[:8]) != legacyDirectoryMagic && string(h[:8]) != sharedDirectoryMagic) || le.Uint32(h[36:]) != crc32.Checksum(h[:36], castagnoli) || le.Uint64(h[8:]) != uint64(d.end()) || le.Uint64(h[16:]) != d.LSN || le.Uint32(h[32:]) != d.meta.IndexChecksum {
+	if (string(h[:8]) != directoryMagic && string(h[:8]) != legacyDirectoryMagic && string(h[:8]) != sharedDirectoryMagic) || le.Uint32(h[36:]) != crc32.Checksum(h[:36], castagnoli) || le.Uint64(h[8:]) != uint64(d.end()) || le.Uint64(h[16:]) != d.LSN || le.Uint32(h[32:]) != d.meta.IndexChecksum {
 		return
 	}
 	pinned := string(h[:8]) == directoryMagic
@@ -226,7 +240,7 @@ func (d *demandView) readDirectories(f *os.File, size int64) {
 				return
 			}
 		}
-		if total != uint64(end-start) || !r.validFree(d.end(), off) {
+		if total != uint64(end-start) || !r.validFree(max(d.end(), d.seal.End), off) {
 			return
 		}
 		r.origin = d.end()

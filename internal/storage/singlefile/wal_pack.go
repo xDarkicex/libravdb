@@ -70,6 +70,16 @@ func packWAL(raw []byte) ([]byte, bool, error) {
 		buf.Reset()
 		buf.WriteByte(packedPut)
 		buf.Write(le.AppendUint32(nil, uint32(len(body))))
+		// A non-final DEFLATE stored block lets the base builder read
+		// the row identity without inflating the entire value. This remains
+		// a normal raw DEFLATE stream for v3 readers.
+		rest := body
+		if _, id := plainIdentity(body); len(id) > 0 && len(id) <= 512 {
+			n := uint16(len(id))
+			buf.Write([]byte{0, byte(n), byte(n >> 8), byte(^n), byte(^n >> 8)})
+			buf.Write(id)
+			rest = body[len(id):]
+		}
 		if z == nil {
 			var err error
 			z, err = flate.NewWriter(&buf, flate.BestSpeed)
@@ -79,7 +89,7 @@ func packWAL(raw []byte) ([]byte, bool, error) {
 		} else {
 			z.Reset(&buf)
 		}
-		if _, err := z.Write(body); err != nil {
+		if _, err := z.Write(rest); err != nil {
 			return nil, false, err
 		}
 		if err := z.Close(); err != nil {
@@ -144,7 +154,7 @@ func (r *runDirectory) relocate(end int64) ([]byte, error) {
 // original usable. Failure after publication must fence further writes.
 func (e *Engine) packTailLocked(d *demandView) error {
 	size := e.walAppliedOffset
-	view := &demandView{meta: d.meta, demandRoot: d.demandRoot}
+	view := &demandView{seal: d.seal, meta: d.meta, demandRoot: d.demandRoot}
 	view.readDirectories(e.file, size)
 	if len(view.directories) != 1 || view.replayStart != size {
 		return nil
@@ -153,7 +163,7 @@ func (e *Engine) packTailLocked(d *demandView) error {
 	defer root.pin.Close()
 	// The clone already contains earlier packed transactions. Leave that
 	// prefix intact so work depends on new WAL and live checkpoint pages.
-	start := max(d.end(), root.PackedThrough)
+	start := max(d.end(), root.PackedThrough, d.seal.End)
 	if start > root.End || size-start > 64<<20 {
 		return nil
 	}
@@ -197,7 +207,7 @@ func (e *Engine) packTailLocked(d *demandView) error {
 		if err != nil {
 			return err
 		}
-		h.FormatVersion = packedHeaderVersion
+		h.FormatVersion = max(h.FormatVersion, packedHeaderVersion)
 		if err = writeFixedPage(tmp, 0, encodeHeader(h, make([]byte, pageSize))); err != nil {
 			return err
 		}

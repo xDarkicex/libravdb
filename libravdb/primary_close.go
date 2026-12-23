@@ -1,6 +1,7 @@
 package libravdb
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/xDarkicex/libravdb/internal/index"
@@ -36,6 +37,16 @@ func (db *Database) prepareStorageClose() func() error {
 		return db.storage.Close
 	}
 	lsn, dirty := engine.CloseFrontier()
+	if d := db.config.Temporal.RetainDuration; d > 0 && db.activeSnaps.mu.TryLock() {
+		replaced, err := engine.TryReplaceBase(d, db.activeSnaps.minLSN)
+		db.activeSnaps.mu.Unlock()
+		if err != nil {
+			return func() error { return errors.Join(err, engine.Close()) }
+		}
+		if replaced {
+			return engine.Close
+		}
+	}
 	if !dirty {
 		return engine.Close
 	}

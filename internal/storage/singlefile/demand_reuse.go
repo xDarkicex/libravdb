@@ -17,14 +17,15 @@ type reuseWrite struct {
 	data []byte
 }
 type runAllocator struct {
-	f       *os.File
-	free    []freeSlot
-	retired []freeSlot
-	writes  []reuseWrite
+	sealedEnd int64
+	f         *os.File
+	free      []freeSlot
+	retired   []freeSlot
+	writes    []reuseWrite
 }
 
 func (a *runAllocator) retire(owner, base int64, s extent) {
-	if owner != 0 && s.Size >= 64 {
+	if owner >= a.sealedEnd && owner != 0 && s.Size >= 64 {
 		a.retired = append(a.retired, freeSlot{owner, base + int64(s.Off), s.Size})
 	}
 }

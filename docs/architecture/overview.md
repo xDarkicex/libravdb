@@ -73,12 +73,28 @@ writer truncates that copy, syncs it, replaces the database atomically and
 syncs the parent directory. Existing readers keep their original mappings.
 The database needs no persistent sidecar. Without clone support, or when
 the section to rewrite exceeds 64 MiB, the writer skips this optimization.
+
 ### Automatic reclamation on close
 
 A synchronous writer opened from a paged checkpoint measures the entire
 tail after the base image, including compressed WAL and incremental
-directories. At 64 MiB or more, an ordinary data-writing close freezes
-primary indexes and rewrites the retained snapshot under the writer lock.
+directories. Starting at 32 MiB, the first single-transaction reopen
+after packing can promote the consolidated directory to a durable base.
+The writer tries again at 64 MiB. This requires positive retention,
+clone support, a pinned directory with at most 2 MiB of trailing writes,
+and a reduction of at least 25% in the measured tail.
+
+The replacement shares the immutable snapshot and indexes via the
+filesystem clone. It copies the live pages and uncheckpointed suffix.
+The recovery stream keeps transaction order, changefeed identities,
+graph operations and the row visible at the retention floor. Superseded
+puts retain their identity and version transition with empty payloads.
+A checksummed header stores the retention floor and directory location.
+Newer checkpoints cannot recycle this directory. Losing the current
+hint falls back to the durable base and a longer replay.
+
+At 64 MiB or more, if incremental replacement cannot proceed, the writer
+freezes primary indexes and rewrites the retained snapshot under lock.
 The threshold applies across process restarts. A single transaction or
 a long-running handle can exceed it before close. Read-only activity
 does not trigger the rewrite. Catalog and community changes use the
@@ -95,7 +111,7 @@ WAL needed to reconstruct other topology and history remains in the
 base. Changefeed entries and retired node identities survive.
 
 Budget for a temporary sibling large enough for the replacement, and
-for synchronous close latency proportional to database size. The writer
+for full fallback latency proportional to database size. The writer
 syncs the new file, atomically replaces the old generation and syncs the
 parent directory. Check close errors. The existing 2 GiB snapshot chunk
 limit still applies. Live data, retained history, graph operations and
@@ -104,4 +120,5 @@ Use `Vacuum` to request a full rewrite explicitly.
 
 **Compatibility.** Before upgrading writers, upgrade all readers that
 share a database. A packed WAL can upgrade the file header to version 3.
-Older readers reject that header. Retain a pre-upgrade backup for rollback.
+Incremental base replacement upgrades the header to version 4.
+Older readers reject these headers. Retain a pre-upgrade backup for rollback.

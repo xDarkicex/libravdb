@@ -4,9 +4,12 @@ package libravdb
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"math/rand"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -635,5 +638,117 @@ func TestPagedReclaimRejectsShortReplay(t *testing.T) {
 	}
 	if !os.SameFile(before, after) {
 		t.Fatal("published incomplete checkpoint")
+	}
+}
+
+func TestPagedSealedBaseRecovery(t *testing.T) {
+	if testing.Short() {
+		t.Skip("crosses the incremental checkpoint threshold")
+	}
+	db, c := pagedDocuments(t, true)
+	path := db.config.StoragePath
+	ctx := context.Background()
+	b := make([]byte, 220<<10)
+	rng := rand.New(rand.NewSource(55))
+	var commits []uint64
+	for i := range 65 {
+		if _, err := rng.Read(b); err != nil {
+			t.Fatal(err)
+		}
+		text := string(b)
+		if err := c.Update(ctx, "a", nil, map[string]any{"kind": fmt.Sprint(i), "document_id": "page1", "a": text, "b": text, "c": text, "d": text, "e": text}); err != nil {
+			t.Fatal(err)
+		}
+		lsn, err := db.LatestCommitLSN(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		commits = append(commits, lsn)
+		db.config.Temporal.RetainDuration = time.Nanosecond
+		if err = db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		db, c = openIndexedDocuments(t, path)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var h [136]byte
+	if _, err = f.Read(h[:]); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	le := binary.LittleEndian
+	if le.Uint16(h[8:]) == 2 {
+		// Filesystems without clone support never publish a packed WAL.
+		// The 64 MiB full replacement must still have advanced retention.
+		fallback, live := openIndexedDocuments(t, path)
+		if _, err := fallback.SnapshotAtLSN(ctx, commits[0]); !errors.Is(err, ErrRetentionExpired) {
+			t.Fatalf("full checkpoint failed to prune: %v", err)
+		}
+		if got, err := live.Get(ctx, "a"); err != nil || got.Metadata["kind"] != "64" {
+			t.Fatal("lost latest row after fallback", err)
+		}
+		return
+	}
+	if le.Uint16(h[8:]) != 4 {
+		t.Fatal("missing incremental base")
+	}
+	floor := le.Uint64(h[108:])
+	root := int64(le.Uint64(h[116:]))
+	idx := slices.Index(commits, floor)
+	if idx < 1 || idx >= len(commits)-1 {
+		t.Fatalf("bad retention boundary %d", floor)
+	}
+	for _, damage := range []string{"hint", "directory", "seal"} {
+		t.Run(damage, func(t *testing.T) {
+			copyPath := t.TempDir() + "/db"
+			copyFile(t, path, copyPath)
+			f, err := os.OpenFile(copyPath, os.O_RDWR, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = f.WriteAt(make([]byte, 40), 512); err != nil {
+				t.Fatal(err)
+			}
+			if damage == "directory" {
+				if _, err = f.WriteAt(make([]byte, 8), root+16); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if damage == "seal" {
+				if _, err = f.WriteAt([]byte{h[108] ^ 1}, 108); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err = f.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if damage == "seal" {
+				if corrupt, err := Open(WithStoragePath(copyPath)); err == nil {
+					corrupt.Close()
+					t.Fatal("opened damaged retention floor")
+				}
+				return
+			}
+			reopened, live := openIndexedDocuments(t, copyPath)
+			if got, err := live.Get(ctx, "a"); err != nil || got.Metadata["kind"] != "64" {
+				t.Fatal("lost latest value", err)
+			}
+			eng := reopened.storage.(*singlefile.Engine)
+			if _, err := eng.GetRecordAtLSN("entities", "a", commits[idx-1]); !errors.Is(err, ErrRetentionExpired) {
+				t.Fatal("lost retention boundary", err)
+			}
+			for i := idx; i < len(commits); i++ {
+				got, err := eng.GetRecordAtLSN("entities", "a", commits[i])
+				if err != nil || got == nil || got.Metadata["kind"] != fmt.Sprint(i) {
+					t.Fatal("lost version", i, err)
+				}
+			}
+		})
 	}
 }

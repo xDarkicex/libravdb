@@ -18,6 +18,7 @@ import (
 )
 
 type demandView struct {
+	seal               baseSeal
 	initialGraphFrames int
 	packDue            bool
 	deletedOrdinals    map[string]map[uint32]struct{}
@@ -110,7 +111,7 @@ func (e *Engine) openDemand(m *metaPage) *persistedState {
 	if crc32.Checksum(root, castagnoli) != binary.LittleEndian.Uint32(footer[4:]) {
 		return nil
 	}
-	d := &demandView{meta: *m, index: idx, names: make(map[uint64]string)}
+	d := &demandView{seal: e.seal, meta: *m, index: idx, names: make(map[uint64]string)}
 	if gob.NewDecoder(bytes.NewReader(root)).Decode(&d.demandRoot) != nil ||
 		d.LSN != m.LastAppliedLSN || sh.Checksum != d.SnapshotCRC ||
 		d.GraphBytes > uint64(stat.Size())-end || !d.acceptTail(e.file, stat.Size()) {
@@ -434,7 +435,7 @@ func (e *Engine) materializeLocked() error {
 		c.secondary = old.secondary
 	}
 	// Build privately so a failed allocation cannot expose half a directory.
-	scratch := Engine{state: s, file: e.file, reverseDirectoryLimit: e.reverseDirectoryLimit, commitCatalog: append([]commitEntry(nil), s.CommitCatalog...)}
+	scratch := Engine{oldestRetainedLSN: e.oldestRetainedLSN, state: s, file: e.file, reverseDirectoryLimit: e.reverseDirectoryLimit, commitCatalog: append([]commitEntry(nil), s.CommitCatalog...)}
 	if e.walAppliedOffset > d.end() {
 		if err := scratch.replayWALRange(d.LSN, d.end(), e.walAppliedOffset); err != nil {
 			freeStateVectorSlabs(s)
