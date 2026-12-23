@@ -46,45 +46,38 @@ func encodeStateBinary(state *persistedState) ([]byte, error) {
 }
 
 func encodeStateSized(state *persistedState, size int) ([]byte, error) {
+	return encodeIndexedSized(state, size, nil)
+}
+
+func encodeIndexedSized(state *persistedState, size int, offsets map[uint64]int) ([]byte, error) {
 	enc := util.AcquireBinaryEncoder(size)
 	defer util.ReleaseBinaryEncoder(enc)
-	return encodeStateInto(state, enc)
+	return encodeIndexedState(state, enc, offsets)
 }
 
 func encodeStateInto(state *persistedState, enc *util.BinaryEncoder) ([]byte, error) {
-	enc.AppendByte(snapshotCodecVersion)
-	enc.WriteUint64(state.NextCollectionID)
-	enc.WriteUint64(state.NextGraphNodeID)
-	enc.WriteUint32(uint32(len(state.TombstonedGraphNodeIDs)))
-	for _, id := range state.TombstonedGraphNodeIDs {
-		enc.WriteUint64(id)
+	return encodeIndexedState(state, enc, nil)
+}
+
+func encodeIndexedState(state *persistedState, enc *util.BinaryEncoder, offsets map[uint64]int) ([]byte, error) {
+	if usePageCodec(state) {
+		return encodePagedState(state, enc, offsets)
 	}
-	if uint64(len(state.CommitCatalog)) > uint64(^uint32(0)) {
-		return nil, fmt.Errorf("commit catalog too large: %d", len(state.CommitCatalog))
-	}
-	enc.WriteUint32(uint32(len(state.CommitCatalog)))
-	for _, entry := range state.CommitCatalog {
-		enc.WriteUint64(entry.LSN)
-		enc.WriteUint64(uint64(entry.Timestamp))
-	}
-	enc.WriteUint64(state.OldestRetainedLSN)
-	if uint64(len(state.EdgeKinds)) > uint64(^uint32(0)) {
-		return nil, fmt.Errorf("edge kind registry too large: %d", len(state.EdgeKinds))
-	}
-	edgeKindNames := make([]string, 0, len(state.EdgeKinds))
-	for name := range state.EdgeKinds {
-		edgeKindNames = append(edgeKindNames, name)
-	}
-	sort.Strings(edgeKindNames)
-	enc.WriteUint32(uint32(len(edgeKindNames)))
-	for _, name := range edgeKindNames {
-		enc.WriteString(name)
-		enc.AppendByte(state.EdgeKinds[name])
-		if state.UndirectedEdgeKinds[name] {
-			enc.AppendByte(1)
-		} else {
-			enc.AppendByte(0)
+	return encodeDirectory(state, enc, nil)
+}
+
+func usePageCodec(state *persistedState) bool {
+	for _, c := range state.Collections {
+		if len(c.Records) >= 4096 {
+			return true
 		}
+	}
+	return false
+}
+
+func encodeDirectory(state *persistedState, enc *util.BinaryEncoder, pages *pageWriter) ([]byte, error) {
+	if err := writeDirectoryHeader(state, enc); err != nil {
+		return nil, err
 	}
 	names := make([]string, 0, len(state.Collections))
 	for name := range state.Collections {
@@ -95,7 +88,7 @@ func encodeStateInto(state *persistedState, enc *util.BinaryEncoder) ([]byte, er
 	for _, name := range names {
 		collection := state.Collections[name]
 		enc.WriteString(name)
-		if err := writeCollection(enc, collection); err != nil {
+		if err := writeCollection(enc, collection, pages); err != nil {
 			return nil, err
 		}
 	}
@@ -111,135 +104,209 @@ func encodeStateInto(state *persistedState, enc *util.BinaryEncoder) ([]byte, er
 	return enc.DetachBytes(), nil
 }
 
-func decodeStateBinary(data []byte) (*persistedState, error) {
+func decodeStateBinary(data []byte) (*persistedState, error) { return decodeSnapshot(data, false) }
+
+func decodeSnapshot(data []byte, lazy bool) (*persistedState, error) {
+	return decodeRegion(data, lazy, nil)
+}
+
+func decodeRegion(data []byte, lazy bool, region *pageRegion) (*persistedState, error) {
+	if len(data) > 0 && data[0] == pageCodec {
+		root, pages, err := splitPages(data, region)
+		if err != nil {
+			return nil, err
+		}
+		return decodePageDirectory(root, pages, lazy)
+	}
+	return decodeDirectory(data, lazy, nil)
+}
+
+func decodeDirectory(data []byte, lazy bool, pages *pageReader) (*persistedState, error) {
 	dec := &util.BinaryDecoder{Data: data}
-	version, err := dec.ReadByte()
+	version, err := directoryVersion(dec, pages)
 	if err != nil {
 		return nil, err
+	}
+	state := new(persistedState)
+	for _, read := range []func(*util.BinaryDecoder, byte, *persistedState) error{readDirectoryIDs, readTombstones, readCommitCatalog, readSnapshotKinds} {
+		if err := read(dec, version, state); err != nil {
+			return nil, err
+		}
+	}
+	if err := readDirectoryCollections(dec, version, state, lazy, pages); err != nil {
+		return nil, err
+	}
+	if err := readDirectoryTail(dec, version, state, lazy, pages); err != nil {
+		return nil, err
+	}
+	return state, nil
+}
+
+func directoryVersion(dec *util.BinaryDecoder, pages *pageReader) (byte, error) {
+	version := snapshotCodecVersion
+	var err error
+	if pages == nil {
+		version, err = dec.ReadByte()
+	}
+	if err != nil {
+		return 0, err
 	}
 	if version < 1 || version > snapshotCodecVersion {
-		return nil, fmt.Errorf("unsupported snapshot codec version %d (max %d)", version, snapshotCodecVersion)
+		return 0, fmt.Errorf("unsupported snapshot codec version %d (max %d)", version, snapshotCodecVersion)
 	}
+	return version, nil
+}
+
+func readDirectoryIDs(dec *util.BinaryDecoder, version byte, state *persistedState) error {
 	nextCollectionID, err := dec.ReadUint64()
 	if err != nil {
-		return nil, err
+		return err
 	}
 	// NextGraphNodeID: present in v3+, absent in v1/v2 (legacy).
 	nextGraphNodeID := uint64(1)
 	if version >= 3 {
 		nextGraphNodeID, err = dec.ReadUint64()
 		if err != nil {
-			return nil, err
+			return err
 		}
 	}
+	state.NextCollectionID, state.NextGraphNodeID = nextCollectionID, nextGraphNodeID
+	return nil
+}
+
+func readTombstones(dec *util.BinaryDecoder, version byte, state *persistedState) error {
 	var tombstonedGraphNodeIDs []uint64
 	if version >= 5 {
 		count, err := dec.ReadUint32()
 		if err != nil {
-			return nil, err
+			return err
+		}
+		if uint64(count)*8 > uint64(len(dec.Data)-dec.Off) {
+			return fmt.Errorf("invalid tombstone count")
 		}
 		tombstonedGraphNodeIDs = make([]uint64, count)
 		for i := range tombstonedGraphNodeIDs {
 			tombstonedGraphNodeIDs[i], err = dec.ReadUint64()
 			if err != nil {
-				return nil, err
+				return err
 			}
 		}
 	}
-	var commitCatalog []commitEntry
-	var oldestRetainedLSN uint64
-	var edgeKinds map[string]uint8
-	var stateUndirectedEdgeKinds map[string]bool
+	state.TombstonedGraphNodeIDs = tombstonedGraphNodeIDs
+	return nil
+}
+
+func readCommitCatalog(dec *util.BinaryDecoder, version byte, state *persistedState) error {
 	if version >= 6 {
 		count, err := dec.ReadUint32()
 		if err != nil {
-			return nil, err
+			return err
 		}
-		commitCatalog = make([]commitEntry, count)
-		for i := range commitCatalog {
-			commitCatalog[i].LSN, err = dec.ReadUint64()
+		if uint64(count)*16 > uint64(len(dec.Data)-dec.Off) {
+			return fmt.Errorf("invalid commit count")
+		}
+		state.CommitCatalog = make([]commitEntry, count)
+		for i := range state.CommitCatalog {
+			state.CommitCatalog[i].LSN, err = dec.ReadUint64()
 			if err != nil {
-				return nil, err
+				return err
 			}
 			ts, readErr := dec.ReadUint64()
 			if readErr != nil {
-				return nil, readErr
+				return readErr
 			}
-			commitCatalog[i].Timestamp = int64(ts)
+			state.CommitCatalog[i].Timestamp = int64(ts)
 		}
-		oldestRetainedLSN, err = dec.ReadUint64()
+		state.OldestRetainedLSN, err = dec.ReadUint64()
 		if err != nil {
-			return nil, err
+			return err
 		}
 	}
+	return nil
+}
+
+func readSnapshotKinds(dec *util.BinaryDecoder, version byte, state *persistedState) error {
 	if version >= 7 {
 		count, err := dec.ReadUint32()
 		if err != nil {
-			return nil, err
+			return err
+		}
+		if uint64(count)*5 > uint64(len(dec.Data)-dec.Off) {
+			return fmt.Errorf("invalid edge kind count")
 		}
 		if count > 0 {
-			edgeKinds = make(map[string]uint8, count)
+			state.EdgeKinds = make(map[string]uint8, count)
 		}
 		for i := uint32(0); i < count; i++ {
 			name, err := dec.ReadString()
 			if err != nil {
-				return nil, err
+				return err
 			}
 			kind, err := dec.ReadByte()
 			if err != nil {
-				return nil, err
+				return err
 			}
-			edgeKinds[name] = kind
-			if version >= 8 {
-				undirected, err := dec.ReadByte()
-				if err != nil {
-					return nil, err
-				}
-				if undirected != 0 {
-					if stateUndirectedEdgeKinds == nil {
-						stateUndirectedEdgeKinds = make(map[string]bool, count)
-					}
-					stateUndirectedEdgeKinds[name] = true
-				}
+			state.EdgeKinds[name] = kind
+			if err := readDirection(dec, version, state, name); err != nil {
+				return err
 			}
 		}
 	}
+	return nil
+}
+
+func readDirection(dec *util.BinaryDecoder, version byte, state *persistedState, name string) error {
+	if version < 8 {
+		return nil
+	}
+	flag, err := dec.ReadByte()
+	if err == nil && flag != 0 {
+		if state.UndirectedEdgeKinds == nil {
+			state.UndirectedEdgeKinds = make(map[string]bool)
+		}
+		state.UndirectedEdgeKinds[name] = true
+	}
+	return err
+}
+
+func readDirectoryCollections(dec *util.BinaryDecoder, version byte, state *persistedState, lazy bool, pages *pageReader) error {
 	count, err := dec.ReadUint32()
 	if err != nil {
-		return nil, err
+		return err
 	}
-	state := &persistedState{
-		NextCollectionID:       nextCollectionID,
-		NextGraphNodeID:        nextGraphNodeID,
-		TombstonedGraphNodeIDs: tombstonedGraphNodeIDs,
-		CommitCatalog:          commitCatalog,
-		OldestRetainedLSN:      oldestRetainedLSN,
-		EdgeKinds:              edgeKinds,
-		UndirectedEdgeKinds:    stateUndirectedEdgeKinds,
-		Collections:            make(map[string]*persistedCollection, count),
+	if uint64(count)*4 > uint64(len(dec.Data)-dec.Off) {
+		return fmt.Errorf("invalid collection count")
 	}
+	state.Collections = make(map[string]*persistedCollection, count)
 	for i := uint32(0); i < count; i++ {
 		name, err := dec.ReadString()
 		if err != nil {
-			return nil, err
+			return err
 		}
-		collection, err := readCollection(dec, version)
+		collection, err := readCollection(dec, version, lazy, pages)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		state.Collections[name] = collection
 	}
+	return nil
+}
+
+func readDirectoryTail(dec *util.BinaryDecoder, version byte, state *persistedState, lazy bool, pages *pageReader) error {
 	if version >= 9 {
-		if err := decodeChanges(state, dec); err != nil {
-			return nil, err
+		if !lazy {
+			pages = nil
 		}
-		if dec.Off < len(data) {
+		if err := decodePageChanges(state, dec, pages); err != nil {
+			return err
+		}
+		if dec.Off < len(dec.Data) {
 			if err := readSnapshotSQLCatalog(state, dec); err != nil {
-				return nil, err
+				return err
 			}
 		}
 	}
-	return state, nil
+	return nil
 }
 
 func readSnapshotSQLCatalog(state *persistedState, dec *util.BinaryDecoder) error {
@@ -500,6 +567,7 @@ func encodeGraphVertexLabelPayload(p graphVertexLabelPayload) encodedPayload {
 	}
 	return detachPayload(enc)
 }
+
 func decodeGraphVertexLabelPayload(data []byte) (graphVertexLabelPayload, error) {
 	dec := &util.BinaryDecoder{Data: data}
 	if err := dec.ExpectVersion(); err != nil {
@@ -883,7 +951,7 @@ func decodeCollectionDeclarations(data []byte) (map[string]uint8, []string, []st
 	return schema, indexed, sqlIndexes, sqlIndexedFields, nil
 }
 
-func writeCollection(enc *util.BinaryEncoder, collection *persistedCollection) error {
+func writeCollection(enc *util.BinaryEncoder, collection *persistedCollection, pages *pageWriter) error {
 	enc.WriteUint64(collection.ID)
 	if err := writeCollectionConfig(enc, collection.Config); err != nil {
 		return err
@@ -908,11 +976,17 @@ func writeCollection(enc *util.BinaryEncoder, collection *persistedCollection) e
 		enc.WriteBool(record.Deleted)
 		enc.WriteUint32(record.Ordinal)
 		enc.WriteUint64(record.GraphNodeID)
-		enc.WriteVector(record.Vector)
-		if err := enc.WriteMetadata(record.Metadata); err != nil {
+		if err := pages.write(enc, record); err != nil {
 			return err
 		}
 	}
+	if pages != nil && pages.historyOffsets != nil {
+		pages.historyOffsets[collection.ID] = len(enc.Buf)
+	}
+	return writeSnapshotHistory(enc, collection)
+}
+
+func writeSnapshotHistory(enc *util.BinaryEncoder, collection *persistedCollection) error {
 	// Historical versions (snapshot codec v4+).
 	numHistorical := uint32(len(collection.HistoricalVersions))
 	enc.WriteUint32(numHistorical)
@@ -950,7 +1024,10 @@ func estimateStateSize(state *persistedState) int {
 	size := 1 + 8 + 8 + 4 + len(state.TombstonedGraphNodeIDs)*8 + 4 + len(state.CommitCatalog)*16 + 8 // version + IDs + tombstones + catalog + collection count
 	// Long record IDs and retained versions otherwise force repeated
 	// growth and copying of the entire snapshot buffer during commit.
-	size += 12 + len(state.ChangeCommits)*32 + state.ChangeRows.count()*18
+	size += 12 + len(state.ChangeCommits)*32 + (state.ChangeRows.count()-state.ChangeRows.prefixCount())*18
+	if p := state.ChangeRows.frozen; p != nil {
+		size += len(p.data) - 32*p.commits
+	}
 	for j, b := range state.ChangeRows.blocks {
 		if p := b.puts; p != nil {
 			size += len(p.ids) + changeBlockRows*len(p.collection)
@@ -1012,8 +1089,8 @@ func estimateCollectionSize(collection *persistedCollection) int {
 	for id, record := range collection.Records {
 		size += 4 + len(id)
 		size += 8 + 8 + 8 + 1 + 4 + 8 // version, createdLSN, updatedLSN, deleted, ordinal, graphNodeID
-		size += 4 + len(record.Vector)*4
-		size += util.EstimateMetadataSize(record.Metadata)
+		// Allow for the address, slot length and amortized page checksum.
+		size += record.encodedSize() + 9
 	}
 	size += 4
 	for id, versions := range collection.HistoricalVersions {
@@ -1224,7 +1301,23 @@ func graphConfigField(namespace string) []byte {
 	return field
 }
 
-func readCollection(dec *util.BinaryDecoder, snapshotVersion byte) (*persistedCollection, error) {
+func readCollection(dec *util.BinaryDecoder, snapshotVersion byte, lazy bool, pages *pageReader) (*persistedCollection, error) {
+	collection, err := readCollectionHeader(dec)
+	if err != nil {
+		return nil, err
+	}
+	if err := readLiveRows(dec, snapshotVersion, lazy, pages, collection); err != nil {
+		return nil, err
+	}
+	if snapshotVersion >= 4 {
+		if err := readSnapshotHistory(dec, collection); err != nil {
+			return nil, err
+		}
+	}
+	return collection, nil
+}
+
+func readCollectionHeader(dec *util.BinaryDecoder) (*persistedCollection, error) {
 	id, err := dec.ReadUint64()
 	if err != nil {
 		return nil, err
@@ -1253,44 +1346,114 @@ func readCollection(dec *util.BinaryDecoder, snapshotVersion byte) (*persistedCo
 	if err != nil {
 		return nil, err
 	}
+	collection := &persistedCollection{
+
+		ID:          id,
+		Config:      config,
+		CreatedLSN:  createdLSN,
+		UpdatedLSN:  updatedLSN,
+		Deleted:     deleted,
+		LiveCount:   liveCount,
+		NextOrdinal: nextOrdinal,
+	}
+
+	return collection, nil
+}
+
+func readLiveRows(dec *util.BinaryDecoder, snapshotVersion byte, lazy bool, pages *pageReader, collection *persistedCollection) error {
 	recordCount, err := dec.ReadUint32()
 	if err != nil {
-		return nil, err
+		return err
 	}
+	if uint64(recordCount)*29 > uint64(len(dec.Data)-dec.Off) {
+		return fmt.Errorf("invalid snapshot record count")
+	}
+	var slab []recordValue
 	records := make(map[string]*recordValue, recordCount)
-	var labels labelCache
+	collection.Records = records
+	collection.ordinalToID = make([]string, min(recordCount, collection.NextOrdinal))
 	for i := uint32(0); i < recordCount; i++ {
 		recordID, err := dec.ReadString()
 		if err != nil {
-			return nil, err
+			return err
 		}
-		version, err := dec.ReadUint64()
+		if len(slab) == 0 {
+			slab = make([]recordValue, min(512, recordCount-i))
+		}
+		row := &slab[0]
+		slab = slab[1:]
+		if err := readRowHeader(dec, snapshotVersion, row); err != nil {
+			return err
+		}
+		if err := pages.load(row, dec, &collection.labels, lazy); err != nil {
+			return err
+		}
+		publishDirectoryRow(collection, recordID, row)
+	}
+	return nil
+}
+
+func readRowHeader(dec *util.BinaryDecoder, snapshotVersion byte, row *recordValue) error {
+	if len(dec.Data)-dec.Off < 29 {
+		return fmt.Errorf("short record header")
+	}
+	row.Version, _ = dec.ReadUint64()
+	row.CreatedLSN, _ = dec.ReadUint64()
+	row.UpdatedLSN, _ = dec.ReadUint64()
+	row.Deleted, _ = dec.ReadBool()
+	row.Ordinal, _ = dec.ReadUint32()
+	if snapshotVersion >= 3 {
+		id, err := dec.ReadUint64()
+		row.GraphNodeID = id
+		return err
+	}
+	return nil
+}
+
+func readSnapshotHistory(dec *util.BinaryDecoder, collection *persistedCollection) error {
+	n, err := dec.ReadUint32()
+	if err != nil || n == 0 {
+		return err
+	}
+	if uint64(n)*8 > uint64(len(dec.Data)-dec.Off) {
+		return fmt.Errorf("invalid history count")
+	}
+	collection.HistoricalVersions = make(map[string][]recordVersion, n)
+	for range n {
+		id, err := dec.ReadString()
+		if err != nil {
+			return err
+		}
+		versions, err := readRecordVersions(dec)
+		if err != nil {
+			return err
+		}
+		collection.HistoricalVersions[id] = versions
+	}
+	return nil
+}
+
+func readRecordVersions(dec *util.BinaryDecoder) ([]recordVersion, error) {
+	n, err := dec.ReadUint32()
+	if err != nil {
+		return nil, err
+	}
+	if uint64(n)*28 > uint64(len(dec.Data)-dec.Off) {
+		return nil, fmt.Errorf("invalid version count")
+	}
+	versions := make([]recordVersion, n)
+	for j := range versions {
+		beginLSN, err := dec.ReadUint64()
 		if err != nil {
 			return nil, err
 		}
-		recordCreatedLSN, err := dec.ReadUint64()
-		if err != nil {
-			return nil, err
-		}
-		recordUpdatedLSN, err := dec.ReadUint64()
-		if err != nil {
-			return nil, err
-		}
-		recordDeleted, err := dec.ReadBool()
+		endLSN, err := dec.ReadUint64()
 		if err != nil {
 			return nil, err
 		}
 		ordinal, err := dec.ReadUint32()
 		if err != nil {
 			return nil, err
-		}
-		// GraphNodeID is present in v3+ format only.
-		graphNodeID := uint64(0)
-		if snapshotVersion >= 3 {
-			graphNodeID, err = dec.ReadUint64()
-			if err != nil {
-				return nil, err
-			}
 		}
 		vector, err := dec.ReadVector()
 		if err != nil {
@@ -1300,85 +1463,64 @@ func readCollection(dec *util.BinaryDecoder, snapshotVersion byte) (*persistedCo
 		if err != nil {
 			return nil, err
 		}
-		metadata, slot := labels.intern(metadata)
-		records[recordID] = &recordValue{
-			labelSlot:   slot,
-			Version:     version,
-			CreatedLSN:  recordCreatedLSN,
-			UpdatedLSN:  recordUpdatedLSN,
-			Deleted:     recordDeleted,
-			Ordinal:     ordinal,
-			GraphNodeID: graphNodeID,
-			Vector:      vector,
-			Metadata:    metadata,
+		versions[j] = recordVersion{
+			BeginLSN: beginLSN, EndLSN: endLSN, Ordinal: ordinal,
+			Vector: vector, Metadata: metadata,
 		}
 	}
-	collection := &persistedCollection{
-		labels:      labels,
-		ID:          id,
-		Config:      config,
-		CreatedLSN:  createdLSN,
-		UpdatedLSN:  updatedLSN,
-		Deleted:     deleted,
-		LiveCount:   liveCount,
-		NextOrdinal: nextOrdinal,
-		Records:     records,
+	return versions, nil
+}
+
+func decodePageDirectory(root []byte, pages *pageReader, lazy bool) (*persistedState, error) {
+	state, err := decodeDirectory(root, lazy, pages)
+	if err == nil && int(pages.next) != len(pages.region.data) {
+		return nil, fmt.Errorf("unreferenced page data")
 	}
-	for recordID, record := range records {
-		if !record.Deleted {
-			ensureOrdinalSlot(collection, record.Ordinal, recordID)
+	return state, err
+}
+
+func writeDirectoryHeader(state *persistedState, enc *util.BinaryEncoder) error {
+	enc.AppendByte(snapshotCodecVersion)
+	enc.WriteUint64(state.NextCollectionID)
+	enc.WriteUint64(state.NextGraphNodeID)
+	enc.WriteUint32(uint32(len(state.TombstonedGraphNodeIDs)))
+	for _, id := range state.TombstonedGraphNodeIDs {
+		enc.WriteUint64(id)
+	}
+	if uint64(len(state.CommitCatalog)) > uint64(^uint32(0)) {
+		return fmt.Errorf("commit catalog too large: %d", len(state.CommitCatalog))
+	}
+	enc.WriteUint32(uint32(len(state.CommitCatalog)))
+	for _, entry := range state.CommitCatalog {
+		enc.WriteUint64(entry.LSN)
+		enc.WriteUint64(uint64(entry.Timestamp))
+	}
+	enc.WriteUint64(state.OldestRetainedLSN)
+	if uint64(len(state.EdgeKinds)) > uint64(^uint32(0)) {
+		return fmt.Errorf("edge kind registry too large: %d", len(state.EdgeKinds))
+	}
+	edgeKindNames := make([]string, 0, len(state.EdgeKinds))
+	for name := range state.EdgeKinds {
+		edgeKindNames = append(edgeKindNames, name)
+	}
+	sort.Strings(edgeKindNames)
+	enc.WriteUint32(uint32(len(edgeKindNames)))
+	for _, name := range edgeKindNames {
+		enc.WriteString(name)
+		enc.AppendByte(state.EdgeKinds[name])
+		if state.UndirectedEdgeKinds[name] {
+			enc.AppendByte(1)
+		} else {
+			enc.AppendByte(0)
 		}
 	}
-	// Historical versions (snapshot codec v4+).
-	// Historical versions were introduced in snapshot codec v4. Keep this
-	// threshold independent of the current codec version so v7 snapshots
-	// remain readable after v8 adds edge direction metadata.
-	if snapshotVersion >= 4 {
-		numHistorical, err := dec.ReadUint32()
-		if err != nil {
-			return nil, err
-		}
-		if numHistorical > 0 {
-			collection.HistoricalVersions = make(map[string][]recordVersion, numHistorical)
-			for i := uint32(0); i < numHistorical; i++ {
-				recID, err := dec.ReadString()
-				if err != nil {
-					return nil, err
-				}
-				versionCount, err := dec.ReadUint32()
-				if err != nil {
-					return nil, err
-				}
-				versions := make([]recordVersion, versionCount)
-				for j := uint32(0); j < versionCount; j++ {
-					beginLSN, err := dec.ReadUint64()
-					if err != nil {
-						return nil, err
-					}
-					endLSN, err := dec.ReadUint64()
-					if err != nil {
-						return nil, err
-					}
-					ordinal, err := dec.ReadUint32()
-					if err != nil {
-						return nil, err
-					}
-					vector, err := dec.ReadVector()
-					if err != nil {
-						return nil, err
-					}
-					metadata, err := dec.ReadMetadata()
-					if err != nil {
-						return nil, err
-					}
-					versions[j] = recordVersion{
-						BeginLSN: beginLSN, EndLSN: endLSN, Ordinal: ordinal,
-						Vector: vector, Metadata: metadata,
-					}
-				}
-				collection.HistoricalVersions[recID] = versions
-			}
-		}
+	return nil
+}
+
+func publishDirectoryRow(collection *persistedCollection, recordID string, row *recordValue) {
+	collection.Records[recordID] = row
+	if !row.Deleted {
+		ensureOrdinalSlot(collection, row.Ordinal, recordID)
+		collection.missingGraphIDs = collection.missingGraphIDs || row.GraphNodeID == 0
 	}
-	return collection, nil
 }

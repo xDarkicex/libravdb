@@ -31,6 +31,9 @@ func encodeChangeCommit(commit changeCommit, slab changeColumns, enc *util.Binar
 	enc.WriteUint64(commit.LSN)
 	enc.WriteBytes(commit.Nonce[:])
 	enc.WriteUint32(commit.RowCount)
+	if slab.frozen.copyRows(enc, commit.RowStart, commit.RowCount) {
+		return nil
+	}
 	for i := uint32(0); i < commit.RowCount; i++ {
 		encodeChangeReference(enc, slab.at(commit.RowStart+uint64(i)))
 	}
@@ -138,7 +141,7 @@ func scanChangeReference(dec *util.BinaryDecoder, idArena *strings.Builder) erro
 	if err != nil {
 		return err
 	}
-	if len(rawID) > 0 {
+	if idArena != nil && len(rawID) > 0 {
 		// strings.Builder.Write always returns a nil error.
 		_, _ = idArena.Write(rawID)
 	}

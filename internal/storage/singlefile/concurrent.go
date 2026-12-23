@@ -53,6 +53,11 @@ func (e *Engine) lockFile() error {
 		if same {
 			return nil
 		}
+		// Reconcile against the original image before releasing its descriptor.
+		if err := e.materializeLocked(); err != nil {
+			e.unlockFile()
+			return err
+		}
 		e.unlockFile()
 		replacement, err := openDatabaseFile(e.path, os.O_RDWR, 0)
 		if err != nil {
@@ -83,6 +88,9 @@ func (e *Engine) replaceLocked(path string, replacement *os.File) error {
 	}
 	old := e.file
 	e.file = replacement
+	// Linux snapshot mappings can retain the old flock after Close. Release
+	// it explicitly so stale peers can lock the inode and detect the rename.
+	_ = unlockFileHandle(old)
 	_ = old.Close()
 	return nil
 }
@@ -193,7 +201,7 @@ func (e *Engine) refreshReplacementIndexesLocked(old *persistedState) error {
 				if replace {
 					ordinal = before.Ordinal
 				}
-				entry := &index.VectorEntry{ID: id, Vector: record.Vector, Metadata: record.Metadata, Version: record.Version, Ordinal: record.Ordinal}
+				entry := &index.VectorEntry{ID: id, Vector: record.readVector(), Metadata: record.readMetadata(), Version: record.Version, Ordinal: record.Ordinal}
 				if err := delta.ApplyIndexPut(name, entry, replace, ordinal, &current.Config); err != nil {
 					return err
 				}
@@ -228,6 +236,13 @@ func (e *Engine) refreshReplacementIndexesLocked(old *persistedState) error {
 //
 // It must be paired with endCommit. The caller holds e.mu.
 func (e *Engine) beginCommit() error {
+	if err := e.materializeLocked(); err != nil {
+		return err
+	}
+	return e.lockAndRefresh()
+}
+
+func (e *Engine) lockAndRefresh() error {
 	e.commitDepth++
 	if e.commitDepth != 1 {
 		// An outer section already holds the lock, and it already refreshed:
@@ -237,6 +252,16 @@ func (e *Engine) beginCommit() error {
 	if err := e.lockFile(); err != nil {
 		e.commitDepth--
 		return err
+	}
+	if e.demand != nil {
+		stat, err := e.file.Stat()
+		if err == nil && (e.fileChanged || stat.Size() != e.walAppliedOffset) {
+			err = e.materializeLocked()
+		}
+		if err != nil {
+			e.endCommit()
+			return err
+		}
 	}
 	if e.fileChanged {
 		if err := e.reloadReplacementLocked(); err != nil {

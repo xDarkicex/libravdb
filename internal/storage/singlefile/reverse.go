@@ -34,9 +34,10 @@ type reverseEntry struct {
 // All mutating methods (put, tombstone, reserve, commit, close) acquire the
 // exclusive lock. Reads (get) acquire the shared lock.
 type reverseDirectory struct {
-	mu   sync.RWMutex
-	pool *memory.Pool
-	hash *memory.HashMap
+	dense []reverseEntry
+	mu    sync.RWMutex
+	pool  *memory.Pool
+	hash  *memory.HashMap
 }
 
 // newReverseDirectory creates an empty reverse directory.
@@ -79,7 +80,7 @@ func (rd *reverseDirectory) put(id uint64, entry reverseEntry) error {
 		return fmt.Errorf("reverseDirectory: closed")
 	}
 
-	existingPtr, ok := rd.hash.Get(id)
+	existingPtr, ok := rd.lookup(id)
 	if ok && existingPtr != nil {
 		// Update existing off-heap entry in place
 		existing := (*reverseEntry)(existingPtr)
@@ -112,7 +113,7 @@ func (rd *reverseDirectory) get(id uint64) (reverseEntry, bool) {
 	if rd.hash == nil {
 		return reverseEntry{}, false
 	}
-	ptr, ok := rd.hash.Get(id)
+	ptr, ok := rd.lookup(id)
 	if !ok || ptr == nil {
 		return reverseEntry{}, false
 	}
@@ -135,7 +136,7 @@ func (rd *reverseDirectory) tombstone(id uint64) error {
 	if rd.hash == nil {
 		return fmt.Errorf("reverseDirectory: closed")
 	}
-	ptr, ok := rd.hash.Get(id)
+	ptr, ok := rd.lookup(id)
 	if ok && ptr != nil {
 		entry := (*reverseEntry)(ptr)
 		entry.tombstone = true
@@ -194,7 +195,7 @@ func (rd *reverseDirectory) commitEntry(id uint64, ptr unsafe.Pointer, entry rev
 	if rd.hash == nil {
 		return
 	}
-	existingPtr, ok := rd.hash.Get(id)
+	existingPtr, ok := rd.lookup(id)
 	if ok && existingPtr != nil {
 		// Another entry already exists for this ID; update in place
 		// and the reserved pointer is abandoned (pool will free on close).
@@ -221,8 +222,40 @@ func (rd *reverseDirectory) close() error {
 		rd.hash = nil
 	}
 	if rd.pool != nil {
+		rd.dense = nil
 		rd.pool.Free()
 		rd.pool = nil
 	}
 	return errors.Join(closeErrs...)
+}
+
+// lookup also returns reserved, zero-filled slots. get treats those as absent.
+// All mutations use the same lookup, so later commits cannot shadow a slot.
+func (rd *reverseDirectory) lookup(id uint64) (unsafe.Pointer, bool) {
+	if id > 0 && id <= uint64(len(rd.dense)) {
+		return unsafe.Pointer(&rd.dense[id-1]), true
+	}
+	return rd.hash.Get(id)
+}
+
+// Install only on an empty directory before replay. Bound space by actual
+// records, leave headroom for writes, and preserve explicit memory limits.
+func (e *Engine) prepareDenseDirectory() {
+	n := e.state.NextGraphNodeID
+	if e.reverseDirectoryLimit != 0 || n < 4096 || n > 3<<20 {
+		return
+	}
+	var count uint64
+	for _, col := range e.state.Collections {
+		count += uint64(len(col.Records))
+	}
+	if n > count+16 {
+		return
+	}
+	buf, err := e.reverseDir.pool.Allocate((n - 1) * 16)
+	if err != nil {
+		return
+	}
+	clear(buf)
+	e.reverseDir.dense = unsafe.Slice((*reverseEntry)(unsafe.Pointer(&buf[0])), int(n-1))
 }

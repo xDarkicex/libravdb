@@ -45,6 +45,66 @@ does not establish that background indexing has finished.
 3. Index restoration uses persisted index data where available. Include
    rebuild time when measuring startup on a database without saved indexes.
 
+### Page-addressable snapshots
+
+When a collection reaches 4,096 stored records, the next checkpoint can
+write [snapshot codec v10](../../internal/storage/singlefile/snapshot_pages.go).
+The writer retains v9 for smaller stores and falls back to v9 if page
+overhead would exceed the snapshot chunk limit. This reader accepts earlier
+formats. **Keep a pre-upgrade copy if you may need to roll back.** Older
+binaries cannot read v10 checkpoints. A backup made by the new binary can
+also use v10.
+
+The record directory holds relative byte offsets for large live payloads.
+Pages target 64 KiB and end at record boundaries. A single large record can
+extend a page beyond that target. On macOS and Linux the reader can map
+immutable snapshots read-only. It uses a buffered copy when mapping is
+unavailable or legacy catalog relocation could move the snapshot.
+
+The full recovery path verifies the chunk checksum, each page checksum, record boundaries
+and metadata encoding before publishing the directory. A damaged candidate
+leaves the previous metapage eligible for recovery. The engine decodes
+vectors and metadata independently on first access and keeps validated
+[change references](../../internal/storage/singlefile/snapshot_changes.go)
+by offset. This still requires reading the snapshot during recovery. When
+measuring startup, report the first query separately and specify whether
+the OS file cache was warm.
+
+### Demand paging on writable opens
+
+A synchronous checkpoint or vacuum can append an optional
+[page directory](../../internal/storage/singlefile/demand_build.go) to the
+index chunk in the same file. This requires v10, complete B-tree images,
+bounded ordinal and node ranges, no tombstones, and an empty or add-only
+graph history. The extra data includes sorted primary leaves, ordinal and
+reverse lookup pages, and both directions of graph adjacency. Large row
+values still live in the original snapshot pages.
+
+On macOS and Linux, open checks the root checksum, snapshot identity and
+WAL boundary, then maps the immutable regions. Point reads and traversal
+check CRC32C on first access to each referenced page. A corrupt page can
+therefore surface as a query error after a successful open. The first
+indexed metadata lookup checks the secondary images and indexes the
+offsets of their posting lists. Only requested lists are decoded.
+
+### Short-lived writable handles
+
+A small synchronous write reads the affected records and appends the
+normal transaction to the WAL inside the same database file. The writer
+still syncs the WAL before acknowledging the commit. Close can leave up to
+1 MiB of these synced transactions after an eligible checkpoint. No daemon
+or sidecar is needed. On reopen, the engine checks and replays that suffix
+over the paged base. Reads combine the changed rows with the saved primary,
+secondary and graph indexes. The limit counts bytes across successive opens.
+
+A larger suffix, an unsupported transaction, an incomplete frame, a missing
+root or an unavailable mapping takes the standard recovery path. An active
+handle can switch to full recovery for a peer refresh, a scan, a historical
+read or a checkpoint. It reconstructs the full directory and history from
+the original snapshot and the exact WAL prefix already applied. Ordered
+range cursors and larger primary deltas materialize the affected B-tree.
+Measure open, the first operation and close separately when timing a CLI.
+
 ## Retained history
 
 A snapshot handle pins a read view. Close it promptly to release the pin.

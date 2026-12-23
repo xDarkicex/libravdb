@@ -140,12 +140,12 @@ func (e *Engine) repeatBase(op *storage.TxOperation) *recordValue {
 		return nil
 	}
 	r := col.Records[op.ID]
-	if r == nil || r.Deleted || r.UpdatedLSN == 0 || r.Version == 0 || r.Ordinal != op.Ordinal || r.GraphNodeID != op.GraphNodeID || len(r.Vector) != 0 {
+	if r == nil || r.Deleted || r.UpdatedLSN == 0 || r.Version == 0 || r.Ordinal != op.Ordinal || r.GraphNodeID != op.GraphNodeID || len(r.readVector()) != 0 {
 		return nil
 	}
 	// A matching merge can hand back the immutable base itself. Check
 	// identity against the refreshed record, never a cached version number.
-	if reflect.ValueOf(r.Metadata).UnsafePointer() != reflect.ValueOf(op.Metadata).UnsafePointer() && !sameFields(r.Metadata, op.Metadata) {
+	if reflect.ValueOf(r.readMetadata()).UnsafePointer() != reflect.ValueOf(op.Metadata).UnsafePointer() && !sameFields(r.readMetadata(), op.Metadata) {
 		return nil
 	}
 	return r
@@ -200,10 +200,10 @@ func (e *Engine) replayPut(data []byte) (recordPutPayload, error) {
 		return p, fmt.Errorf("invalid repeat put for %s/%s", p.Collection, p.ID)
 	}
 	r := col.Records[p.ID]
-	if r == nil || r.Deleted || r.Version != version || r.UpdatedLSN != lsn || r.Ordinal != p.Ordinal || r.GraphNodeID != p.GraphNodeID || len(r.Vector) != 0 {
+	if r == nil || r.Deleted || r.Version != version || r.UpdatedLSN != lsn || r.Ordinal != p.Ordinal || r.GraphNodeID != p.GraphNodeID || len(r.readVector()) != 0 {
 		return p, fmt.Errorf("repeat put base mismatch for %s/%s", p.Collection, p.ID)
 	}
-	p.Metadata = r.Metadata
+	p.Metadata = r.readMetadata()
 	return p, nil
 }
 
@@ -280,22 +280,22 @@ func (c *Collection) MergeMetadataRows(rows []index.VectorEntry) bool {
 			for j := i * len(rows) / n; j < (i+1)*len(rows)/n; j++ {
 				row := &rows[j]
 				r := col.Records[row.ID]
-				if r == nil || r.Deleted || len(r.Vector) != 0 {
+				if r == nil || r.Deleted || len(r.readVector()) != 0 {
 					failed[i] = true
 					return
 				}
 				row.Version, row.Ordinal = r.Version, r.Ordinal
-				if unchangedPatch(r.Metadata, row.Metadata) {
-					row.Metadata = r.Metadata
+				if unchangedPatch(r.readMetadata(), row.Metadata) {
+					row.Metadata = r.readMetadata()
 					continue
 				}
 				var merged map[string]any
-				for k, v := range r.Metadata {
+				for k, v := range r.readMetadata() {
 					if _, ok := row.Metadata[k]; ok {
 						continue
 					}
 					if merged == nil {
-						merged = copyUpdateFields(r.Metadata, row.Metadata)
+						merged = copyUpdateFields(r.readMetadata(), row.Metadata)
 					}
 					merged[k] = cloneMetadataValue(v)
 				}

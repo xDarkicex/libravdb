@@ -10,6 +10,10 @@ import (
 // Get/Iterate still return owned copies. Releasing the lock between ordinal
 // windows preserves Iterate's frontier semantics and lets commits make progress.
 func (c *Collection) ScanReadOnly(ctx context.Context, fn func(string, uint32, uint64, []float32, map[string]interface{}) error) error {
+	if err := c.engine.materialize(); err != nil {
+		return err
+	}
+
 	if fn == nil {
 		return fmt.Errorf("read-only scan callback cannot be nil")
 	}
@@ -75,5 +79,5 @@ func visitReadOnlyOrdinal(persisted *persistedCollection, ordinal uint32, fn fun
 	if record == nil || record.Deleted || record.Ordinal != ordinal {
 		return nil
 	}
-	return fn(id, ordinal, record.Version, record.Vector, record.Metadata)
+	return fn(id, ordinal, record.Version, record.readVector(), record.readMetadata())
 }

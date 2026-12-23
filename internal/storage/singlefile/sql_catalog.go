@@ -24,6 +24,10 @@ func (e *Engine) CheckSQLCatalog(expected []byte) error {
 // StageSQLCatalogData guards checkpoint-only catalog publishers against a
 // newer durable schema observed since their DDL preflight.
 func (e *Engine) StageSQLCatalogData(expected, data []byte) error {
+	if err := e.materialize(); err != nil {
+		return err
+	}
+
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if err := e.checkSQLCatalogLocked(expected); err != nil {

@@ -79,6 +79,12 @@ func (g *graphStore) FlushToSegment(path string) error {
 	}
 	defer f.Close()
 
+	g.lifecycleMu.RLock()
+	loadErr := g.loadForwardPages()
+	g.lifecycleMu.RUnlock()
+	if loadErr != nil {
+		return loadErr
+	}
 	var nodeIDs []uint64
 	g.index.Iterate(func(nodeID uint64) {
 		nodeIDs = append(nodeIDs, nodeID)

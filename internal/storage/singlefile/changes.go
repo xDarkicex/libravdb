@@ -245,6 +245,10 @@ func (e *Engine) validateChangePosition(p changePosition) (int, error) {
 
 // ChangeCheckpoint returns the position after all currently committed mutations.
 func (e *Engine) ChangeCheckpoint(ctx context.Context) (string, error) {
+	if err := e.materialize(); err != nil {
+		return "", err
+	}
+
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -270,6 +274,10 @@ func (e *Engine) changeTail() changePosition {
 // ReadChanges returns at most limit mutation references. The empty cursor starts
 // at StartLSN, which may be later than database creation after an upgrade.
 func (e *Engine) ReadChanges(ctx context.Context, after string, limit int) (storage.ChangePage, error) {
+	if err := e.materialize(); err != nil {
+		return storage.ChangePage{}, err
+	}
+
 	var page storage.ChangePage
 	if err := ctx.Err(); err != nil {
 		return page, err
@@ -352,6 +360,10 @@ func isChangeStart(p changePosition) bool {
 // at most 512 commits under the read lock and returns an exclusive cursor
 // for the next page. A zero kind requests every commit in (after, through].
 func (e *Engine) GraphCommitLSNs(ctx context.Context, after, through uint64, kind uint8) ([]uint64, uint64, error) {
+	if err := e.materialize(); err != nil {
+		return nil, 0, err
+	}
+
 	if err := ctx.Err(); err != nil {
 		return nil, 0, err
 	}
@@ -391,19 +403,8 @@ func (e *Engine) GraphCommitLSNs(ctx context.Context, after, through uint64, kin
 						return nil, 0, err
 					}
 				}
-				var op string
-				var edgeKind uint8
-				if i < uint64(len(rows.Operations)) {
-					op, edgeKind = rows.Operations[i], rows.Kinds[i]
-				} else {
-					j := i - uint64(len(rows.Operations))
-					b := rows.blocks[j/changeBlockRows]
-					if b.fields == nil { // uniform record puts
-						relevant = true
-						break
-					}
-					op, edgeKind = b.fields.Operations[j%changeBlockRows], b.fields.Kinds[j%changeBlockRows]
-				}
+				m := rows.at(i)
+				op, edgeKind := m.Operation, m.Kind
 				if (op != "edge_add" && op != "edge_remove") || edgeKind == kind {
 					relevant = true
 					break

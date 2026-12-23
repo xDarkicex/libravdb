@@ -1242,7 +1242,7 @@ func (e *Executor) executeRelationalAtLSN(ctx context.Context, plan *optimizer.P
 		return nil, err
 	}
 	var results []*SearchResult
-	if err := col.ListVisibleAtLSN(ctx, plan.SnapshotLSN, func(r *Record) bool {
+	visit := func(r *Record) bool {
 		if plan.HasRelationalQuery && planHasPredicates(plan) && !planMatchesSnapshotRecord(plan, r) {
 			return true
 		}
@@ -1255,7 +1255,20 @@ func (e *Executor) executeRelationalAtLSN(ctx context.Context, plan *optimizer.P
 		// result order, so stopping during the snapshot scan can return the
 		// wrong rows for ordered queries.
 		return true
-	}); err != nil {
+	}
+	// Only a conjunctive string equality proves there is at most one
+	// candidate. Evaluate the remaining predicates and pagination as usual.
+	if id, ok := exactStringID(plan.Predicates); ok && plan.HasRelationalQuery && len(plan.PredicateAlternatives) == 0 {
+		r, err := col.GetAtLSN(ctx, id, plan.SnapshotLSN)
+		if err != nil {
+			return nil, err
+		}
+		trackSQLIndexHit(ctx, 1)
+		if r != nil {
+			trackSQLRowsExamined(ctx, 1)
+			visit(r)
+		}
+	} else if err := col.ListVisibleAtLSN(ctx, plan.SnapshotLSN, visit); err != nil {
 		return nil, err
 	}
 	columns := plan.Projections
@@ -2372,6 +2385,17 @@ func (e *Executor) executeRelational(ctx context.Context, plan *optimizer.Physic
 			seen[string(key)] = struct{}{}
 			trackSQLIndexHit(ctx, 1)
 			trackSQLRowsExamined(ctx, 1)
+			if paged, ok := idx.(*pagedPrimary); ok && !paged.ready.Load() {
+				ord, ver, _, err := paged.Get(ctx, string(key))
+				if errors.Is(err, storage.ErrRecordNotFound) {
+					continue
+				}
+				if err != nil {
+					return nil, err
+				}
+				results = append(results, &SearchResult{ID: string(key), Version: uint64(ver), Score: 1, Ordinal: ord})
+				continue
+			}
 			val, err := tree.Tree().Search(ctx, key)
 			if err != nil {
 				continue
@@ -2389,6 +2413,11 @@ func (e *Executor) executeRelational(ctx context.Context, plan *optimizer.Physic
 		}
 	}
 
+	if paged, ok := idx.(*pagedPrimary); ok {
+		if err := paged.ensure(); err != nil {
+			return nil, err
+		}
+	}
 	// Range scan or full scan via cursor
 	var c *btree.Cursor
 	if plan.IsDesc {

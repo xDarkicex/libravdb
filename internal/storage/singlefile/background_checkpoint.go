@@ -199,7 +199,7 @@ func (e *Engine) publishIfCurrent(point checkpointPoint, data []byte) error {
 }
 
 func (e *Engine) backgroundEligibleLocked() bool {
-	if !e.walSync || e.catalogDirty || len(e.pendingCommunityChunk) > 0 || e.ctx.Err() != nil ||
+	if e.demand != nil || !e.walSync || e.catalogDirty || len(e.pendingCommunityChunk) > 0 || e.ctx.Err() != nil ||
 		e.dirtyOps >= 2*checkpointThresholdOps || e.dirtyBytes >= 2*checkpointThresholdBytes {
 		return false
 	}

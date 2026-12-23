@@ -142,6 +142,7 @@ func Open(opts ...Option) (*Database, error) {
 	bridge := &indexPersistenceBridge{cache: make(map[string]index.Index)}
 	storageOptions := []singlefile.Option{
 		singlefile.WithIndexSnapshotProvider(bridge),
+		singlefile.WithHistoryCheckpoints(config.Temporal.RetainDuration == 0),
 		singlefile.WithWALSync(config.Durability == DurabilitySynchronous),
 	}
 	if config.AsyncIndexQueueDepth > 0 {
@@ -1626,7 +1627,7 @@ func (db *Database) Close() error {
 		}
 	}
 
-	// Close all collections
+	closeStorage := db.prepareStorageClose()
 	for _, collection := range db.collections {
 		if err := collection.Close(); err != nil {
 			errors = append(errors, err)
@@ -1641,7 +1642,7 @@ func (db *Database) Close() error {
 		db.temporalCache.close()
 	}
 	// Close storage
-	if err := db.storage.Close(); err != nil {
+	if err := closeStorage(); err != nil {
 		errors = append(errors, err)
 	}
 

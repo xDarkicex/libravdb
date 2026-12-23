@@ -308,3 +308,44 @@ func TestTemporalRetention_ConcurrentCompactAndSnapshot(t *testing.T) {
 		t.Fatal("final CompactHistory should have advanced boundary, but was 0")
 	}
 }
+
+func TestTemporalRetention_DurablePrune(t *testing.T) {
+	ctx := context.Background()
+	path := t.TempDir() + "/history.libravdb"
+	db, err := Open(WithStoragePath(path), WithTemporalRetention(time.Nanosecond))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := db.CreateCollection(ctx, "c", WithDimension(3))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = c.Insert(ctx, "r", []float32{1, 0, 0}, nil); err != nil {
+		t.Fatal(err)
+	}
+	old, err := db.LatestCommitLSN(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = c.Update(ctx, "r", []float32{2, 0, 0}, nil); err != nil {
+		t.Fatal(err)
+	}
+	boundary, err := db.CompactHistory(ctx)
+	if err != nil || boundary <= old {
+		t.Fatalf("boundary %d: %v", boundary, err)
+	}
+	peer, err := Open(WithStoragePath(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	defer db.Close()
+	if _, err = peer.SnapshotAtLSN(ctx, old); !errors.Is(err, ErrRetentionExpired) {
+		t.Fatalf("pruned snapshot: %v", err)
+	}
+	snap, err := peer.SnapshotAtLSN(ctx, boundary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap.Close()
+}

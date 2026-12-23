@@ -2,8 +2,10 @@ package libravdb
 
 import (
 	"context"
+	"errors"
 
 	"github.com/xDarkicex/libravdb/internal/optimizer"
+	"github.com/xDarkicex/libravdb/internal/storage/singlefile"
 )
 
 // graphJoinRun reuses traversal buffers across the sources in one statement.
@@ -59,6 +61,9 @@ func (in graphJoinInputs) matches(ctx context.Context, row Record, predicates []
 
 func (r *graphJoinRun) expandSeed(ctx context.Context, join optimizer.GraphJoinPlan, row Record, edges []EdgePlan, packed *packedGraph, masks []uint64, pos int) error {
 	node, err := r.executor.db.GetNodeID(ctx, r.plan.CollectionName, row.ID)
+	if errors.Is(err, singlefile.ErrPageCorrupt) {
+		return err
+	}
 	if err != nil {
 		r.unmatched(join, row)
 		return nil
@@ -126,6 +131,9 @@ func (r *graphJoinRun) reachable(ctx context.Context, node uint64, edges []EdgeP
 
 func (r *graphJoinRun) emit(ctx context.Context, join optimizer.GraphJoinPlan, row Record, vid uint64, final bool) error {
 	_, id, err := r.executor.db.ResolveNodeID(ctx, vid)
+	if errors.Is(err, singlefile.ErrPageCorrupt) {
+		return err
+	}
 	if err != nil {
 		return nil
 	}

@@ -47,7 +47,7 @@ func (t *Txn) TryInlineBatch(frontier []EdgeView, dst *InlineBatch) (bool, error
 	if !g.graphAvailableUnlocked() {
 		return false, ErrGraphClosed
 	}
-	if g.hasUndirectedKinds() {
+	if len(g.checkpoint.disk) > 0 || len(g.checkpoint.batches) > 0 || g.hasUndirectedKinds() {
 		return false, nil
 	}
 	var revisions packedRevisions

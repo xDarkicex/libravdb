@@ -276,10 +276,24 @@ the full source filter on the candidates and fetches reached destinations
 independently. Transactions and historical queries keep their visibility
 rules. A source filter without an eligible index still scans the collection.
 
-The declaration persists across opens. The first indexed read after opening
-the database or invalidating the index builds posting lists in memory.
-Measure that scan separately from repeated lookups. In Go, check
+The single-file engine saves secondary postings in the checksummed index
+block during checkpoint, backup and compaction. It groups record ordinals
+by field and comparison key. Checkpointing reads the indexed records even
+if no query has used the index yet. On reopen, a live unsharded lookup
+resolves just the matching ordinals. In Go, check
 `Collection.MetadataLookupStats()` for rebuilds and candidate counts.
+
+A missing, corrupt or outdated image falls back to the in-memory builder.
+Writes and replayed WAL changes invalidate the affected collection's saved
+postings. Older files gain postings at the next checkpoint that writes
+the indexed collection, or through `Database.Vacuum`. A clean read-only
+open and close does not rewrite a legacy file. Sharded collections keep
+using the in-memory builder.
+
+When measuring a cold lookup, time database open separately. Recovery
+decodes the index block and may also rebuild unrelated indexes. Run the
+query as the first statement on a new handle, then repeat it on that handle
+to measure warm lookups.
 
 ### `GRAPH_TABLE`
 

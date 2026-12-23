@@ -234,9 +234,7 @@ func verifyBulkSuffix(t *testing.T, compact bool) {
 	}
 	verify := func() {
 		db := coordinationEngine(t, copyChangeFile(t, e.path))
-		if len(db.deferredGraphFrames) != 2 || db.deferredGraphFrames[0].commitLSN != first || db.deferredGraphFrames[1].commitLSN != second {
-			t.Fatalf("expected graph frames from both commits, got %d", len(db.deferredGraphFrames))
-		}
+		verifyGraphSuffix(t, db, first, second)
 		for i := range 1024 {
 			id := fmt.Sprintf("id%04d", i)
 			for lsn, want := range map[uint64]string{first: "first", second: "second"} {
@@ -321,5 +319,20 @@ func TestHistoryImageAppendAndPrune(t *testing.T) {
 	e.historyImage.prepare(next, e.checkpointPointLocked())
 	if len(next.Collections["docs"].encodedHistory) != 0 {
 		t.Fatal("reused pruned history")
+	}
+}
+
+func verifyGraphSuffix(t *testing.T, db *Engine, first, second uint64) {
+	t.Helper()
+	if len(db.graphImage.owners["docs"]) != 1 || len(db.deferredGraphFrames) != 1 {
+		t.Fatalf("expected one checkpoint edge and one suffix frame, got %d and %d", len(db.graphImage.owners["docs"]), len(db.deferredGraphFrames))
+	}
+	log := new(edgeReplayLog)
+	db.SetGraphRecoveryTarget("docs", log)
+	if len(log.commits) != 2 || log.commits[0] != first || log.commits[1] != second {
+		t.Fatalf("expected both commits in order, got %v", log.commits)
+	}
+	if log.rows[0].Tgt != 2 || log.rows[1].Tgt != 3 {
+		t.Fatalf("wrong targets %v", log.rows)
 	}
 }

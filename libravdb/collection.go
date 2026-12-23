@@ -2333,6 +2333,9 @@ func (c *Collection) Get(ctx context.Context, id string) (Record, error) {
 	if native, ok := store.(*singlefile.Collection); ok {
 		var dst index.VectorEntry
 		entry, err := native.GetForMergeInto(ctx, id, nil, &dst)
+		if errors.Is(err, singlefile.ErrPageCorrupt) {
+			return Record{}, err
+		}
 		if err != nil {
 			return Record{}, fmt.Errorf("%w: %s", ErrRecordNotFound, id)
 		}
@@ -4005,13 +4008,45 @@ func (c *Collection) metadataPostingIDs(ctx context.Context, field string, value
 	}
 	c.metadataLookupIndexed.Add(1)
 
-	epoch := c.metadataMutationEpoch.Load()
-	if c.metadataIndex == nil || c.metadataIndexBuiltAt != epoch {
-		if err := c.rebuildMetadataIndexLocked(ctx, epoch); err != nil {
-			return nil, true, err
+	keys := metadataPostingKeys(value)
+	if ids, used, err := c.persistedPostingIDs(ctx, field, keys); used || err != nil {
+		return ids, used, err
+	}
+	if err := c.ensureMetadataPostings(ctx); err != nil {
+		return nil, true, err
+	}
+	return c.localPostingIDs(field, keys), true, nil
+}
+
+func (c *Collection) persistedPostingIDs(ctx context.Context, field string, keys []string) ([]string, bool, error) {
+	native, ok := c.storage.(*singlefile.Collection)
+	if !ok || c.shards != nil {
+		return nil, false, nil
+	}
+	ids, used, err := native.SecondaryIDs(ctx, field, keys)
+	if len(keys) < 2 {
+		return ids, used, err
+	}
+	seen := make(map[string]bool)
+	unique := ids[:0]
+	for _, id := range ids {
+		if !seen[id] {
+			seen[id] = true
+			unique = append(unique, id)
 		}
 	}
-	keys := metadataPostingKeys(value)
+	return unique, used, err
+}
+
+func (c *Collection) ensureMetadataPostings(ctx context.Context) error {
+	epoch := c.metadataMutationEpoch.Load()
+	if c.metadataIndex == nil || c.metadataIndexBuiltAt != epoch {
+		return c.rebuildMetadataIndexLocked(ctx, epoch)
+	}
+	return nil
+}
+
+func (c *Collection) localPostingIDs(field string, keys []string) []string {
 	n := len(c.metadataIndex[field][keys[0]])
 	ids := make([]string, 0, n)
 	seen := make(map[string]struct{}, n)
@@ -4025,7 +4060,7 @@ func (c *Collection) metadataPostingIDs(ctx context.Context, field string, value
 		}
 	}
 
-	return ids, true, nil
+	return ids
 }
 
 // The caller holds metadataIndexMu and the collection read lock.
@@ -4064,17 +4099,10 @@ func (c *Collection) rebuildMetadataIndexLocked(ctx context.Context, epoch uint6
 func addMetadataPostings(postings map[string]map[string][]string, row Record) {
 	var id string
 	for field, values := range postings {
-		value, ok := row.Metadata[field]
-		if !ok {
-			value, ok = logicalRecordColumnValue(&row, field)
-		}
-		if !ok {
-			continue
-		}
-		if id == "" {
-			id = strings.Clone(row.ID)
-		}
-		for _, key := range metadataPostingKeys(value) {
+		for _, key := range secondaryKeys(field, row.Metadata) {
+			if id == "" {
+				id = strings.Clone(row.ID)
+			}
 			values[key] = append(values[key], id)
 		}
 	}
@@ -5483,4 +5511,27 @@ func (c *Collection) reuseValidatedJSON(delta, merged, original map[string]inter
 	}
 	c.mu.RUnlock()
 	return nil
+}
+
+func (g *collectionGraph) RestoreGraphRows(rows []storage.GraphRow) error {
+	target, ok := g.Graph.(storage.GraphRecoveryTarget)
+	if !ok {
+		return fmt.Errorf("graph does not support checkpoint recovery")
+	}
+	return storage.RestoreGraphRows(target, rows)
+}
+
+func (g *collectionGraph) AttachGraphPages(p storage.GraphPages) error {
+	target, ok := g.Graph.(storage.GraphPageTarget)
+	if !ok {
+		return fmt.Errorf("graph does not support paged adjacency")
+	}
+	return target.AttachGraphPages(p)
+}
+
+func (g *collectionGraph) RestoreClosedEdge(r storage.GraphRow, end uint64) bool {
+	t, ok := g.Graph.(interface {
+		RestoreClosedEdge(storage.GraphRow, uint64) bool
+	})
+	return ok && t.RestoreClosedEdge(r, end)
 }

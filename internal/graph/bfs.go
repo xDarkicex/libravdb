@@ -91,6 +91,12 @@ func (g *graphStore) BFS(start uint64, maxDepth int, visit VisitAction, bitset *
 			return ErrGraphClosed
 		}
 		g.metrics.bfsNodesVisited.Add(1)
+		if err := g.loadAdjacency(node, false); err != nil {
+			return err
+		}
+		if err := g.loadAdjacency(node, true); err != nil {
+			return err
+		}
 
 		if step >= maxDepth {
 			continue
@@ -218,7 +224,6 @@ func (g *graphStore) BFSPattern(start uint64, edges []EdgePlan, maxDepth int, vi
 			return ErrGraphClosed
 		}
 		g.metrics.bfsNodesVisited.Add(1)
-
 		// Within-band expansion: step < Max means we can take another hop
 		// in the current band.
 		if step < edges[band].Max {
@@ -232,6 +237,9 @@ func (g *graphStore) BFSPattern(start uint64, edges []EdgePlan, maxDepth int, vi
 			// kind's metadata can expose the reverse relationship without
 			// changing directed edge semantics.
 			if dir >= 0 || (dir < 0 && g.hasUndirectedKinds()) {
+				if err := g.loadAdjacency(node, false); err != nil {
+					return err
+				}
 				guard, err := g.enterHyaline(g.pagePools[0], int(shard))
 				if err != nil {
 					return err
@@ -252,6 +260,9 @@ func (g *graphStore) BFSPattern(start uint64, edges []EdgePlan, maxDepth int, vi
 			// Reverse direction (inbound), with the same undirected-only
 			// supplemental scan for an outbound arrow.
 			if dir <= 0 || (dir > 0 && g.hasUndirectedKinds()) {
+				if err := g.loadAdjacency(node, true); err != nil {
+					return err
+				}
 				page, guard, err := g.reverseTraversalPage(int(shard), node, band, step, bitset, frontier, ks, edges[band].Weight, predicate, propertyDecoder, numBands, dir > 0)
 				if err != nil {
 					return err
