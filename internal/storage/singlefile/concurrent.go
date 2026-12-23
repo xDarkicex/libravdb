@@ -88,6 +88,9 @@ func (e *Engine) replaceLocked(path string, replacement *os.File) error {
 	}
 	old := e.file
 	e.file = replacement
+	// Linux snapshot mappings can retain the old flock after Close. Release
+	// it explicitly so stale peers can lock the inode and detect the rename.
+	_ = unlockFileHandle(old)
 	_ = old.Close()
 	return nil
 }
