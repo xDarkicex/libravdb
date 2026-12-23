@@ -10,9 +10,11 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/xDarkicex/libravdb/internal/index"
 	"github.com/xDarkicex/libravdb/internal/index/btree"
+	"github.com/xDarkicex/libravdb/internal/storage"
 	"github.com/xDarkicex/libravdb/internal/storage/singlefile"
 )
 
@@ -518,5 +520,120 @@ func TestPagedPackedHistory(t *testing.T) {
 				t.Fatalf("version %d at %d: %v", i, lsn, err)
 			}
 		}
+	}
+}
+
+func TestPagedAutomaticReclamation(t *testing.T) {
+	if testing.Short() {
+		t.Skip("writes a full WAL interval")
+	}
+	db, c := pagedDocuments(t, true)
+	ctx := context.Background()
+	path := db.config.StoragePath
+	db.config.Temporal.RetainDuration = time.Nanosecond
+	old, err := db.LatestCommitLSN(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	documentQuery(t, db, "INSERT INTO entities (id,document_id,kind) VALUES ('gone','new','note')")
+	node, err := db.GetNodeID(ctx, "entities", "gone")
+	if err != nil {
+		t.Fatal(err)
+	}
+	documentQuery(t, db, "INSERT INTO GRAPH_EDGES VALUES ('gone','DOC_LINK','c')")
+	documentQuery(t, db, "DELETE FROM entities WHERE id='gone'")
+	text := strings.Repeat("a", 220<<10)
+	for i := range 61 {
+		if err := c.Update(ctx, "a", nil, map[string]any{"kind": fmt.Sprint(i), "a": text, "b": text, "c": text, "d": text, "e": text, "document_id": "page1"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.SameFile(before, after) || before.Size()-after.Size() < 60<<20 {
+		t.Fatalf("no reclamation %d -> %d", before.Size(), after.Size())
+	}
+	db, c = openIndexedDocuments(t, path)
+	if _, ok := c.currentIndex().(*pagedPrimary); !ok {
+		t.Fatalf("lost paging: %T", c.currentIndex())
+	}
+	if _, _, err = db.ResolveNodeID(ctx, node); !errors.Is(err, storage.ErrTombstonedGraphNodeID) {
+		t.Fatalf("lost tombstone: %v", err)
+	}
+	if r, err := c.Get(ctx, "a"); err != nil || r.Metadata["kind"] != "60" {
+		t.Fatalf("lost current row: %v", err)
+	}
+	documentQuery(t, db, "INSERT INTO entities (id,document_id,kind) VALUES ('gone','new','note')")
+	if r := documentQuery(t, db, documentJoin+"a.document_id = 'new'"); r.Total != 0 {
+		t.Fatal("resurrected expired edge")
+	}
+	if _, err = db.SnapshotAtLSN(ctx, old); !errors.Is(err, ErrRetentionExpired) {
+		t.Fatalf("retention floor: %v", err)
+	}
+}
+
+func TestPagedRetainedGraphSuffix(t *testing.T) {
+	db, _ := pagedDocuments(t, true)
+	path := db.config.StoragePath
+	ctx := context.Background()
+	documentQuery(t, db, "INSERT INTO entities (id,document_id,kind) VALUES ('retired','new','note')")
+	documentQuery(t, db, "INSERT INTO GRAPH_EDGES VALUES ('retired','DOC_LINK','c')")
+	documentQuery(t, db, "DELETE FROM entities WHERE id='retired'")
+	documentQuery(t, db, "INSERT INTO entities (id,document_id,kind) VALUES ('live','new','note')")
+	documentQuery(t, db, "INSERT INTO GRAPH_EDGES VALUES ('live','DOC_LINK','c')")
+	if err := db.storage.(*singlefile.Engine).Compact(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, c := openIndexedDocuments(t, path)
+	if _, ok := c.currentIndex().(*pagedPrimary); !ok {
+		t.Fatalf("full recovery: %T", c.currentIndex())
+	}
+	if r := documentQuery(t, db, documentJoin+"a.document_id = 'new'"); r.Total != 1 || r.Results[0].ID != "live|c" {
+		t.Fatal("wrong active edges")
+	}
+	if _, err := c.Get(ctx, "retired"); err == nil {
+		t.Fatal("deleted row visible")
+	}
+}
+
+func TestPagedReclaimRejectsShortReplay(t *testing.T) {
+	db, _ := pagedDocuments(t, true)
+	path := db.config.StoragePath
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	documentQuery(t, db, "UPDATE entities SET document_id='other' WHERE id='a'")
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.WriteAt([]byte{0, 0, 0, 0}, before.Size()); err != nil {
+		t.Fatal(err)
+	}
+	if err = f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err = db.storage.(*singlefile.Engine).Compact(); !errors.Is(err, singlefile.ErrPageCorrupt) {
+		t.Fatalf("accepted incomplete replay: %v", err)
+	}
+	after, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(before, after) {
+		t.Fatal("published incomplete checkpoint")
 	}
 }

@@ -304,6 +304,10 @@ func (d *demandView) runLookup(name, id string) (runRow, bool, error) {
 			return v, true, nil
 		}
 	}
+	if c := d.Collections[name]; c != nil {
+		v, ok := c.Deleted[id]
+		return v, ok, nil
+	}
 	return runRow{}, false, nil
 }
 
@@ -356,6 +360,9 @@ func (d *demandView) runIdentity(name string, ord uint32, node uint64) (string, 
 		}
 	}
 	if node != 0 {
+		if slices.Contains(d.Tombstones, node) {
+			return "", "", storage.ErrTombstonedGraphNodeID
+		}
 		return d.identify(d.Nodes, node)
 	}
 	return d.identify(d.Collections[name].Ordinals, uint64(ord))

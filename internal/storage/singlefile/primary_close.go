@@ -31,7 +31,7 @@ type CloseImage struct {
 func (e *Engine) CloseFrontier() (uint64, bool) {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	return e.lastLSN.Load(), (e.dirty || e.catalogDirty) && !e.keepPagedWAL()
+	return e.lastLSN.Load(), e.reclaimDueLocked() || ((e.dirty || e.catalogDirty) && !e.keepPagedWAL())
 }
 
 func (e *Engine) frozenIndexes(state *persistedState, lsn uint64) []indexBlockEntry {
@@ -63,4 +63,20 @@ func (e *Engine) ReconcilePrimary(name string, reconcile func(uint64, func([]byt
 		}
 		return r.Ordinal, uint32(r.Version), r.GraphNodeID, true
 	})
+}
+
+// CompactWithFrozenIndexes avoids calling back into the live database
+// while holding the engine lock. Non-B-tree indexes rebuild on reopen.
+func (e *Engine) CompactWithFrozenIndexes(images map[string]CloseImage) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed.Load() {
+		return fmt.Errorf("compact: database is closed")
+	}
+	if images == nil {
+		images = make(map[string]CloseImage)
+	}
+	e.closeImages = images
+	defer func() { e.closeImages = nil }()
+	return e.compactFile()
 }

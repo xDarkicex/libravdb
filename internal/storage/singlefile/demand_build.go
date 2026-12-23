@@ -16,8 +16,9 @@ import (
 // independently protected root without scanning the index block. All offsets
 // are relative to the index payload except the v10 payload page table.
 const (
-	demandMagic = "LVPG0001"
-	demandType  = 253
+	demandMagic        = "LVPG0001"
+	demandHistoryMagic = "LVPG0002"
+	demandType         = 253
 	// Persisted IndexType for an ordered primary tree.
 	demandBTree = 3
 	// Name length, type, version, LSN and payload length.
@@ -30,6 +31,7 @@ type leaf struct {
 	Span  extent
 }
 type pagedCollection struct {
+	Deleted                     map[string]runRow
 	Config                      storage.CollectionConfig
 	ID, Created, Updated, Count uint64
 	Next                        uint32
@@ -42,10 +44,12 @@ type graphLeaf struct {
 	Span        extent
 }
 type graphDirectory struct {
+	Tail  []storage.GraphRow
 	Count uint32
 	Lists [2][]graphLeaf
 }
 type demandRoot struct {
+	Tombstones                                                        []uint64
 	LSN, Tx, NextNode, NextCollection, GraphBytes, Oldest, CatalogLSN uint64
 	SnapshotCRC                                                       uint32
 	Catalog                                                           []byte
@@ -87,7 +91,8 @@ func (b *demandBuilder) slots(ids []uint64) []extent {
 // A locator packs a collection number, primary leaf number and byte offset.
 // Payloads already in v10 pages are referenced directly, never copied.
 func (b *demandBuilder) records(s *persistedState, snapshot []byte) bool {
-	if len(s.TombstonedGraphNodeIDs) > 0 || s.NextGraphNodeID > uint64(len(snapshot))/8 || s.NextGraphNodeID > 1<<26 {
+	b.root.Tombstones = s.TombstonedGraphNodeIDs
+	if s.NextGraphNodeID > uint64(len(snapshot))/8 || s.NextGraphNodeID > 1<<26 {
 		return false
 	}
 	nodes := make([]uint64, s.NextGraphNodeID+1)
@@ -119,7 +124,13 @@ func (b *demandBuilder) records(s *persistedState, snapshot []byte) bool {
 				off += binary.LittleEndian.Uint32(snapshot[pageHeader+off:])
 			}
 			if r.Deleted {
-				return false
+				// Reinsertions need the original version and ordinal even when
+				// no live primary leaf contains this key.
+				if pc.Deleted == nil {
+					pc.Deleted = make(map[string]runRow)
+				}
+				pc.Deleted[id] = runRow{Version: r.Version, Created: r.CreatedLSN, Updated: r.UpdatedLSN, Node: r.GraphNodeID, Ordinal: r.Ordinal, Deleted: true}
+				continue
 			}
 			if len(page.Buf) >= 16384 {
 				flush()
@@ -170,13 +181,17 @@ func (b *demandBuilder) records(s *persistedState, snapshot []byte) bool {
 }
 
 func (b *demandBuilder) graph(owner string, rows []storage.GraphRow) bool {
-	dir := &graphDirectory{Count: uint32(len(rows))}
+	// A drop or removal must see the preceding adjacency. Keep the
+	// add-only prefix paged and replay the suffix in original order.
+	dir := &graphDirectory{}
+	if i := slices.IndexFunc(rows, func(r storage.GraphRow) bool { return r.Op != storage.GraphAdd }); i >= 0 {
+		dir.Tail = rows[i:]
+		rows = rows[:i]
+	}
+	dir.Count = uint32(len(rows))
 	b.root.Graph[owner] = dir
 	order := make([]int, len(rows))
-	for i, r := range rows {
-		if r.Op != storage.GraphAdd {
-			return false
-		}
+	for i := range rows {
 		order[i] = i
 	}
 	for direction := range 2 {
@@ -286,7 +301,23 @@ func (e *Engine) demandBlock(snapshot, block []byte, graphBytes int, hasGraph bo
 	span := b.add(root.Bytes())
 	b.data.WriteUint32(span.Size)
 	b.data.WriteUint32(span.CRC)
-	b.data.Buf = append(b.data.Buf, demandMagic...)
+	// Older readers must fall back to the authoritative snapshot and
+	// graph WAL rather than silently ignoring the additional root fields.
+	magic := demandMagic
+	if len(b.root.Tombstones) > 0 {
+		magic = demandHistoryMagic
+	}
+	for _, c := range b.root.Collections {
+		if len(c.Deleted) > 0 {
+			magic = demandHistoryMagic
+		}
+	}
+	for _, g := range b.root.Graph {
+		if len(g.Tail) > 0 {
+			magic = demandHistoryMagic
+		}
+	}
+	b.data.Buf = append(b.data.Buf, magic...)
 	extra := indexBlockEntry{indexType: demandType, indexVersion: 1, payload: b.data.Buf, payloadChecksum: crc32.Checksum(b.data.Buf, castagnoli)}
 	if !fitsGraph(entries, extra) {
 		return block

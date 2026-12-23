@@ -57,6 +57,9 @@ With a positive `WithTemporalRetention`, calling `CompactHistory` computes
 the cutoff, limits it to the oldest pinned snapshot on the handle and
 publishes the retained state using the storage engine's compaction path.
 Plan for a full snapshot rewrite when explicitly pruning history.
+To avoid lock inversion with concurrent queries, explicit history
+compaction captures synchronous B-tree images before taking the
+engine publication lock. Other primary indexes rebuild on reopen.
 
 For ordinary synchronous writes on a paged checkpoint, every fourth
 incremental checkpoint also attempts a lossless rewrite of the WAL tail.
@@ -70,7 +73,34 @@ writer truncates that copy, syncs it, replaces the database atomically and
 syncs the parent directory. Existing readers keep their original mappings.
 The database needs no persistent sidecar. Without clone support, or when
 the section to rewrite exceeds 64 MiB, the writer skips this optimization.
-Use `Vacuum` for a full rewrite.
+### Automatic reclamation on close
+
+A synchronous writer opened from a paged checkpoint measures the entire
+tail after the base image, including compressed WAL and incremental
+directories. At 64 MiB or more, an ordinary data-writing close freezes
+primary indexes and rewrites the retained snapshot under the writer lock.
+The threshold applies across process restarts. A single transaction or
+a long-running handle can exceed it before close. Read-only activity
+does not trigger the rewrite. Catalog and community changes use the
+regular checkpoint path.
+
+The writer validates replay through the committed frontier before
+publishing. With positive retention, it keeps the last commit at or
+before the cutoff and all newer versions. The earliest pin on this
+handle limits pruning. If the pin lock is busy, the rewrite preserves
+all history. With zero retention all versions move into the snapshot.
+Eligible expired graph transactions that added an edge from a new
+source and then dropped that source are removed as a pair. The graph
+WAL needed to reconstruct other topology and history remains in the
+base. Changefeed entries and retired node identities survive.
+
+Budget for a temporary sibling large enough for the replacement, and
+for synchronous close latency proportional to database size. The writer
+syncs the new file, atomically replaces the old generation and syncs the
+parent directory. Check close errors. The existing 2 GiB snapshot chunk
+limit still applies. Live data, retained history, graph operations and
+the changefeed can grow the database even as the active tail resets.
+Use `Vacuum` to request a full rewrite explicitly.
 
 **Compatibility.** Before upgrading writers, upgrade all readers that
 share a database. A packed WAL can upgrade the file header to version 3.

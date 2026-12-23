@@ -322,6 +322,28 @@ func WithTemporalRetention(d time.Duration) Option {
 // Returns the new oldestRetainedLSN after compaction, or 0 if nothing was
 // pruned.
 func (db *Database) CompactHistory(ctx context.Context) (uint64, error) {
+	boundary, err := db.pruneHistory(ctx)
+	if err != nil || boundary == 0 {
+		return boundary, err
+	}
+	store, ok := db.storage.(*singlefile.Engine)
+	if !ok {
+		return boundary, nil
+	}
+	// The engine now rejects pins below the published in-memory boundary.
+	// Release the pin lock before consulting the database and collections.
+	db.mu.RLock()
+	if db.closed {
+		db.mu.RUnlock()
+		return boundary, ErrDatabaseClosed
+	}
+	lsn, _ := store.CloseFrontier()
+	images := db.freezePrimaries(lsn)
+	db.mu.RUnlock()
+	return boundary, store.CompactWithFrozenIndexes(images)
+}
+
+func (db *Database) pruneHistory(ctx context.Context) (uint64, error) {
 	type compactor interface {
 		CompactTemporalHistory(retainLSN uint64) (uint64, error)
 	}
@@ -347,18 +369,7 @@ func (db *Database) CompactHistory(ctx context.Context) (uint64, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	newBoundary, err := eng.CompactTemporalHistory(boundary)
-	if err != nil {
-		return 0, err
-	}
-	// Persist the retained snapshot and remove superseded WAL using the
-	// engine's atomic replacement protocol while the pin floor is stable.
-	if store, ok := db.storage.(*singlefile.Engine); ok {
-		if err := store.Compact(); err != nil {
-			return newBoundary, err
-		}
-	}
-	return newBoundary, nil
+	return eng.CompactTemporalHistory(boundary)
 }
 
 func (db *Database) computeRetentionBoundary() uint64 {

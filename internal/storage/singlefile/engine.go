@@ -435,6 +435,7 @@ type indexBlockEntry struct {
 
 // Engine is the single-file storage engine.
 type Engine struct {
+	pagedBaseEnd      int64 // survives temporal reads that materialize a paged handle
 	demand            *demandView
 	paged             atomic.Bool
 	repeatScratch     atomic.Pointer[[]*recordValue]
@@ -593,6 +594,10 @@ func (e *Engine) CompactTemporalHistory(retainLSN uint64) (uint64, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
+	return e.pruneHistoryLocked(retainLSN), nil
+}
+
+func (e *Engine) pruneHistoryLocked(retainLSN uint64) uint64 {
 	e.changeGeneration++
 	prunedRecords := 0
 	prunedEdges := 0
@@ -648,7 +653,7 @@ func (e *Engine) CompactTemporalHistory(retainLSN uint64) (uint64, error) {
 
 	_ = prunedRecords
 	_ = prunedEdges
-	return e.oldestRetainedLSN, nil
+	return e.oldestRetainedLSN
 }
 
 // OldestRetained returns the earliest timestamp and LSN still available.
@@ -3382,8 +3387,10 @@ func (e *Engine) applyRecordDelete(collectionName, id string, lsn uint64) {
 	if int(current.Ordinal) < len(collection.ordinalToID) {
 		collection.ordinalToID[current.Ordinal] = ""
 	}
-	if e.reverseDir != nil && current.GraphNodeID != 0 {
+	if current.GraphNodeID != 0 {
 		e.rememberTombstonedGraphNodeID(current.GraphNodeID)
+	}
+	if e.reverseDir != nil && current.GraphNodeID != 0 {
 		if err := e.reverseDir.tombstone(current.GraphNodeID); err != nil {
 			_ = err
 		}
@@ -4789,6 +4796,12 @@ func (e *Engine) compactThroughLocked(prepared []byte, prefix *checkpointPoint, 
 		return fmt.Errorf("compact: preserve graph WAL: %w", err)
 	}
 
+	if prefix == nil && prepared == nil {
+		graphWAL, err = pruneClosedGraph(graphWAL, e.oldestRetainedLSN)
+		if err != nil {
+			return fmt.Errorf("compact graph history: %w", err)
+		}
+	}
 	indexBlock, indexChecksum, err := e.indexesWithGraph(e.state, applied, prepared == nil, graphWAL, true)
 	if err != nil {
 		return fmt.Errorf("serialize indexes: %w", err)
@@ -4972,6 +4985,7 @@ func (e *Engine) compactThroughLocked(prepared []byte, prefix *checkpointPoint, 
 		return err
 	}
 	e.walAppliedOffset = stat.Size()
+	e.pagedBaseEnd = 0
 	e.refreshPending = nil
 	if prefix != nil {
 		e.dirtyBytes -= prefix.bytes
@@ -5380,6 +5394,10 @@ func (e *Engine) ResolveTimestamp(t time.Time) (uint64, time.Time, error) {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 
+	return e.resolveTimestampLocked(t)
+}
+
+func (e *Engine) resolveTimestampLocked(t time.Time) (uint64, time.Time, error) {
 	if len(e.commitCatalog) == 0 {
 		return 0, time.Time{}, ErrNoCommits
 	}
@@ -7221,6 +7239,11 @@ func (e *Engine) Close() error { return e.CloseWithIndexes(nil) }
 
 // CloseWithIndexes accepts frozen primary images captured before collection teardown.
 func (e *Engine) CloseWithIndexes(images map[string]CloseImage) error {
+	return e.CloseRetaining(images, 0, 0)
+}
+
+// CloseRetaining uses the caller's stable pin floor for automatic pruning.
+func (e *Engine) CloseRetaining(images map[string]CloseImage, retention time.Duration, pin uint64) error {
 	// Cancel the engine context to stop the batch flusher.
 	e.cancel()
 	e.mu.RLock()
@@ -7242,11 +7265,15 @@ func (e *Engine) CloseWithIndexes(images map[string]CloseImage) error {
 	// The caller owns the database write lock. Only frozen images are
 	// safe here, since the live provider would re-enter that lock.
 	var checkpointErr error
-	if (e.dirty || e.catalogDirty) && !e.keepPagedWAL() {
+	if e.reclaimDueLocked() || ((e.dirty || e.catalogDirty) && !e.keepPagedWAL()) {
 		saved := e.indexProvider
 		e.indexProvider = nil
 		e.closeImages = images
-		checkpointErr = e.checkpointLocked()
+		if e.reclaimDueLocked() {
+			checkpointErr = e.reclaimLocked(retention, pin)
+		} else {
+			checkpointErr = e.checkpointLocked()
+		}
 		e.closeImages = nil
 		e.indexProvider = saved
 	}

@@ -39,13 +39,28 @@ func (db *Database) prepareStorageClose() func() error {
 	if !dirty {
 		return engine.Close
 	}
+	images := db.freezePrimaries(lsn)
+	return func() error {
+		// Never wait for snapshot registration while holding the database lock.
+		// If it is busy, preserve all history for this cycle.
+		if d := db.config.Temporal.RetainDuration; d > 0 && db.activeSnaps.mu.TryLock() {
+			defer db.activeSnaps.mu.Unlock()
+			return engine.CloseRetaining(images, d, db.activeSnaps.minLSN)
+		}
+		return engine.CloseWithIndexes(images)
+	}
+}
+
+// Caller holds db.mu. The engine rejects images if a newer writer
+// advances the frontier before the checkpoint lock is acquired.
+func (db *Database) freezePrimaries(lsn uint64) map[string]singlefile.CloseImage {
 	images := make(map[string]singlefile.CloseImage)
 	for name, c := range db.collections {
 		if img, ok := c.freezeBTree(lsn); ok {
 			images[name] = img
 		}
 	}
-	return func() error { return engine.CloseWithIndexes(images) }
+	return images
 }
 
 func (c *Collection) freezeBTree(lsn uint64) (singlefile.CloseImage, bool) {

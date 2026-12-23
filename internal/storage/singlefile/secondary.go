@@ -34,7 +34,7 @@ func (e *Engine) checkpointIndexes(state *persistedState, lsn uint64, vectors bo
 func (e *Engine) encodeCheckpointIndexes(state *persistedState, lsn uint64, vectors bool, graph indexBlockEntry) ([]byte, uint32, error) {
 	entries := e.frozenIndexes(state, lsn)
 	for _, name := range slices.Sorted(maps.Keys(state.Collections)) {
-		if vectors && e.indexProvider != nil {
+		if vectors && e.indexProvider != nil && e.closeImages == nil {
 			entry, present, err := e.serializeIndexEntry(name, lsn)
 			if err != nil {
 				return nil, 0, err

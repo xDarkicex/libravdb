@@ -286,6 +286,11 @@ func (e *Engine) restoreGraphOwner(collection string, t storage.GraphRecoveryTar
 			if err := target.AttachGraphPages(adjacencyPages{d, d.Graph[owner]}); err != nil {
 				return err
 			}
+			for _, row := range d.Graph[owner].Tail {
+				if err := row.Apply(t); err != nil {
+					return err
+				}
+			}
 			delete(d.Graph, owner)
 		}
 		rows := e.graphImage.owners[owner]

@@ -99,7 +99,7 @@ func (e *Engine) openDemand(m *metaPage) *persistedState {
 	}
 	defer runtime.KeepAlive(idx)
 	footer := idx.data[len(idx.data)-20:]
-	if string(footer[8:16]) != demandMagic {
+	if string(footer[8:16]) != demandMagic && string(footer[8:16]) != demandHistoryMagic {
 		return nil
 	}
 	n := int(binary.LittleEndian.Uint32(footer))
@@ -121,7 +121,7 @@ func (e *Engine) openDemand(m *metaPage) *persistedState {
 		return nil
 	}
 	s := &persistedState{
-		NextCollectionID: d.NextCollection, NextGraphNodeID: d.NextNode,
+		TombstonedGraphNodeIDs: d.Tombstones, NextCollectionID: d.NextCollection, NextGraphNodeID: d.NextNode,
 		EdgeKinds: d.Kinds, UndirectedEdgeKinds: d.Undirected,
 		OldestRetainedLSN: d.Oldest, SQLCatalogData: d.Catalog, SQLCatalogLSN: d.CatalogLSN,
 		Collections: make(map[string]*persistedCollection),
@@ -187,6 +187,7 @@ func (e *Engine) attachDemand() error {
 		e.restoredIndexes++
 	}
 	e.lastTxID.Store(d.Tx)
+	e.pagedBaseEnd = d.end()
 	e.walAppliedOffset = d.end()
 	stat, err := e.file.Stat()
 	if err != nil {
@@ -439,6 +440,13 @@ func (e *Engine) materializeLocked() error {
 			freeStateVectorSlabs(s)
 			return err
 		}
+	}
+	// Replay tolerates a torn final append on ordinary open. A covered
+	// frontier is already committed and must never be silently shortened
+	// when materializing it for an atomic replacement.
+	if max(d.LSN, scratch.lastLSN.Load()) < e.lastLSN.Load() {
+		freeStateVectorSlabs(s)
+		return fmt.Errorf("%w: replay stopped before committed frontier", ErrPageCorrupt)
 	}
 	if err := scratch.rebuildReverseDirectoryFromRecords(); err != nil {
 		freeStateVectorSlabs(s)
