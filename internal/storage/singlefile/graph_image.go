@@ -238,7 +238,7 @@ func (e *Engine) graphCheckpoint(raw []byte, lsn uint64, relocated bool) (indexB
 	return graphEntry(raw, lsn, e.lastTxID.Load(), skip)
 }
 
-func (e *Engine) snapshotIndexes(applied uint64, prefix *checkpointPoint, snapshot []byte) ([]byte, uint32, error) {
+func (e *Engine) snapshotIndexes(applied uint64, prefix *checkpointPoint, snapshot []byte, offsets map[uint64]int) ([]byte, uint32, error) {
 	if prefix != nil {
 		raw, err := e.graphWALThrough(prefix.offset)
 		if err != nil {
@@ -262,7 +262,7 @@ func (e *Engine) snapshotIndexes(applied uint64, prefix *checkpointPoint, snapsh
 		return nil, 0, err
 	}
 	if len(snapshot) > 0 && snapshot[0] == pageCodec {
-		block = e.demandBlock(snapshot, block, 0, len(raw) > 0)
+		block = e.demandBlock(snapshot, block, 0, len(raw) > 0, offsets)
 		checksum = crc32.Checksum(block, castagnoli)
 	}
 	return block, checksum, nil

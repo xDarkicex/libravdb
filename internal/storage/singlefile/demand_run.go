@@ -11,6 +11,7 @@ const runBytes = 1 << 20
 const runTransactions = 512
 
 type pagedRun struct {
+	History             []historyPage
 	Intervals           uint32
 	PackedThrough       int64
 	Free                []freeSlot
@@ -95,6 +96,7 @@ func (e *Engine) prepareRun(start int64, base uint64, graph, tombs int) error {
 	if dirs := e.demand.directories; len(dirs) > 0 {
 		r.Intervals += dirs[0].Intervals
 		r.PackedThrough = dirs[0].PackedThrough
+		r.History = dirs[0].History
 	}
 	e.demand.packDue = r.Intervals%packInterval == 0
 	data, err := encodeRunDirectory(&r)
@@ -110,6 +112,9 @@ func (e *Engine) prepareRun(start int64, base uint64, graph, tombs int) error {
 
 func (e *Engine) restoreRuns() error {
 	dirs := e.demand.directories
+	if len(dirs) == 1 {
+		e.demand.history.pages = dirs[0].History
+	}
 	for i := len(dirs) - 1; i >= 0; i-- {
 		r := dirs[i]
 		for name, a := range r.Collections {

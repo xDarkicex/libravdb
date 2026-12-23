@@ -880,3 +880,72 @@ func TestPagedUnlimitedHistoryCheckpoints(t *testing.T) {
 		}
 	}
 }
+
+func TestPagedHistoricalPoints(t *testing.T) {
+	ctx := t.Context()
+	db, c := pagedDocuments(t, true)
+	path := db.config.StoragePath
+	var lsns []uint64
+	for i := range 131 {
+		if err := c.Update(ctx, "a", nil, map[string]any{"kind": fmt.Sprint(i), "document_id": "page1"}); err != nil {
+			t.Fatal(err)
+		}
+		lsn, err := db.LatestCommitLSN(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lsns = append(lsns, lsn)
+	}
+	if err := c.Delete(ctx, "a"); err != nil {
+		t.Fatal(err)
+	}
+	deleted, err := db.LatestCommitLSN(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Vacuum(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, c = openIndexedDocuments(t, path)
+	eng := db.storage.(*singlefile.Engine)
+	for _, i := range []int{0, 65, 127, 128, 130} {
+		snap, err := db.SnapshotAtLSN(ctx, lsns[i])
+		if err != nil {
+			t.Fatal(err)
+		}
+		at, err := db.SnapshotAt(ctx, snap.Timestamp)
+		snap.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		at.Close()
+		if at.LSN != lsns[i] {
+			t.Fatal("timestamp", i, at.LSN, lsns[i])
+		}
+		got, err := c.GetAtLSN(ctx, "a", lsns[i])
+		if err != nil || got == nil || got.Metadata["kind"] != fmt.Sprint(i) {
+			t.Fatal(i, err)
+		}
+		if !eng.RecoveryStats().Paged {
+			t.Fatal("materialized snapshot", i)
+		}
+	}
+	if got, err := c.GetAtLSN(ctx, "a", deleted); err != nil || got != nil {
+		t.Fatal("deleted row visible", err)
+	}
+	for _, tc := range []struct {
+		where string
+		count int
+	}{{"id='a'", 1}, {"id='a' AND kind='wrong'", 0}, {"id='a' LIMIT 1 OFFSET 1", 0}, {"id='missing'", 0}} {
+		result, err := db.QueryAtLSN(ctx, lsns[0], "SELECT id,kind FROM entities WHERE "+tc.where, nil, nil)
+		if err != nil || result.Total != tc.count {
+			t.Fatal(tc.where, result, err)
+		}
+		if !eng.RecoveryStats().Paged {
+			t.Fatal("historical point query materialized snapshot", tc.where)
+		}
+	}
+}

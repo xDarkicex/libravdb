@@ -31,6 +31,8 @@ type leaf struct {
 	Span  extent
 }
 type pagedCollection struct {
+	CreatedPages                []extent
+	Versions                    []versionLeaf
 	Deleted                     map[string]runRow
 	Config                      storage.CollectionConfig
 	ID, Created, Updated, Count uint64
@@ -49,6 +51,7 @@ type graphDirectory struct {
 	Lists [2][]graphLeaf
 }
 type demandRoot struct {
+	CommitPages                                                       []commitLeaf
 	Tombstones                                                        []uint64
 	LSN, Tx, NextNode, NextCollection, GraphBytes, Oldest, CatalogLSN uint64
 	SnapshotCRC                                                       uint32
@@ -235,7 +238,7 @@ func (b *demandBuilder) graph(owner string, rows []storage.GraphRow) bool {
 	return true
 }
 
-func (e *Engine) demandBlock(snapshot, block []byte, graphBytes int, hasGraph bool) []byte {
+func (e *Engine) demandBlock(snapshot, block []byte, graphBytes int, hasGraph bool, offsets map[uint64]int) []byte {
 	if len(snapshot) < pageHeader || snapshot[0] != pageCodec || len(block) < 12 {
 		return block
 	}
@@ -256,7 +259,7 @@ func (e *Engine) demandBlock(snapshot, block []byte, graphBytes int, hasGraph bo
 	if n := len(s.CommitCatalog); n > 0 {
 		b.root.Last = s.CommitCatalog[n-1]
 	}
-	if !b.records(s, snapshot) {
+	if !b.records(s, snapshot) || !b.snapshotHistory(s, snapshot, offsets) {
 		return block
 	}
 	pos := 12

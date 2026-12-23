@@ -306,6 +306,7 @@ func (e *Engine) TryReplaceBase(retention time.Duration, pin uint64) (bool, erro
 		return false, err
 	}
 	off := d.end() + int64(len(wal))
+	root.History = nil // Folding rewrites frame offsets.
 	payload, err := root.relocate(off)
 	if err != nil {
 		return false, err

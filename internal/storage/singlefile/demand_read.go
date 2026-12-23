@@ -18,6 +18,7 @@ import (
 )
 
 type demandView struct {
+	history            historyIndex
 	seal               baseSeal
 	initialGraphFrames int
 	packDue            bool
@@ -315,6 +316,10 @@ func (d *demandView) lookup(name, id string) (*recordValue, error) {
 		}
 		return v.record()
 	}
+	return d.baseLookup(name, id)
+}
+func (d *demandView) baseLookup(name, id string) (*recordValue, error) {
+	defer runtime.KeepAlive(d)
 	row, err := d.basePrimary(name, id)
 	if err != nil {
 		return nil, err
@@ -406,7 +411,7 @@ func (l primaryLeaf) find(id string) (primaryRow, error) {
 	return row, nil
 }
 
-// Scans, historical reads, and checkpoints need the full directory. Rebuild
+// Scans, unindexed history and checkpoints need the full directory. Rebuild
 // privately from the snapshot and this handle’s committed WAL frontier.
 // Graph targets already own the suffix, so scratch has no live targets.
 func (e *Engine) materialize() error {

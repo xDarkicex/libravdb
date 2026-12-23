@@ -46,14 +46,22 @@ func encodeStateBinary(state *persistedState) ([]byte, error) {
 }
 
 func encodeStateSized(state *persistedState, size int) ([]byte, error) {
+	return encodeIndexedSized(state, size, nil)
+}
+
+func encodeIndexedSized(state *persistedState, size int, offsets map[uint64]int) ([]byte, error) {
 	enc := util.AcquireBinaryEncoder(size)
 	defer util.ReleaseBinaryEncoder(enc)
-	return encodeStateInto(state, enc)
+	return encodeIndexedState(state, enc, offsets)
 }
 
 func encodeStateInto(state *persistedState, enc *util.BinaryEncoder) ([]byte, error) {
+	return encodeIndexedState(state, enc, nil)
+}
+
+func encodeIndexedState(state *persistedState, enc *util.BinaryEncoder, offsets map[uint64]int) ([]byte, error) {
 	if usePageCodec(state) {
-		return encodePagedState(state, enc)
+		return encodePagedState(state, enc, offsets)
 	}
 	return encodeDirectory(state, enc, nil)
 }
@@ -971,6 +979,9 @@ func writeCollection(enc *util.BinaryEncoder, collection *persistedCollection, p
 		if err := pages.write(enc, record); err != nil {
 			return err
 		}
+	}
+	if pages != nil && pages.historyOffsets != nil {
+		pages.historyOffsets[collection.ID] = len(enc.Buf)
 	}
 	return writeSnapshotHistory(enc, collection)
 }

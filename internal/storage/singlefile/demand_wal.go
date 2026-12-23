@@ -56,7 +56,7 @@ func (e *Engine) keepPagedWAL() bool {
 }
 
 // Seed only the prior rows a write needs. Reads check this map first,
-// including tombstones. Historical operations restore the full base and
+// including tombstones. Unindexed historical operations restore the base and
 // replay the exact WAL prefix instead of relying on these partial histories.
 func (e *Engine) seedRow(name, id string) error {
 	if e.demand == nil {

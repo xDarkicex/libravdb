@@ -23,15 +23,16 @@ const (
 )
 
 type pageWriter struct {
-	data  *util.BinaryEncoder
-	ends  []uint32
-	start int
+	historyOffsets map[uint64]int
+	data           *util.BinaryEncoder
+	ends           []uint32
+	start          int
 }
 
-func encodePagedState(state *persistedState, enc *util.BinaryEncoder) ([]byte, error) {
+func encodePagedState(state *persistedState, enc *util.BinaryEncoder, offsets map[uint64]int) ([]byte, error) {
 	enc.AppendByte(pageCodec)
 	enc.WriteUint64(0)
-	w := pageWriter{data: enc, start: pageHeader}
+	w := pageWriter{data: enc, start: pageHeader, historyOffsets: offsets}
 	root, err := encodeDirectory(state, &util.BinaryEncoder{}, &w)
 	if err != nil {
 		return nil, err
@@ -45,6 +46,11 @@ func encodePagedState(state *persistedState, enc *util.BinaryEncoder) ([]byte, e
 		enc.WriteUint32(end)
 		enc.WriteUint32(crc32.Checksum(data[start:end], castagnoli))
 		start = end
+	}
+	// References in the demand directory are relative to the mapped
+	// region following pageHeader. The v9 codec byte is omitted.
+	for id, off := range offsets {
+		offsets[id] = off + len(enc.Buf) - pageHeader - 1
 	}
 	enc.Buf = append(enc.Buf, root[1:]...)
 	if len(enc.Buf) > maxChunkSize {

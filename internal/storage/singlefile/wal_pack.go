@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"runtime"
+	"sync"
 )
 
 // Header v3 fences readers that cannot expand compressed record puts.
@@ -39,7 +40,8 @@ func expandPackedPut(b []byte) ([]byte, error) {
 // puts. Only explicit CompactHistory may move the retention boundary.
 func packWAL(raw []byte) ([]byte, bool, error) {
 	var out, buf bytes.Buffer
-	var z *flate.Writer
+	out.Grow(min(len(raw), 4<<20))
+	var speed, literals *flate.Writer
 	compressed := false
 	le := binary.LittleEndian
 	for len(raw) > 0 {
@@ -80,9 +82,15 @@ func packWAL(raw []byte) ([]byte, bool, error) {
 			buf.Write(id)
 			rest = body[len(id):]
 		}
+		level, writer := flate.BestSpeed, &speed
+		if literalHeavy(rest) {
+			level, writer = flate.HuffmanOnly, &literals
+		}
+		z := *writer
 		if z == nil {
 			var err error
-			z, err = flate.NewWriter(&buf, flate.BestSpeed)
+			z, err = flate.NewWriter(&buf, level)
+			*writer = z
 			if err != nil {
 				return nil, false, err
 			}
@@ -175,37 +183,68 @@ func (e *Engine) packTailLocked(d *demandView) error {
 		return nil
 	}
 	raw := root.mapping.data[start-d.end() : root.End-d.end()]
+	// On the lossless path publication is unconditional. Prepare the
+	// private clone while the CPU compresses the immutable source. Join
+	// before any exit so failed validation cannot leak a temporary file.
+	var tmp *os.File
+	var cloneErr error
+	var ready sync.WaitGroup
+	prepare := func() {
+		tmp, cloneErr = cloneForPack(e.file, e.path)
+		if cloneErr == nil {
+			cloneErr = tmp.Truncate(start)
+		}
+	}
+	if promote {
+		ready.Go(prepare)
+	}
+	published := false
+	defer func() {
+		ready.Wait()
+		if !published && tmp != nil {
+			tmp.Close()
+			os.Remove(tmp.Name())
+		}
+	}()
 	wal, compressed, err := packWAL(raw)
 	if err != nil {
 		return err
 	}
 	off := start + int64(len(wal))
+	var history []byte
+	if promote {
+		history, err = view.packHistory(wal, start)
+		if err != nil {
+			return err
+		}
+		if len(history) > 0 {
+			off += 16 + int64(len(history))
+		}
+	}
 	payload, err := root.relocate(off)
 	if err != nil {
 		return err
 	}
 	final := off + 16 + int64(len(payload))
-	if final >= size && !promote {
-		return nil
-	}
-	tmp, err := cloneForPack(e.file, e.path)
-	if err != nil {
-		return err
-	}
-	published := false
-	defer func() {
-		if !published {
-			tmp.Close()
-			os.Remove(tmp.Name())
+	if !promote {
+		if final >= size {
+			return nil
 		}
-	}()
-	if err = tmp.Truncate(start); err != nil {
-		return err
+		prepare()
+	}
+	ready.Wait()
+	if cloneErr != nil {
+		return cloneErr
 	}
 	if err = writeFullAt(tmp, wal, start); err != nil {
 		return err
 	}
 	dst := Engine{file: tmp}
+	if len(history) > 0 {
+		if _, err = dst.appendChunkLocked(directoryChunk, history); err != nil {
+			return err
+		}
+	}
 	if _, err = dst.appendChunkLocked(directoryChunk, payload); err != nil {
 		return err
 	}
@@ -242,6 +281,8 @@ func (e *Engine) packTailLocked(d *demandView) error {
 	if promote {
 		e.seal, d.seal = seal, seal
 		e.pagedBaseEnd = final
+		d.history.pages = root.History
+		d.history.through = 0
 		if traceEnabled() {
 			fmt.Fprintf(os.Stderr, "singlefile: history_checkpoint start=%d offset=%d end=%d oldest=%d\n", start, off, final, seal.Floor)
 		}
@@ -254,4 +295,24 @@ func (e *Engine) packTailLocked(d *demandView) error {
 		return err
 	}
 	return nil
+}
+
+// For large payloads with few repeated words, the LZ match search adds
+// latency without much compression. Sample disjoint four-byte words and
+// keep the normal compressor for repetitive input.
+func literalHeavy(data []byte) bool {
+	if len(data) < 64<<10 {
+		return false
+	}
+	var seen [1024]uint32
+	repeats := 0
+	for i := len(data) / 2; i < len(data)/2+4096; i += 4 {
+		w := binary.LittleEndian.Uint32(data[i:])
+		slot := (w * 2654435761) >> 22
+		if seen[slot] == w {
+			repeats++
+		}
+		seen[slot] = w
+	}
+	return repeats < 8
 }

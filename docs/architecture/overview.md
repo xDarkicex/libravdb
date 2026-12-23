@@ -74,6 +74,28 @@ syncs the parent directory. Existing readers keep their original mappings.
 The database needs no persistent sidecar. Without clone support, or when
 the section to rewrite exceeds 64 MiB, the writer skips this optimization.
 
+### Historical point reads
+
+On a paged database with unlimited retention, each eligible lossless pack
+adds an optional history index inside the same file. Each page covers one
+interval of committed transactions. It records commit times, row versions,
+deletions and offsets into the existing WAL. The directory stores the LSN
+and timestamp bounds and a small key filter per interval. A point read
+checks the selected index page and the referenced record before decoding
+it. A request newer than the last indexed commit can build a temporary
+index of the unsealed suffix, limited to 16 MiB and cached until a write.
+
+New synchronous paged snapshots also index the commit catalog, row creation
+times and archived versions. These indexes reference the existing snapshot
+payloads. Use `GetAtLSN` or a historical SQL query with an exact string ID
+predicate to read a single row. Additional predicates still apply. Numeric
+ID comparisons, disjunctions and general scans retain scan semantics.
+
+An older file needs no conversion. Unindexed history, unsupported encodings
+such as repeat anchors, pruned history and large uncovered tails can require
+full materialization. A new vacuum can index older versions, subject to the
+snapshot size limit. The optional pages use the existing directory framing.
+
 ### Automatic checkpoints and reclamation
 
 With the default unlimited retention, a synchronous paged writer promotes
@@ -84,8 +106,8 @@ directories and copies the new transactions and reachable pages. The
 header records the new directory bounds and preserves the existing
 history floor, even when switching from positive retention. Only bytes
 after this durable checkpoint count toward the 64 MiB fallback. Ordinary
-reopen uses the directory and replays its suffix. Historical reads can
-still materialize the original snapshot and replay all retained frames.
+reopen uses the directory and replays its suffix. If no history index covers a read, the engine can still reconstruct it
+from the original snapshot and retained frames.
 Storage grows with history even when the live key set stays constant.
 
 With positive retention, a synchronous paged writer measures the entire
@@ -109,7 +131,9 @@ At 64 MiB or more, if incremental replacement cannot proceed, the writer
 freezes primary indexes and rewrites the retained snapshot under lock.
 The threshold applies across process restarts. A single transaction or
 a long-running handle can exceed it before close. Read-only activity
-does not trigger the rewrite. Catalog and community changes use the
+does not trigger the rewrite. A synchronous paged close can skip a
+redundant sync only when the same file and append position were already
+synced by the commit. Catalog and community changes use the
 regular checkpoint path.
 
 The writer validates replay through the committed frontier before

@@ -436,6 +436,8 @@ type indexBlockEntry struct {
 
 // Engine is the single-file storage engine.
 type Engine struct {
+	syncedFile        *os.File
+	syncedEnd         int64
 	seal              baseSeal
 	pagedBaseEnd      int64 // survives temporal reads that materialize a paged handle
 	demand            *demandView
@@ -796,6 +798,7 @@ var startBatchFlusher = func(e *Engine) {
 
 // RecoveryStats exposes WAL and derived-index recovery outcomes.
 type RecoveryStats struct {
+	Paged                 bool // Current handle still uses the sparse checkpoint view.
 	ReplayedTransactions  uint64
 	DiscardedTransactions uint64
 	RestoredIndexes       uint64
@@ -3176,6 +3179,14 @@ type temporalRecord struct {
 
 // A nil destination requests only existence.
 func (e *Engine) readRecordAtLSN(collectionName, id string, snapshotLSN uint64, dst *storage.TemporalRecord) (bool, error) {
+	if e.paged.Load() {
+		e.mu.RLock()
+		found, handled, err := e.historyLookupLocked(historyKey{collectionName, id}, snapshotLSN, dst)
+		e.mu.RUnlock()
+		if handled || err != nil {
+			return found, err
+		}
+	}
 	if err := e.materialize(); err != nil {
 		return false, err
 	}
@@ -4105,6 +4116,7 @@ func (e *Engine) publishCheckpointLocked(prepared []byte, prefix *checkpointPoin
 	// The synchronized WAL and its change feed have consumed the write
 	// image. Reuse the arena until the synchronous snapshot append finishes.
 	snapshot := prepared
+	offsets := make(map[uint64]int)
 	var err error
 
 	var scratch *memory.Arena
@@ -4114,10 +4126,10 @@ func (e *Engine) publishCheckpointLocked(prepared []byte, prefix *checkpointPoin
 			var buf []byte
 			buf, scratch, err = e.allocateWALWriteBufferLocked(max(estimated, walWriteArenaSize))
 			if err == nil {
-				snapshot, err = encodeStateInto(e.state, &util.BinaryEncoder{Buf: buf})
+				snapshot, err = encodeIndexedState(e.state, &util.BinaryEncoder{Buf: buf}, offsets)
 			}
 		} else {
-			snapshot, err = encodeStateSized(e.state, estimated)
+			snapshot, err = encodeIndexedSized(e.state, estimated, offsets)
 		}
 		if err != nil {
 			if scratch != nil {
@@ -4140,7 +4152,7 @@ func (e *Engine) publishCheckpointLocked(prepared []byte, prefix *checkpointPoin
 	}
 
 	// STEP 2: serialize and write index chunk (after snapshot, before metapage)
-	indexBlock, indexChecksum, err := e.snapshotIndexes(applied, prefix, snapshot)
+	indexBlock, indexChecksum, err := e.snapshotIndexes(applied, prefix, snapshot, offsets)
 	if err != nil {
 		return fmt.Errorf("serialize indexes: %w", err)
 	}
@@ -4773,13 +4785,14 @@ func (e *Engine) compactFileLocked(prepared []byte) error {
 func (e *Engine) compactThroughLocked(prepared []byte, prefix *checkpointPoint, staged *os.File) error {
 	e.state.SQLCatalogData = e.catalogData
 	snapshot := prepared
+	offsets := make(map[uint64]int)
 	var err error
 	if snapshot == nil {
 		// Vacuum can run before any regular checkpoint. Preserve the same
 		// temporal frontier the append-only checkpoint would publish.
 		e.state.CommitCatalog = append(e.state.CommitCatalog[:0], e.commitCatalog...)
 		e.state.OldestRetainedLSN = e.oldestRetainedLSN
-		snapshot, err = encodeStateBinary(e.state)
+		snapshot, err = encodeIndexedSized(e.state, estimateStateSize(e.state), offsets)
 	}
 	if err != nil {
 		return fmt.Errorf("compact: encode state: %w", err)
@@ -4828,7 +4841,7 @@ func (e *Engine) compactThroughLocked(prepared []byte, prefix *checkpointPoint, 
 		return fmt.Errorf("serialize indexes: %w", err)
 	}
 	if prefix == nil && prepared == nil {
-		indexBlock = e.demandBlock(snapshot, indexBlock, len(graphWAL), len(graphWAL) > 0)
+		indexBlock = e.demandBlock(snapshot, indexBlock, len(graphWAL), len(graphWAL) > 0, offsets)
 		indexChecksum = crc32.Checksum(indexBlock, castagnoli)
 	}
 	tmpFile := staged
@@ -5165,6 +5178,7 @@ func (e *Engine) appendTransactionBufferLocked(records []walRecord, buf []byte, 
 		written += uint64(16 + 40 + len(record.Payload))
 	}
 
+	e.syncedFile = nil
 	var writeErr error
 	var n int
 	if e.walWriteFn != nil {
@@ -5225,6 +5239,9 @@ func (e *Engine) syncWALLocked() error {
 	}
 	if err != nil {
 		return fmt.Errorf("sync WAL: %w", err)
+	}
+	if e.walSyncFn == nil {
+		e.syncedFile, e.syncedEnd = e.file, e.walAppliedOffset
 	}
 	return nil
 }
@@ -5408,6 +5425,13 @@ func (e *Engine) commitTimestampForLSN(lsn uint64) (int64, bool) {
 // ErrRetentionExpired is returned. If t is after the latest commit, the
 // latest commit is returned.
 func (e *Engine) ResolveTimestamp(t time.Time) (uint64, time.Time, error) {
+	if e.paged.Load() {
+		if c, ok, err := e.pagedCommit(0, &t); err != nil {
+			return 0, time.Time{}, err
+		} else if ok {
+			return c.LSN, time.Unix(0, c.Timestamp).UTC(), nil
+		}
+	}
 	if err := e.materialize(); err != nil {
 		return 0, time.Time{}, err
 	}
@@ -5457,6 +5481,13 @@ func (e *Engine) resolveTimestampLocked(t time.Time) (uint64, time.Time, error) 
 
 // ResolveLSN returns the commit timestamp for an exact LSN.
 func (e *Engine) ResolveLSN(lsn uint64) (time.Time, error) {
+	if e.paged.Load() {
+		if c, ok, err := e.pagedCommit(lsn, nil); err != nil {
+			return time.Time{}, err
+		} else if ok {
+			return time.Unix(0, c.Timestamp).UTC(), nil
+		}
+	}
 	if err := e.materialize(); err != nil {
 		return time.Time{}, err
 	}
@@ -7331,7 +7362,9 @@ func (e *Engine) releaseOnClose() error {
 	if err := e.closeWALBuffers(); err != nil {
 		return err
 	}
-	if e.dirty {
+	// Synchronous paged commits have already flushed the directory and WAL.
+	// Keep the close barrier for deferred writes and changed generations.
+	if e.dirty && (!e.keepPagedWAL() || e.syncedFile != e.file || e.syncedEnd != e.walAppliedOffset) {
 		if err := e.file.Sync(); err != nil {
 			return err
 		}
@@ -7367,6 +7400,7 @@ func (e *Engine) RecoveryStats() RecoveryStats {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	return RecoveryStats{
+		Paged:                 e.demand != nil,
 		ReplayedTransactions:  e.replayedTxs,
 		DiscardedTransactions: e.discardedTxs,
 		RestoredIndexes:       e.restoredIndexes,
