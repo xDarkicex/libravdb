@@ -1,11 +1,8 @@
 package singlefile
 
 import (
-	"bytes"
-	"encoding/gob"
 	"errors"
 	"fmt"
-	"hash/crc32"
 	"os"
 
 	"github.com/xDarkicex/libravdb/internal/storage"
@@ -23,22 +20,15 @@ func (d *demandView) acceptTail(f *os.File, size int64) bool {
 	// before applying each record. Avoid allocating a contiguous copy of the WAL.
 	reader := replayReader{file: f, end: size}
 	var buf [16 + 40]byte
-	off := d.end()
-	d.replayStart = off
-	base := d.LSN
+	d.replayStart = d.end()
+	d.readDirectories(f, size)
+	off := d.replayStart
 	for off < size {
 		if reader.read(buf[:], off, true) != nil {
 			return false
 		}
 		h := decodeChunkHeader(buf[:16])
-		if h.Magic == chunkMagic && h.Kind == chunkPagedRun && h.PayloadLen <= maxChunkSize && int64(h.PayloadLen) <= size-off-16 {
-			data := make([]byte, h.PayloadLen)
-			var r pagedRun
-			if reader.read(data, off+16, true) == nil && crc32.Checksum(data, castagnoli) == h.Checksum && gob.NewDecoder(bytes.NewReader(data)).Decode(&r) == nil && r.Start == d.replayStart && r.End == off && r.Base == base {
-				d.runs = append(d.runs, r)
-				d.replayStart = off + 16 + int64(h.PayloadLen)
-				base = r.LSN
-			}
+		if h.Magic == chunkMagic && (h.Kind == chunkPagedRun || h.Kind == directoryChunk) && h.PayloadLen <= maxChunkSize && int64(h.PayloadLen) <= size-off-16 {
 			off += 16 + int64(h.PayloadLen)
 			continue
 		}
@@ -76,6 +66,14 @@ func (e *Engine) seedRow(name, id string) error {
 	if c == nil || c.Records[id] != nil {
 		return nil
 	}
+	v, found, err := e.demand.runLookup(name, id)
+	if err != nil {
+		return err
+	}
+	if found && v.Deleted {
+		c.Records[id], err = v.record()
+		return err
+	}
 	row, err := e.demand.lookup(name, id)
 	if errors.Is(err, storage.ErrRecordNotFound) {
 		return nil
@@ -109,7 +107,7 @@ func (c *persistedCollection) pagedID(ordinal uint32) (string, error) {
 		return id, nil
 	}
 	d := c.demand
-	_, key, err := d.identify(d.Collections[d.names[c.ID]].Ordinals, uint64(ordinal))
+	_, key, err := d.runIdentity(d.names[c.ID], ordinal, 0)
 	return key, err
 }
 
@@ -133,12 +131,17 @@ func (e *Engine) beginRowCommit() error {
 	if d := e.demand; d != nil && d.pendingRun != nil {
 		data := d.pendingRun
 		d.pendingRun = nil
-		if _, err := e.appendChunkLocked(chunkPagedRun, data); err != nil {
+		if _, err := e.appendChunkLocked(directoryChunk, data); err != nil {
 			rollback := e.file.Truncate(e.walAppliedOffset)
 			e.endCommit()
 			return errors.Join(err, rollback)
 		}
+		off := e.walAppliedOffset
 		e.walAppliedOffset += 16 + int64(len(data))
+		if err := d.publishHint(e.file, off); err != nil {
+			e.endCommit()
+			return err
+		}
 	}
 	return nil
 }

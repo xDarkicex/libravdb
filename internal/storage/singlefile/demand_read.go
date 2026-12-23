@@ -19,7 +19,7 @@ import (
 
 type demandView struct {
 	deletedOrdinals map[string]map[uint32]struct{}
-	runs            []pagedRun
+	directories     []*runDirectory
 	pendingRun      []byte
 	replayStart     int64
 	postingOnce     sync.Once
@@ -142,24 +142,42 @@ func (e *Engine) openDemand(m *metaPage) *persistedState {
 }
 
 type demandProvider interface {
-	InstallPagedPrimary(string, *storage.CollectionConfig, int, func() ([]byte, error), func(string) (uint32, uint32, uint64, error)) error
+	InstallPagedPrimary(string, *storage.CollectionConfig, storage.PrimaryPages) error
 }
 
 func (e *Engine) attachDemand() error {
 	d := e.demand
 	defer runtime.KeepAlive(d)
 	for name, c := range d.Collections {
-		err := e.indexProvider.(demandProvider).InstallPagedPrimary(name, &c.Config, int(c.Count), func() ([]byte, error) {
+		count := c.Count
+		var visit func(func(string, uint32, uint32, uint64, bool)) error
+		if len(d.directories) > 0 {
+			count = d.directories[0].Collections[name].Count
+			visit = func(fn func(string, uint32, uint32, uint64, bool)) error {
+				rows, err := d.changedRows(name)
+				if err != nil {
+					return err
+				}
+				for id, v := range rows {
+					fn(id, v.Ordinal, uint32(v.Version), v.Node, v.Deleted)
+				}
+				return nil
+			}
+		}
+		err := e.indexProvider.(demandProvider).InstallPagedPrimary(name, &c.Config, storage.PrimaryPages{Count: int(count), BaseCount: int(c.Count), VisitChanges: visit, BaseLookup: func(id string) (uint32, uint32, uint64, error) {
+			r, err := d.basePrimary(name, id)
+			return r.ordinal, uint32(r.version), r.node, err
+		}, Image: func() ([]byte, error) {
 			defer runtime.KeepAlive(d)
 			raw, err := d.checked(c.Tree, false)
 			return bytes.Clone(raw), err
-		}, func(id string) (uint32, uint32, uint64, error) {
+		}, Lookup: func(id string) (uint32, uint32, uint64, error) {
 			r, err := d.primary(name, id)
 			if err != nil {
 				return 0, 0, 0, err
 			}
 			return r.ordinal, uint32(r.version), r.node, nil
-		})
+		}})
 		if err != nil {
 			return err
 		}
@@ -240,6 +258,19 @@ func (d *demandView) identify(pages []extent, id uint64) (string, string, error)
 }
 
 func (d *demandView) primary(name, id string) (primaryRow, error) {
+	v, ok, err := d.runLookup(name, id)
+	if err != nil {
+		return primaryRow{}, err
+	}
+	if ok {
+		if v.Deleted {
+			return primaryRow{}, storage.ErrRecordNotFound
+		}
+		return primaryRow{ordinal: v.Ordinal, version: v.Version, node: v.Node, inline: v.Data}, nil
+	}
+	return d.basePrimary(name, id)
+}
+func (d *demandView) basePrimary(name, id string) (primaryRow, error) {
 	defer runtime.KeepAlive(d)
 	c := d.Collections[name]
 	if c == nil {
@@ -267,7 +298,15 @@ func (d *demandView) primary(name, id string) (primaryRow, error) {
 
 func (d *demandView) lookup(name, id string) (*recordValue, error) {
 	defer runtime.KeepAlive(d)
-	row, err := d.primary(name, id)
+	if v, ok, err := d.runLookup(name, id); err != nil {
+		return nil, err
+	} else if ok {
+		if v.Deleted {
+			return nil, storage.ErrRecordNotFound
+		}
+		return v.record()
+	}
+	row, err := d.basePrimary(name, id)
 	if err != nil {
 		return nil, err
 	}

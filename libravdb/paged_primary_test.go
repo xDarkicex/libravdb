@@ -424,3 +424,50 @@ func TestPagedPrimaryPublication(t *testing.T) {
 		}
 	}
 }
+
+func TestPagedDirectoryIndexPromotion(t *testing.T) {
+	db, c := pagedDocuments(t, true)
+	path := db.config.StoragePath
+	ctx := context.Background()
+	documentQuery(t, db, "UPDATE entities SET document_id = 'other' WHERE id = 'a'")
+	rows := make([]VectorEntry, 1100)
+	for i := range rows {
+		rows[i] = VectorEntry{ID: fmt.Sprintf("bulk-%d", i), Metadata: map[string]any{"kind": strings.Repeat("y", 1024), "document_id": "elsewhere"}}
+	}
+	if err := c.InsertBatch(ctx, rows); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, _ = openIndexedDocuments(t, path)
+	documentQuery(t, db, "DELETE FROM entities WHERE id='bulk-1'")
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, c = openIndexedDocuments(t, path)
+	p := c.currentIndex().(*pagedPrimary)
+	if p.pages.VisitChanges == nil || p.ready.Load() {
+		t.Fatal("expected paged checkpoint changes")
+	}
+	checkMovedDocument(t, db)
+	node, err := db.GetNodeID(ctx, "entities", "bulk-5")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, id, err := db.ResolveNodeID(ctx, node); err != nil || id != "bulk-5" {
+		t.Fatalf("reverse %q %v", id, err)
+	}
+	if err := p.ensure(); err != nil {
+		t.Fatal(err)
+	}
+	if p.Size() != 5199 {
+		t.Fatalf("promoted tree has %d entries", p.Size())
+	}
+	if _, _, _, err := p.Get(ctx, "bulk-1"); err == nil {
+		t.Fatal("deleted key in tree")
+	}
+	if _, _, _, err := p.Get(ctx, "bulk-5"); err != nil {
+		t.Fatal(err)
+	}
+}

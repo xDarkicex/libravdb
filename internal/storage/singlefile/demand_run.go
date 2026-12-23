@@ -1,11 +1,6 @@
 package singlefile
 
 import (
-	"bytes"
-	"encoding/gob"
-	"fmt"
-
-	"github.com/xDarkicex/libravdb/internal/index"
 	"github.com/xDarkicex/libravdb/internal/util"
 )
 
@@ -16,6 +11,7 @@ const runBytes = 1 << 20
 const runTransactions = 512
 
 type pagedRun struct {
+	Previous            int64
 	Start, End          int64
 	Base, LSN, Tx, Node uint64
 	Last                commitEntry
@@ -24,6 +20,7 @@ type pagedRun struct {
 	Graph               []runGraph
 }
 type runCollection struct {
+	Pages          []rowPage
 	Next           uint32
 	Count, Updated uint64
 	Rows           map[string]runRow
@@ -82,48 +79,29 @@ func (e *Engine) prepareRun(start int64, base uint64, graph, tombs int) error {
 		}
 		r.Collections[name] = a
 	}
-	var b bytes.Buffer
-	if err := gob.NewEncoder(&b).Encode(r); err != nil {
+	if dirs := e.demand.directories; len(dirs) > 0 {
+		r.Previous = dirs[0].End
+	}
+	data, err := encodeRunDirectory(&r)
+	if err != nil {
 		return err
 	}
-	if b.Len() <= maxChunkSize {
-		e.demand.pendingRun = b.Bytes()
+	if len(data) <= maxChunkSize {
+		e.demand.pendingRun = data
 	}
 	return nil
 }
 
 func (e *Engine) restoreRuns() error {
-	provider, ok := e.indexProvider.(IncrementalIndexRecoveryProvider)
-	if !ok && len(e.demand.runs) > 0 {
-		return fmt.Errorf("missing incremental provider")
-	}
-	for _, r := range e.demand.runs {
+	dirs := e.demand.directories
+	for i := len(dirs) - 1; i >= 0; i-- {
+		r := dirs[i]
 		for name, a := range r.Collections {
 			c := e.state.Collections[name]
 			if c == nil {
 				return ErrPageCorrupt
 			}
 			c.NextOrdinal, c.LiveCount, c.UpdatedLSN = a.Next, a.Count, a.Updated
-			for _, ord := range a.Holes {
-				c.changedOrdinals[ord] = ""
-			}
-			for id, v := range a.Rows {
-				row := &recordValue{Version: v.Version, CreatedLSN: v.Created, UpdatedLSN: v.Updated, GraphNodeID: v.Node, Ordinal: v.Ordinal, Deleted: v.Deleted}
-				c.Records[id] = row
-				if v.Deleted {
-					if err := provider.ApplyIndexDelete(name, id, v.Ordinal, &c.Config); err != nil {
-						return err
-					}
-					continue
-				}
-				if err := row.loadPayload(&util.BinaryDecoder{Data: v.Data}, &c.labels, false); err != nil {
-					return err
-				}
-				ensureOrdinalSlot(c, v.Ordinal, id)
-				if err := provider.ApplyIndexPut(name, &index.VectorEntry{ID: id, Version: v.Version, Ordinal: v.Ordinal, GraphNodeID: v.Node}, false, 0, &c.Config); err != nil {
-					return err
-				}
-			}
 		}
 		for _, g := range r.Graph {
 			e.deferredGraphFrames = append(e.deferredGraphFrames, deferredGraphFrame{walRecord{Header: g.Header, Payload: g.Payload}, g.Commit})
@@ -135,10 +113,6 @@ func (e *Engine) restoreRuns() error {
 		if r.Last.LSN != 0 {
 			e.recordCommitLocked(r.Last.LSN, r.Last.Timestamp)
 		}
-	}
-	if len(e.demand.runs) > 0 {
-		e.demand.runs = nil
-		return e.rebuildReverseDirectoryFromRecords()
 	}
 	return nil
 }

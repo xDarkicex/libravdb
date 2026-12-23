@@ -209,7 +209,29 @@ func (c *Collection) SecondaryIDs(ctx context.Context, field string, keys []stri
 			return nil, false, nil
 		}
 	}
-	if col.demand != nil && len(col.changedOrdinals) > 0 {
+	if col.demand != nil && (len(col.changedOrdinals) > 0 || len(col.demand.directories) > 0) {
+		changed := maps.Clone(col.changedOrdinals)
+		rows, err := col.demand.changedRows(c.name)
+		if err != nil {
+			return nil, false, err
+		}
+		for _, r := range col.demand.directories {
+			for _, ord := range r.Collections[c.name].Holes {
+				if _, ok := changed[ord]; !ok {
+					changed[ord] = ""
+				}
+			}
+		}
+		for id, v := range rows {
+			if _, ok := col.changedOrdinals[v.Ordinal]; ok {
+				continue
+			}
+			if v.Deleted {
+				changed[v.Ordinal] = ""
+			} else {
+				changed[v.Ordinal] = id
+			}
+		}
 		// Drop overwritten ordinals from the saved lists. Only the bounded
 		// WAL delta needs its comparison keys calculated again.
 		provider := c.engine.secondaryKeys
@@ -219,19 +241,26 @@ func (c *Collection) SecondaryIDs(ctx context.Context, field string, keys []stri
 		delta := make(ordinalPostings, len(keys))
 		for _, key := range keys {
 			for _, ord := range postings[key] {
-				if _, changed := col.changedOrdinals[ord]; !changed {
+				if _, replaced := changed[ord]; !replaced {
 					delta[key] = append(delta[key], ord)
 				}
 			}
 		}
-		for ord, id := range col.changedOrdinals {
+		for ord, id := range changed {
 			if err := ctx.Err(); err != nil {
 				return nil, false, err
 			}
 			if id == "" {
 				continue
 			}
-			for _, key := range provider.SecondaryKeys(field, col.Records[id].readMetadata()) {
+			row := col.Records[id]
+			if row == nil {
+				row, err = rows[id].record()
+				if err != nil {
+					return nil, false, err
+				}
+			}
+			for _, key := range provider.SecondaryKeys(field, row.readMetadata()) {
 				if slices.Contains(keys, key) {
 					delta[key] = append(delta[key], ord)
 				}

@@ -1,0 +1,265 @@
+package singlefile
+
+import (
+	"bytes"
+	"encoding/binary"
+	"encoding/gob"
+	"hash/crc32"
+	"maps"
+	"os"
+	"runtime"
+	"slices"
+	"sort"
+	"sync"
+
+	"github.com/xDarkicex/libravdb/internal/storage"
+	"github.com/xDarkicex/libravdb/internal/util"
+)
+
+// The hint lives outside the header CRC. Its loss only costs a WAL scan.
+// A separate chunk kind lets old readers ignore these optional directories.
+const directoryChunk = 0x5053
+const hintOffset = 512
+const directoryMagic = "LVRD0001"
+
+type rowPage struct {
+	First, Last      string
+	Low, High        uint32
+	MinNode, MaxNode uint64
+	Span             extent
+}
+type runDirectory struct {
+	Length uint32
+	pagedRun
+	mapping *pageRegion
+	cache   sync.Map
+}
+
+func encodeRunDirectory(r *pagedRun) ([]byte, error) {
+	var data, root bytes.Buffer
+	for name, c := range r.Collections {
+		keys := slices.Sorted(maps.Keys(c.Rows))
+		for len(keys) > 0 {
+			p := rowPage{First: keys[0], Low: ^uint32(0), MinNode: ^uint64(0)}
+			rows := make(map[string]runRow)
+			for size := 0; len(keys) > 0 && size < 32768; {
+				id := keys[0]
+				keys = keys[1:]
+				v := c.Rows[id]
+				rows[id] = v
+				size += len(id) + len(v.Data) + 64
+				p.Last = id
+				p.Low = min(p.Low, v.Ordinal)
+				p.High = max(p.High, v.Ordinal)
+				p.MinNode = min(p.MinNode, v.Node)
+				p.MaxNode = max(p.MaxNode, v.Node)
+			}
+			start := data.Len()
+			if err := gob.NewEncoder(&data).Encode(rows); err != nil {
+				return nil, err
+			}
+			p.Span = extent{uint32(start), uint32(data.Len() - start), crc32.Checksum(data.Bytes()[start:], castagnoli)}
+			c.Pages = append(c.Pages, p)
+		}
+		c.Rows = nil
+		r.Collections[name] = c
+	}
+	if err := gob.NewEncoder(&root).Encode(r); err != nil {
+		return nil, err
+	}
+	buf := append([]byte(directoryMagic), make([]byte, 8)...)
+	binary.LittleEndian.PutUint32(buf[8:], uint32(root.Len()))
+	binary.LittleEndian.PutUint32(buf[12:], crc32.Checksum(root.Bytes(), castagnoli))
+	return append(append(buf, root.Bytes()...), data.Bytes()...), nil
+}
+
+func (d *demandView) publishHint(f *os.File, off int64) error {
+	var h [40]byte
+	copy(h[:], directoryMagic)
+	binary.LittleEndian.PutUint64(h[8:], uint64(d.end()))
+	binary.LittleEndian.PutUint64(h[16:], d.LSN)
+	binary.LittleEndian.PutUint64(h[24:], uint64(off))
+	binary.LittleEndian.PutUint32(h[32:], d.meta.IndexChecksum)
+	binary.LittleEndian.PutUint32(h[36:], crc32.Checksum(h[:36], castagnoli))
+	_, err := f.WriteAt(h[:], hintOffset)
+	return err
+}
+
+func (d *demandView) readDirectories(f *os.File, size int64) {
+	var h [40]byte
+	le := binary.LittleEndian
+	if _, err := f.ReadAt(h[:], hintOffset); err != nil || string(h[:8]) != directoryMagic || le.Uint32(h[36:]) != crc32.Checksum(h[:36], castagnoli) || le.Uint64(h[8:]) != uint64(d.end()) || le.Uint64(h[16:]) != d.LSN || le.Uint32(h[32:]) != d.meta.IndexChecksum {
+		return
+	}
+	off := int64(le.Uint64(h[24:]))
+	var dirs []*runDirectory
+	limit := size
+	for off != 0 {
+		if off < d.end() || off > limit-32 {
+			return
+		}
+		var b [32]byte
+		if _, err := f.ReadAt(b[:], off); err != nil {
+			return
+		}
+		ch := decodeChunkHeader(b[:16])
+		end := off + 16 + int64(ch.PayloadLen)
+		n := le.Uint32(b[24:])
+		if ch.Magic != chunkMagic || ch.Kind != directoryChunk || ch.PayloadLen > maxChunkSize || end > limit || string(b[16:24]) != directoryMagic || int64(n)+16 > int64(ch.PayloadLen) {
+			return
+		}
+		if len(dirs) > 0 && end != limit {
+			return
+		}
+		root := make([]byte, n)
+		if _, err := f.ReadAt(root, off+32); err != nil || crc32.Checksum(root, castagnoli) != le.Uint32(b[28:]) {
+			return
+		}
+		r := new(runDirectory)
+		if gob.NewDecoder(bytes.NewReader(root)).Decode(&r.pagedRun) != nil || r.End != off || r.Start < d.end() || r.Start > off || r.Previous < 0 || r.Previous >= r.Start {
+			return
+		}
+		if len(dirs) > 0 && dirs[len(dirs)-1].Base != r.LSN {
+			return
+		}
+		if r.Previous == 0 && (r.Start != d.end() || r.Base != d.LSN) {
+			return
+		}
+		start := off + 32 + int64(n)
+		// The chunk header itself has no checksum. Derive the frontier
+		// independently from the protected directory before skipping any WAL.
+		var total uint64
+		for _, c := range r.Collections {
+			for _, p := range c.Pages {
+				total += uint64(p.Span.Size)
+				if uint64(p.Span.Off)+uint64(p.Span.Size) > uint64(end-start) {
+					return
+				}
+			}
+		}
+		if total != uint64(end-start) {
+			return
+		}
+		if end > start {
+			r.mapping = mapSnapshot(f, start, int(end-start))
+			if r.mapping == nil {
+				return
+			}
+		}
+		r.Length = ch.PayloadLen
+		dirs = append(dirs, r)
+		limit, off = r.Start, r.Previous
+	}
+	if len(dirs) > 0 {
+		d.directories = dirs
+		d.replayStart = dirs[0].End + 16 + int64(dirs[0].Length)
+	}
+}
+
+func (r *runDirectory) page(d *demandView, p rowPage) (map[string]runRow, error) {
+	if x, ok := r.cache.Load(p.Span); ok {
+		return x.(map[string]runRow), nil
+	}
+	defer runtime.KeepAlive(r)
+	s := p.Span
+	if r.mapping != nil && uint64(s.Off)+uint64(s.Size) <= uint64(len(r.mapping.data)) {
+		raw := r.mapping.data[s.Off:][:s.Size]
+		var rows map[string]runRow
+		if crc32.Checksum(raw, castagnoli) == s.CRC && gob.NewDecoder(bytes.NewReader(raw)).Decode(&rows) == nil {
+			x, _ := r.cache.LoadOrStore(s, rows)
+			return x.(map[string]runRow), nil
+		}
+	}
+	d.corrupt.Store(true)
+	return nil, ErrPageCorrupt
+}
+
+func (d *demandView) runLookup(name, id string) (runRow, bool, error) {
+	for _, r := range d.directories {
+		pages := r.Collections[name].Pages
+		i := sort.Search(len(pages), func(i int) bool { return pages[i].Last >= id })
+		if i == len(pages) || pages[i].First > id {
+			continue
+		}
+		rows, err := r.page(d, pages[i])
+		if err != nil {
+			return runRow{}, false, err
+		}
+		if v, ok := rows[id]; ok {
+			return v, true, nil
+		}
+	}
+	return runRow{}, false, nil
+}
+
+func (v runRow) record() (*recordValue, error) {
+	row := &recordValue{Version: v.Version, CreatedLSN: v.Created, UpdatedLSN: v.Updated, GraphNodeID: v.Node, Ordinal: v.Ordinal, Deleted: v.Deleted}
+	if !v.Deleted {
+		dec := util.BinaryDecoder{Data: v.Data}
+		var err error
+		row.Vector, err = dec.ReadVector()
+		if err != nil {
+			return nil, err
+		}
+		row.Metadata, err = dec.ReadMetadata()
+		if err != nil {
+			return nil, err
+		}
+	}
+	return row, nil
+}
+
+func (d *demandView) runIdentity(name string, ord uint32, node uint64) (string, string, error) {
+	for _, r := range d.directories {
+		if node != 0 && slices.Contains(r.Tombstones, node) {
+			return "", "", storage.ErrTombstonedGraphNodeID
+		}
+		for n, c := range r.Collections {
+			if node == 0 && n != name {
+				continue
+			}
+			if node == 0 && slices.Contains(c.Holes, ord) {
+				return "", "", storage.ErrRecordNotFound
+			}
+			for _, p := range c.Pages {
+				if node == 0 && (ord < p.Low || ord > p.High) || node != 0 && (node < p.MinNode || node > p.MaxNode) {
+					continue
+				}
+				rows, err := r.page(d, p)
+				if err != nil {
+					return "", "", err
+				}
+				for id, v := range rows {
+					if node == 0 && v.Ordinal == ord || node != 0 && v.Node == node {
+						if v.Deleted {
+							return "", "", storage.ErrTombstonedGraphNodeID
+						}
+						return n, id, nil
+					}
+				}
+			}
+		}
+	}
+	if node != 0 {
+		return d.identify(d.Nodes, node)
+	}
+	return d.identify(d.Collections[name].Ordinals, uint64(ord))
+}
+
+func (d *demandView) changedRows(name string) (map[string]runRow, error) {
+	out := make(map[string]runRow)
+	for _, r := range d.directories {
+		for _, p := range r.Collections[name].Pages {
+			rows, err := r.page(d, p)
+			if err != nil {
+				return nil, err
+			}
+			for id, v := range rows {
+				if _, ok := out[id]; !ok {
+					out[id] = v
+				}
+			}
+		}
+	}
+	return out, nil
+}

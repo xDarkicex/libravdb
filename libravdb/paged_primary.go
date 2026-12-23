@@ -19,9 +19,7 @@ import (
 // matches before making the new entries visible.
 type pagedPrimary struct {
 	index.Index
-	count  int
-	lookup func(string) (uint32, uint32, uint64, error)
-	image  func() ([]byte, error)
+	pages  storage.PrimaryPages
 	writer sync.RWMutex
 	delta  *primaryDelta
 	once   sync.Once
@@ -29,14 +27,14 @@ type pagedPrimary struct {
 	err    error
 }
 
-func (b *indexPersistenceBridge) InstallPagedPrimary(name string, cfg *storage.CollectionConfig, n int, image func() ([]byte, error), lookup func(string) (uint32, uint32, uint64, error)) error {
+func (b *indexPersistenceBridge) InstallPagedPrimary(name string, cfg *storage.CollectionConfig, pages storage.PrimaryPages) error {
 	idx, err := b.createIndexFromEngineConfig(cfg)
 	if err != nil {
 		return err
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.cache[name] = &pagedPrimary{Index: idx, count: n, image: image, lookup: lookup}
+	b.cache[name] = &pagedPrimary{Index: idx, pages: pages}
 	return nil
 }
 
@@ -48,17 +46,26 @@ func (p *pagedPrimary) ensure() error {
 
 func (p *pagedPrimary) ensureLocked() error {
 	p.once.Do(func() {
-		raw, err := p.image()
+		raw, err := p.pages.Image()
 		if err == nil {
 			err = p.DeserializeFromBytes(context.Background(), raw)
 		}
 		if err == nil {
-			err = p.Tree().ReconcilePrimary(uint64(p.count), func(key []byte) (uint32, uint32, uint64, bool) {
-				ord, ver, node, err := p.lookup(string(key))
+			err = p.Tree().ReconcilePrimary(uint64(p.pages.BaseCount), func(key []byte) (uint32, uint32, uint64, bool) {
+				ord, ver, node, err := p.pages.BaseLookup(string(key))
 				return ord, ver, node, err == nil
 			})
 		}
-		if changes := p.delta; changes != nil && err == nil {
+		changes := p.delta
+		if p.pages.VisitChanges != nil && err == nil {
+			all := &primaryDelta{entries: make(map[string]primaryValue)}
+			err = p.pages.VisitChanges(func(id string, o, v uint32, n uint64, deleted bool) { all.entries[id] = primaryValue{o, v, n, deleted} })
+			if changes != nil {
+				maps.Copy(all.entries, changes.entries)
+			}
+			changes = all
+		}
+		if changes != nil && err == nil && len(changes.entries) > 0 {
 			var puts []*index.VectorEntry
 			var deletes []string
 			for id, v := range changes.entries {
@@ -87,7 +94,7 @@ func (p *pagedPrimary) Size() int {
 		if d := p.delta; d != nil {
 			return d.count
 		}
-		return p.count
+		return p.pages.Count
 	}
 	return p.Index.Size()
 }
@@ -156,7 +163,7 @@ func (p *pagedPrimary) probe(d *primaryDelta, id string) (uint32, uint32, uint64
 			return v.ordinal, v.version, v.node, nil
 		}
 	}
-	return p.lookup(id)
+	return p.pages.Lookup(id)
 }
 
 func (p *pagedPrimary) Insert(ctx context.Context, v *index.VectorEntry) error {
@@ -187,7 +194,7 @@ func (p *pagedPrimary) PrepareMutations(ctx context.Context, puts []*index.Vecto
 	if p.ready.Load() {
 		return p.Index.(index.DeltaIndex).PrepareMutations(ctx, puts, deletes)
 	}
-	next := &primaryDelta{entries: make(map[string]primaryValue, n), count: p.count}
+	next := &primaryDelta{entries: make(map[string]primaryValue, n), count: p.pages.Count}
 	if prev != nil {
 
 		next.count = prev.count
@@ -235,10 +242,10 @@ func (p *pagedPrimary) PrepareMutations(ctx context.Context, puts []*index.Vecto
 
 func (p *pagedPrimary) SerializeToBytes() ([]byte, error) {
 	p.writer.RLock()
-	pristine := !p.ready.Load() && p.delta == nil
+	pristine := !p.ready.Load() && p.delta == nil && p.pages.VisitChanges == nil
 	p.writer.RUnlock()
 	if pristine {
-		return p.image()
+		return p.pages.Image()
 	}
 	if err := p.ensure(); err != nil {
 		return nil, err

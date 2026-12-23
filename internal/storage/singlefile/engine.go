@@ -1537,7 +1537,7 @@ func (e *Engine) resolveNodeIDLocked(id uint64) (string, string, error) {
 	}
 	entry, ok := e.reverseDir.get(id)
 	if !ok && e.demand != nil {
-		return e.demand.identify(e.demand.Nodes, id)
+		return e.demand.runIdentity("", 0, id)
 	}
 	if !ok {
 		return "", "", storage.ErrUnknownGraphNodeID
@@ -1548,7 +1548,7 @@ func (e *Engine) resolveNodeIDLocked(id uint64) (string, string, error) {
 
 	name, ok := e.collectionsByID[entry.collectionID]
 	if !ok && e.demand != nil {
-		return e.demand.identify(e.demand.Nodes, id)
+		return e.demand.runIdentity("", 0, id)
 	}
 	if !ok {
 		return "", "", fmt.Errorf("collection ID %d not found", entry.collectionID)
