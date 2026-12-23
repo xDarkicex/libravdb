@@ -40,7 +40,7 @@ func expandPackedPut(b []byte) ([]byte, error) {
 // puts. Only explicit CompactHistory may move the retention boundary.
 func packWAL(raw []byte) ([]byte, bool, error) {
 	var out, buf bytes.Buffer
-	out.Grow(min(len(raw), 4<<20))
+
 	var speed, literals *flate.Writer
 	compressed := false
 	le := binary.LittleEndian
@@ -206,9 +206,14 @@ func (e *Engine) packTailLocked(d *demandView) error {
 			os.Remove(tmp.Name())
 		}
 	}()
-	wal, compressed, err := packWAL(raw)
+	wal, compressed, err := collectIntervals(raw)
 	if err != nil {
 		return err
+	}
+	if promote && start == d.end() {
+		if boot := d.bootChunk(); len(boot) > 0 {
+			wal = append(boot, wal...)
+		}
 	}
 	off := start + int64(len(wal))
 	var history []byte
@@ -315,4 +320,74 @@ func literalHeavy(data []byte) bool {
 		seen[slot] = w
 	}
 	return repeats < 8
+}
+
+// A staging chunk immediately follows the WAL it covers, before the next
+// directory. It is disposable. Readers replay the original frames, and the
+// next clone keeps only one copy. Bind both representations with CRC32C.
+const stageMagic = "LVSTAGE1"
+
+func stageInterval(f *os.File, start, end int64) ([]byte, error) {
+	if end-start < 64<<10 || end-start > 2*runBytes {
+		return nil, nil
+	}
+	raw := make([]byte, end-start)
+	if _, err := f.ReadAt(raw, start); err != nil {
+		return nil, err
+	}
+	packed, changed, err := packWAL(raw)
+	if err != nil || !changed {
+		return nil, err
+	}
+	b := make([]byte, 32, 32+len(packed))
+	le := binary.LittleEndian
+	le.PutUint32(b, chunkMagic)
+	le.PutUint16(b[4:], directoryChunk)
+	le.PutUint16(b[6:], formatVersion)
+	le.PutUint32(b[8:], uint32(len(packed)+16))
+	copy(b[16:], stageMagic)
+	le.PutUint32(b[24:], uint32(len(raw)))
+	le.PutUint32(b[28:], crc32.Checksum(raw, castagnoli))
+	b = append(b, packed...)
+	le.PutUint32(b[12:], crc32.Checksum(b[16:], castagnoli))
+	return b, nil
+}
+
+// Walk chunk boundaries first. Never interpret marker bytes inside a row.
+// Missing or damaged staged copies simply go through the ordinary packer.
+func collectIntervals(raw []byte) ([]byte, bool, error) {
+	var out []byte
+	first := 0
+	for pos := 0; pos < len(raw); {
+		if len(raw)-pos < 16 {
+			return nil, false, ErrPageCorrupt
+		}
+		h := decodeChunkHeader(raw[pos:])
+		if h.Magic != chunkMagic || int64(h.PayloadLen) > int64(len(raw)-pos-16) {
+			return nil, false, ErrPageCorrupt
+		}
+		end := pos + 16 + int(h.PayloadLen)
+		b := raw[pos+16 : end]
+		if h.Kind == directoryChunk && len(b) > 16 && string(b[:8]) == stageMagic && crc32.Checksum(b, castagnoli) == h.Checksum {
+			from := pos - int(binary.LittleEndian.Uint32(b[8:]))
+			if from >= first && crc32.Checksum(raw[from:pos], castagnoli) == binary.LittleEndian.Uint32(b[12:]) {
+				prev, _, err := packWAL(raw[first:from])
+				if err != nil {
+					return nil, false, err
+				}
+				if out == nil {
+					out = make([]byte, 0, min(len(raw), 4<<20))
+				}
+				out = append(out, prev...)
+				out = append(out, b[16:]...)
+				first = end
+			}
+		}
+		pos = end
+	}
+	if first == 0 {
+		return packWAL(raw)
+	}
+	rest, _, err := packWAL(raw[first:])
+	return append(out, rest...), true, err
 }

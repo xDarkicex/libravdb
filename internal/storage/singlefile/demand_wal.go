@@ -129,8 +129,14 @@ func (e *Engine) beginRowCommit() error {
 	// Only publish a summary of the exact prefix captured on open. The
 	// following WAL sync covers both the optional chunk and the new write.
 	if d := e.demand; d != nil && d.pendingRun != nil {
-		data := d.pendingRun
-		d.pendingRun = nil
+		data, stage, err := e.encodePending(d)
+		if err != nil {
+			e.endCommit()
+			return err
+		}
+		if data == nil {
+			return nil
+		}
 		// Recycled ranges were unreachable before this commit. A crash before
 		// publishing the new hint leaves the previous root and WAL intact.
 		for _, w := range d.pendingReuse {
@@ -147,13 +153,21 @@ func (e *Engine) beginRowCommit() error {
 			fmt.Fprintf(os.Stderr, "singlefile: reused_bytes=%d\n", reused)
 		}
 		d.pendingReuse = nil
+		off := e.walAppliedOffset
+		if len(stage) > 0 {
+			if err := writeFullAt(e.file, stage, off); err != nil {
+				rollback := e.file.Truncate(off)
+				e.endCommit()
+				return errors.Join(err, rollback)
+			}
+			off += int64(len(stage))
+		}
 		if _, err := e.appendChunkLocked(directoryChunk, data); err != nil {
 			rollback := e.file.Truncate(e.walAppliedOffset)
 			e.endCommit()
 			return errors.Join(err, rollback)
 		}
-		off := e.walAppliedOffset
-		e.walAppliedOffset += 16 + int64(len(data))
+		e.walAppliedOffset = off + 16 + int64(len(data))
 		if err := d.publishHint(e.file, off); err != nil {
 			e.endCommit()
 			return err

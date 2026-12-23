@@ -74,6 +74,25 @@ syncs the parent directory. Existing readers keep their original mappings.
 The database needs no persistent sidecar. Without clone support, or when
 the section to rewrite exceeds 64 MiB, the writer skips this optimization.
 
+### Incremental packing and startup
+
+On large paged snapshots, the first lossless promotion from the original
+snapshot can add an optional copy of the root with a fixed-width payload
+page table. The entry lives inside a directory chunk at the start of the
+retained stream. Open validates its checksum and snapshot identity. If the
+hint or copy is missing, the original root remains authoritative. Already
+sealed files keep their existing layout until a new base is built.
+
+After a seal, the first three eligible writers in each four-run cycle can
+prepare compressed copies of the preceding intervals. Each copy immediately
+follows the original interval inside the database. The next ordinary open
+skips these copies and replays the short, uncompressed suffix. The fourth
+writer checks both the source and prepared bytes and packs the remaining
+interval. Missing or damaged copies fall back to compression from the
+original frames. The replacement discards the staging data. This trades
+additional temporary bytes and write traffic for less work on the writer
+that publishes the checkpoint. Read-only opens skip output encoding.
+
 ### Historical point reads
 
 On a paged database with unlimited retention, each eligible lossless pack

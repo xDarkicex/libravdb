@@ -99,15 +99,32 @@ func (e *Engine) prepareRun(start int64, base uint64, graph, tombs int) error {
 		r.History = dirs[0].History
 	}
 	e.demand.packDue = r.Intervals%packInterval == 0
-	data, err := encodeRunDirectory(&r)
-	if err != nil {
-		return err
-	}
-	if len(data) <= maxChunkSize {
-		e.demand.pendingRun = data
-		e.demand.pendingReuse = r.alloc.writes
-	}
+	e.demand.pendingRun = &r
+	e.demand.pendingStart = start
 	return nil
+}
+
+// Compression and encoding only belong to a writer about to publish this
+// frontier. A read-only open has no reason to construct the output bytes.
+func (e *Engine) encodePending(d *demandView) (data, stage []byte, err error) {
+	r := d.pendingRun
+	d.pendingRun = nil
+	if r.End != e.walAppliedOffset {
+		return nil, nil, nil
+	}
+	if e.historyCheckpoints && d.seal.Offset > 0 && !d.packDue {
+		stage, err = stageInterval(e.file, d.pendingStart, r.End)
+		if err != nil {
+			return nil, nil, err
+		}
+		r.End += int64(len(stage))
+	}
+	data, err = encodeRunDirectory(r)
+	if err != nil || len(data) > maxChunkSize {
+		return nil, nil, err
+	}
+	d.pendingReuse = r.alloc.writes
+	return data, stage, nil
 }
 
 func (e *Engine) restoreRuns() error {

@@ -18,13 +18,14 @@ import (
 )
 
 type demandView struct {
+	pendingStart       int64
 	history            historyIndex
 	seal               baseSeal
 	initialGraphFrames int
 	packDue            bool
 	deletedOrdinals    map[string]map[uint32]struct{}
 	directories        []*runDirectory
-	pendingRun         []byte
+	pendingRun         *pagedRun
 	pendingReuse       []reuseWrite
 	replayStart        int64
 	postingOnce        sync.Once
@@ -113,7 +114,11 @@ func (e *Engine) openDemand(m *metaPage) *persistedState {
 		return nil
 	}
 	d := &demandView{seal: e.seal, meta: *m, index: idx, names: make(map[uint64]string)}
-	if gob.NewDecoder(bytes.NewReader(root)).Decode(&d.demandRoot) != nil ||
+	var hint [40]byte
+	if e.seal.Offset > 0 {
+		_, _ = e.file.ReadAt(hint[:], hintOffset)
+	}
+	if !d.readBoot(e.file, hint) && gob.NewDecoder(bytes.NewReader(root)).Decode(&d.demandRoot) != nil ||
 		d.LSN != m.LastAppliedLSN || sh.Checksum != d.SnapshotCRC ||
 		d.GraphBytes > uint64(stat.Size())-end || !d.acceptTail(e.file, stat.Size()) {
 		return nil
