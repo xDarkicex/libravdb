@@ -49,19 +49,19 @@ func encodeStateSized(state *persistedState, size int) ([]byte, error) {
 	return encodeIndexedSized(state, size, nil)
 }
 
-func encodeIndexedSized(state *persistedState, size int, offsets map[uint64]int) ([]byte, error) {
+func encodeIndexedSized(state *persistedState, size int, layout snapshotLayout) ([]byte, error) {
 	enc := util.AcquireBinaryEncoder(size)
 	defer util.ReleaseBinaryEncoder(enc)
-	return encodeIndexedState(state, enc, offsets)
+	return encodeIndexedState(state, enc, layout)
 }
 
 func encodeStateInto(state *persistedState, enc *util.BinaryEncoder) ([]byte, error) {
 	return encodeIndexedState(state, enc, nil)
 }
 
-func encodeIndexedState(state *persistedState, enc *util.BinaryEncoder, offsets map[uint64]int) ([]byte, error) {
+func encodeIndexedState(state *persistedState, enc *util.BinaryEncoder, layout snapshotLayout) ([]byte, error) {
 	if usePageCodec(state) {
-		return encodePagedState(state, enc, offsets)
+		return encodePagedState(state, enc, layout)
 	}
 	return encodeDirectory(state, enc, nil)
 }
@@ -400,6 +400,13 @@ func encodeRecordPutPayloadBinary(payload recordPutPayload) (encodedPayload, err
 		return encodedPayload{}, err
 	}
 	return detachPayload(enc), nil
+}
+
+// A full put stores the snapshot payload after its codec byte, two
+// length-prefixed keys, ordinal and node ID. Repeat frames use another codec.
+func putPayloadSize(op *storage.TxOperation, frameSize int) uint32 {
+	header := 1 + 4 + min(len(op.Collection), util.MaxStringLen) + 4 + min(len(op.ID), util.MaxStringLen) + 4 + 8
+	return uint32(frameSize - header)
 }
 
 func writeRecordPut(enc *util.BinaryEncoder, payload recordPutPayload) error {
@@ -980,8 +987,8 @@ func writeCollection(enc *util.BinaryEncoder, collection *persistedCollection, p
 			return err
 		}
 	}
-	if pages != nil && pages.historyOffsets != nil {
-		pages.historyOffsets[collection.ID] = len(enc.Buf)
+	if pages != nil && pages.layout != nil {
+		pages.layout[collection] = collectionLayout{ids: ids, history: len(enc.Buf)}
 	}
 	return writeSnapshotHistory(enc, collection)
 }

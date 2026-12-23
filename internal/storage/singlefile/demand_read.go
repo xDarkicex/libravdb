@@ -329,6 +329,11 @@ func (d *demandView) baseLookup(name, id string) (*recordValue, error) {
 	if err != nil {
 		return nil, err
 	}
+	return d.baseRecord(row)
+}
+
+func (d *demandView) baseRecord(row primaryRow) (*recordValue, error) {
+	var err error
 	ref, inline := row.ref, row.inline
 	r := &recordValue{Ordinal: row.ordinal, Version: row.version, GraphNodeID: row.node}
 	if ref < pageAddress {
@@ -407,13 +412,18 @@ func (l primaryLeaf) find(id string) (primaryRow, error) {
 	if i == len(l.offsets) || string(key(i)) != id {
 		return primaryRow{}, storage.ErrRecordNotFound
 	}
-	buf := l.data[int(l.offsets[i])+4+len(id):]
+	return l.row(int(l.offsets[i]) + 4 + len(id)), nil
+}
+
+// off follows the key in a leaf validated by decodePrimaryLeaf.
+func (l primaryLeaf) row(off int) primaryRow {
+	buf := l.data[off:]
 	le := binary.LittleEndian
 	row := primaryRow{ordinal: le.Uint32(buf), version: le.Uint64(buf[4:]), node: le.Uint64(buf[12:]), ref: le.Uint32(buf[20:])}
 	if row.ref < pageAddress {
 		row.inline = buf[24 : 24+row.ref]
 	}
-	return row, nil
+	return row
 }
 
 // Scans, unindexed history and checkpoints need the full directory. Rebuild

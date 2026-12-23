@@ -142,8 +142,16 @@ func TestPagedPayloadChecksumOnFirstAccess(t *testing.T) {
 	if err = file.Close(); err != nil {
 		t.Fatal(err)
 	}
-	_, c := openIndexedDocuments(t, path)
+	reopened, c := openIndexedDocuments(t, path)
 	ctx := context.Background()
+	// A point traversal must not touch the unrelated damaged payload. A seed
+	// scan covering it must verify the page even when the predicate rejects it.
+	if r := documentQuery(t, reopened, "MATCH (x:entities)-[:DOC_LINK]->(y:entities) WHERE x.id = 'a' AND y.kind = 'note' RETURN y.id AS id"); r.Total != 1 {
+		t.Fatalf("anchor result %+v", r)
+	}
+	if _, err := reopened.Query(ctx, "MATCH (x:entities)-[:DOC_LINK]->(y:entities) WHERE x.kind = 'missing' RETURN y.id AS id"); !errors.Is(err, singlefile.ErrPageCorrupt) {
+		t.Fatalf("seed scan skipped corrupt page: %v", err)
+	}
 	if _, err := c.Get(ctx, "row-04000"); err != nil {
 		t.Fatal(err)
 	}

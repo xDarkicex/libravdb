@@ -138,18 +138,23 @@ func (b *cypherMatchPlanBuilder) cypherAnchorEquality(key, value parser.NodeRef)
 	if property.QualEnd <= property.QualStart || !strings.EqualFold(sourceSpan(b.src, property.Start, property.End), "id") {
 		return "", "", false
 	}
+	text, ok := b.cypherStringValue(value)
+	return strings.ToLower(sourceSpan(b.src, property.QualStart, property.QualEnd)), text, ok
+}
+
+func (b *cypherMatchPlanBuilder) cypherStringValue(value parser.NodeRef) (string, bool) {
 	switch value.Kind {
 	case parser.NodeKindIdentifier:
 		argument := b.doc.Identifiers[value.ID]
 		name := sourceSpan(b.src, argument.Start, argument.End)
 		if argument.QualEnd > argument.QualStart || len(name) == 0 || name[0] != '$' && name[0] != '@' {
-			return "", "", false
+			return "", false
 		}
 	case parser.NodeKindString:
 	default:
-		return "", "", false
+		return "", false
 	}
 	resolved, _, err := b.db.virtualExprValue(b.ctx, b.src, b.doc, value, virtualSQLRow{}, b.params, b.legacy)
 	id, ok := resolved.(string)
-	return strings.ToLower(sourceSpan(b.src, property.QualStart, property.QualEnd)), id, ok && err == nil
+	return id, ok && err == nil
 }

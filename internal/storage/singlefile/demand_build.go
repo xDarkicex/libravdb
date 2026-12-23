@@ -81,8 +81,10 @@ const slotsPerPage = 2048
 
 func (b *demandBuilder) slots(ids []uint64) []extent {
 	var pages []extent
+	var enc util.BinaryEncoder
+	enc.Buf = make([]byte, 0, 8*min(len(ids), slotsPerPage))
 	for batch := range slices.Chunk(ids, slotsPerPage) {
-		var enc util.BinaryEncoder
+		enc.Buf = enc.Buf[:0]
 		for _, id := range batch {
 			enc.WriteUint64(id)
 		}
@@ -93,7 +95,7 @@ func (b *demandBuilder) slots(ids []uint64) []extent {
 
 // A locator packs a collection number, primary leaf number and byte offset.
 // Payloads already in v10 pages are referenced directly, never copied.
-func (b *demandBuilder) records(s *persistedState, snapshot []byte) bool {
+func (b *demandBuilder) records(s *persistedState, snapshot []byte, layout snapshotLayout) bool {
 	b.root.Tombstones = s.TombstonedGraphNodeIDs
 	if s.NextGraphNodeID > uint64(len(snapshot))/8 || s.NextGraphNodeID > 1<<26 {
 		return false
@@ -108,6 +110,7 @@ func (b *demandBuilder) records(s *persistedState, snapshot []byte) bool {
 		pc := &pagedCollection{Config: c.Config, ID: c.ID, Created: c.CreatedLSN, Updated: c.UpdatedLSN, Next: c.NextOrdinal, Count: c.LiveCount}
 		b.root.Collections[name] = pc
 		ord := make([]uint64, int(c.NextOrdinal)+1)
+		created := make([]uint64, c.NextOrdinal)
 		var page util.BinaryEncoder
 		var first string
 		flush := func() {
@@ -116,7 +119,11 @@ func (b *demandBuilder) records(s *persistedState, snapshot []byte) bool {
 				page.Buf = page.Buf[:0]
 			}
 		}
-		for _, id := range slices.Sorted(maps.Keys(c.Records)) {
+		part, ok := layout[c]
+		if !ok || len(part.ids) != len(c.Records) {
+			return false
+		}
+		for _, id := range part.ids {
 			r := c.Records[id]
 			external := r.externalPayload()
 			ref := off
@@ -141,7 +148,7 @@ func (b *demandBuilder) records(s *persistedState, snapshot []byte) bool {
 			if len(page.Buf) == 0 {
 				first = id
 			}
-			if len(pc.Primary) >= 1<<24 || r.GraphNodeID == 0 || r.GraphNodeID >= uint64(len(nodes)) || int(r.Ordinal) >= len(ord) {
+			if len(pc.Primary) >= 1<<24 || r.GraphNodeID == 0 || r.GraphNodeID >= uint64(len(nodes)) || r.Ordinal >= c.NextOrdinal {
 				return false
 			}
 			loc := c.ID<<48 | uint64(len(pc.Primary))<<24 | uint64(len(page.Buf))
@@ -150,6 +157,7 @@ func (b *demandBuilder) records(s *persistedState, snapshot []byte) bool {
 			}
 			nodes[r.GraphNodeID] = loc
 			ord[r.Ordinal] = loc
+			created[r.Ordinal] = r.CreatedLSN
 			page.WriteString(id)
 			page.WriteUint32(r.Ordinal)
 			page.WriteUint64(r.Version)
@@ -167,6 +175,7 @@ func (b *demandBuilder) records(s *persistedState, snapshot []byte) bool {
 		}
 		flush()
 		pc.Ordinals = b.slots(ord)
+		pc.CreatedPages = b.slots(created)
 	}
 	if off != binary.LittleEndian.Uint32(snapshot[1:]) {
 		return false
@@ -238,16 +247,16 @@ func (b *demandBuilder) graph(owner string, rows []storage.GraphRow) bool {
 	return true
 }
 
-func (e *Engine) demandBlock(snapshot, block []byte, graphBytes int, hasGraph bool, offsets map[uint64]int) []byte {
-	if len(snapshot) < pageHeader || snapshot[0] != pageCodec || len(block) < 12 {
-		return block
+func (e *Engine) demandEntries(snapshot []byte, entries []indexBlockEntry, graphBytes int, hasGraph bool, layout snapshotLayout) []indexBlockEntry {
+	if len(snapshot) < pageHeader {
+		return entries
 	}
-	entries, err := decodeIndexBlock(block)
-	if err != nil {
-		return block
-	}
+	size := indexBlockSize(entries)
 	s := e.state
-	b := demandBuilder{start: len(block) + entryHeaderSize}
+	b := demandBuilder{start: size + entryHeaderSize}
+	// Reserve space for the primary keys, ordinal and graph directories.
+	// Bound speculative allocation for large or unsupported checkpoints.
+	b.data.Buf = make([]byte, 0, min(32<<20, size*2))
 	b.root = demandRoot{
 		LSN: e.lastLSN.Load(), Tx: e.lastTxID.Load(), NextNode: s.NextGraphNodeID,
 		NextCollection: s.NextCollectionID, Oldest: s.OldestRetainedLSN,
@@ -259,8 +268,8 @@ func (e *Engine) demandBlock(snapshot, block []byte, graphBytes int, hasGraph bo
 	if n := len(s.CommitCatalog); n > 0 {
 		b.root.Last = s.CommitCatalog[n-1]
 	}
-	if !b.records(s, snapshot) || !b.snapshotHistory(s, snapshot, offsets) {
-		return block
+	if !b.records(s, snapshot, layout) || !b.snapshotHistory(s, snapshot, layout) {
+		return entries
 	}
 	pos := 12
 	for _, entry := range entries {
@@ -272,34 +281,34 @@ func (e *Engine) demandBlock(snapshot, block []byte, graphBytes int, hasGraph bo
 			b.root.Secondary = append(b.root.Secondary, span)
 		case graphImageType:
 			if !validGraphEntry(entry, b.root.LSN) {
-				return block
+				return entries
 			}
 			d := util.BinaryDecoder{Data: entry.payload, Off: 16}
 			for d.Off < len(d.Data) {
 				name, rows, err := readGraphOwner(&d, b.root.LSN)
 				if err != nil || !b.graph(name, rows) {
-					return block
+					return entries
 				}
 			}
 		default:
 			c := b.root.Collections[entry.name]
 			if c == nil || entry.indexType != demandBTree || entry.indexVersion != 1 || !entry.hasAppliedLSN || entry.appliedLSN != b.root.LSN {
-				return block
+				return entries
 			}
 			c.Tree = span
 		}
 	}
-	if pos != len(block) || hasGraph && len(b.root.Graph) == 0 {
-		return block
+	if pos != size || hasGraph && len(b.root.Graph) == 0 {
+		return entries
 	}
 	for _, c := range b.root.Collections {
 		if c.Tree.Size == 0 {
-			return block
+			return entries
 		}
 	}
 	var root bytes.Buffer
 	if gob.NewEncoder(&root).Encode(b.root) != nil {
-		return block
+		return entries
 	}
 	span := b.add(root.Bytes())
 	b.data.WriteUint32(span.Size)
@@ -323,7 +332,7 @@ func (e *Engine) demandBlock(snapshot, block []byte, graphBytes int, hasGraph bo
 	b.data.Buf = append(b.data.Buf, magic...)
 	extra := indexBlockEntry{indexType: demandType, indexVersion: 1, payload: b.data.Buf, payloadChecksum: crc32.Checksum(b.data.Buf, castagnoli)}
 	if !fitsGraph(entries, extra) {
-		return block
+		return entries
 	}
-	return encodeIndexBlock(append(entries, extra))
+	return append(entries, extra)
 }

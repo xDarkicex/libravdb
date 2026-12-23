@@ -238,7 +238,7 @@ func (e *Engine) graphCheckpoint(raw []byte, lsn uint64, relocated bool) (indexB
 	return graphEntry(raw, lsn, e.lastTxID.Load(), skip)
 }
 
-func (e *Engine) snapshotIndexes(applied uint64, prefix *checkpointPoint, snapshot []byte, offsets map[uint64]int) ([]byte, uint32, error) {
+func (e *Engine) snapshotIndexes(applied uint64, prefix *checkpointPoint, snapshot []byte, layout snapshotLayout) ([]byte, uint32, error) {
 	if prefix != nil {
 		raw, err := e.graphWALThrough(prefix.offset)
 		if err != nil {
@@ -257,23 +257,28 @@ func (e *Engine) snapshotIndexes(applied uint64, prefix *checkpointPoint, snapsh
 	if err != nil {
 		return nil, 0, err
 	}
-	block, checksum, err := e.indexesWithGraph(e.state, applied, true, raw, false)
-	if err != nil {
-		return nil, 0, err
-	}
-	if len(snapshot) > 0 && snapshot[0] == pageCodec {
-		block = e.demandBlock(snapshot, block, 0, len(raw) > 0, offsets)
-		checksum = crc32.Checksum(block, castagnoli)
-	}
-	return block, checksum, nil
+	return e.indexesWithGraph(e.state, applied, true, raw, false, snapshot, layout)
 }
 
-func (e *Engine) indexesWithGraph(state *persistedState, lsn uint64, vectors bool, raw []byte, relocated bool) ([]byte, uint32, error) {
+func (e *Engine) indexesWithGraph(state *persistedState, lsn uint64, vectors bool, raw []byte, relocated bool, snapshot []byte, layout snapshotLayout) ([]byte, uint32, error) {
 	image, err := e.graphCheckpoint(raw, lsn, relocated)
 	if err != nil {
 		return nil, 0, err
 	}
-	return e.encodeCheckpointIndexes(state, lsn, vectors, image)
+	entries, err := e.checkpointEntries(state, lsn, vectors, image)
+	if err != nil {
+		return nil, 0, err
+	}
+	// The page directory addresses entries by their final wire offsets. Build
+	// it before serializing so the full index is copied and checksummed once.
+	if len(snapshot) > 0 && snapshot[0] == pageCodec && len(entries) > 0 {
+		prefix := 0
+		if relocated {
+			prefix = len(raw)
+		}
+		entries = e.demandEntries(snapshot, entries, prefix, len(raw) > 0, layout)
+	}
+	return finishIndexBlock(entries)
 }
 
 func (e *Engine) restoreGraphOwner(collection string, t storage.GraphRecoveryTarget) error {

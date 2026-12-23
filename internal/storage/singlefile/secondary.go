@@ -32,12 +32,20 @@ func (e *Engine) checkpointIndexes(state *persistedState, lsn uint64, vectors bo
 }
 
 func (e *Engine) encodeCheckpointIndexes(state *persistedState, lsn uint64, vectors bool, graph indexBlockEntry) ([]byte, uint32, error) {
+	entries, err := e.checkpointEntries(state, lsn, vectors, graph)
+	if err != nil {
+		return nil, 0, err
+	}
+	return finishIndexBlock(entries)
+}
+
+func (e *Engine) checkpointEntries(state *persistedState, lsn uint64, vectors bool, graph indexBlockEntry) ([]indexBlockEntry, error) {
 	entries := e.frozenIndexes(state, lsn)
 	for _, name := range slices.Sorted(maps.Keys(state.Collections)) {
 		if vectors && e.indexProvider != nil && e.closeImages == nil {
 			entry, present, err := e.serializeIndexEntry(name, lsn)
 			if err != nil {
-				return nil, 0, err
+				return nil, err
 			}
 			if present {
 				entries = append(entries, entry)
@@ -48,6 +56,10 @@ func (e *Engine) encodeCheckpointIndexes(state *persistedState, lsn uint64, vect
 	if len(graph.payload) > 0 && fitsGraph(entries, graph) {
 		entries = append(entries, graph)
 	}
+	return entries, nil
+}
+
+func finishIndexBlock(entries []indexBlockEntry) ([]byte, uint32, error) {
 	if len(entries) == 0 {
 		return nil, 0, nil
 	}

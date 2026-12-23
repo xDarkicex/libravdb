@@ -69,3 +69,30 @@ func (d *BinaryDecoder) skipValue() error {
 		return fmt.Errorf("unsupported metadata value type %d", kind)
 	}
 }
+
+// MetadataStringMismatch is a conservative prefilter on a validated payload.
+// Missing, differently cased and non-string fields need the normal evaluator.
+func (d *BinaryDecoder) MetadataStringMismatch(key, want string) bool {
+	n, err := d.ReadUint32()
+	if err != nil {
+		return false
+	}
+	for ; n > 0; n-- {
+		name, err := d.ReadString()
+		if err != nil {
+			return false
+		}
+		if name == key {
+			kind, err := d.ReadByte()
+			if err != nil || kind != valueTypeString {
+				return false
+			}
+			value, err := d.ReadString()
+			return err == nil && value != want
+		}
+		if d.skipValue() != nil {
+			return false
+		}
+	}
+	return false
+}

@@ -35,7 +35,7 @@ func snapshotSpan(data []byte, start, end int) extent {
 	return extent{uint32(start), uint32(end - start), crc32.Checksum(data[start:end], castagnoli)}
 }
 
-func (b *demandBuilder) snapshotHistory(s *persistedState, snapshot []byte, offsets map[uint64]int) bool {
+func (b *demandBuilder) snapshotHistory(s *persistedState, snapshot []byte, layout snapshotLayout) bool {
 	data := snapshot[pageHeader:]
 	le := binary.LittleEndian
 	// Directory starts after the value pages and their checksum table.
@@ -50,18 +50,7 @@ func (b *demandBuilder) snapshotHistory(s *persistedState, snapshot []byte, offs
 	}
 	for name, c := range s.Collections {
 		pc := b.root.Collections[name]
-		off, ok := offsets[c.ID]
-		if !ok {
-			continue
-		}
-		created := make([]uint64, c.NextOrdinal)
-		for _, r := range c.Records {
-			if !r.Deleted {
-				created[r.Ordinal] = r.CreatedLSN
-			}
-		}
-		pc.CreatedPages = b.slots(created)
-		dec := util.BinaryDecoder{Data: data, Off: off}
+		dec := util.BinaryDecoder{Data: data, Off: layout[c].history}
 		count, err := dec.ReadUint32()
 		if err != nil || int(count) != len(c.HistoricalVersions) {
 			return false

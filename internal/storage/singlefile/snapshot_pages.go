@@ -22,18 +22,33 @@ const (
 	pageHeader             = 9
 )
 
-type pageWriter struct {
-	historyOffsets map[uint64]int
-	data           *util.BinaryEncoder
-	ends           []uint32
-	start          int
+// Keep the sort order from the snapshot until its page directory is built.
+// History is relative to the start of the directory until the payload is sealed.
+type snapshotLayout map[*persistedCollection]collectionLayout
+type collectionLayout struct {
+	ids     []string
+	history int
 }
 
-func encodePagedState(state *persistedState, enc *util.BinaryEncoder, offsets map[uint64]int) ([]byte, error) {
+type pageWriter struct {
+	layout snapshotLayout
+	data   *util.BinaryEncoder
+	ends   []uint32
+	start  int
+}
+
+func encodePagedState(state *persistedState, enc *util.BinaryEncoder, layout snapshotLayout) ([]byte, error) {
 	enc.AppendByte(pageCodec)
 	enc.WriteUint64(0)
-	w := pageWriter{data: enc, start: pageHeader, historyOffsets: offsets}
-	root, err := encodeDirectory(state, &util.BinaryEncoder{}, &w)
+	w := pageWriter{data: enc, start: pageHeader, layout: layout}
+	// Allow for the fixed fields, IDs and change references without growing
+	// and copying the entire directory for each successive batch of rows.
+	n := 0
+	for _, c := range state.Collections {
+		n += len(c.Records)
+	}
+	directory := util.BinaryEncoder{Buf: make([]byte, 0, min(32<<20, n*128+state.ChangeRows.count()*64))}
+	root, err := encodeDirectory(state, &directory, &w)
 	if err != nil {
 		return nil, err
 	}
@@ -49,8 +64,9 @@ func encodePagedState(state *persistedState, enc *util.BinaryEncoder, offsets ma
 	}
 	// References in the demand directory are relative to the mapped
 	// region following pageHeader. The v9 codec byte is omitted.
-	for id, off := range offsets {
-		offsets[id] = off + len(enc.Buf) - pageHeader - 1
+	for id, off := range layout {
+		off.history += len(enc.Buf) - pageHeader - 1
+		layout[id] = off
 	}
 	enc.Buf = append(enc.Buf, root[1:]...)
 	if len(enc.Buf) > maxChunkSize {
@@ -277,4 +293,15 @@ func decodeMapped(region *pageRegion, checksum uint32) (*persistedState, error) 
 		return nil, err
 	}
 	return decodePageDirectory(root, pages, true)
+}
+
+func (r *recordValue) graphStringMismatch(key, want string) bool {
+	if r.pages != nil {
+		defer runtime.KeepAlive(r.pages)
+		slot := r.pageSlot()
+		d := util.BinaryDecoder{Data: slot, Off: 4 + 4*int(binary.LittleEndian.Uint32(slot))}
+		return d.MetadataStringMismatch(key, want)
+	}
+	value, ok := r.readMetadata()[key].(string)
+	return ok && value != want
 }

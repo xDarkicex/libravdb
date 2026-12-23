@@ -18,6 +18,7 @@ type graphPointReader interface {
 }
 
 type anchoredGraphRead struct {
+	table             *tableAnchor
 	numbers           storage.GraphNumberReader
 	lanes             storage.GraphNumbers
 	filterKey         string
@@ -120,6 +121,17 @@ func (q *cypherMultiPathQuery) loadAnchor() error {
 	if err := q.chargeWork(int(a.count)); err != nil {
 		return err
 	}
+	if t := a.table; t != nil {
+		q.tableLabels[t.target] = true
+		if t.target != q.collectionName {
+			q.graphOwners = []string{t.target}
+		}
+		for _, seed := range t.seeds {
+			q.nodes = append(q.nodes, seed.Node)
+			q.rememberGraphRecord(seed.Node, seed.Record)
+		}
+		t.seeds = nil
+	}
 	if a.node != 0 {
 		q.byRecordID[a.anchor.ID] = a.node
 		q.rememberGraphRecord(a.node, a.anchor)
@@ -135,6 +147,9 @@ func (q *cypherMultiPathQuery) graphRecord(node uint64) (Record, bool, error) {
 		return Record{}, false, nil
 	}
 	a := q.lookup
+	if a.table != nil {
+		return q.tableEndpoint(node, a.table)
+	}
 	rec, _, _, ok := a.reader.CurrentGraphRecord(q.collectionName, "", node, a.snapshot)
 	if !ok {
 		return Record{}, false, errRetryGraphScan

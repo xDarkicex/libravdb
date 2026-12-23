@@ -39,3 +39,38 @@ func TestSkipMetadataRejectsInvalidWire(t *testing.T) {
 		}
 	}
 }
+
+func TestMetadataStringMismatch(t *testing.T) {
+	var enc BinaryEncoder
+	enc.WriteUint32(3)
+	enc.WriteString("nested")
+	if err := enc.WriteValue([]any{map[string]any{"kind": "ROW"}, true}); err != nil {
+		t.Fatal(err)
+	}
+	enc.WriteString("page")
+	if err := enc.WriteValue(8); err != nil {
+		t.Fatal(err)
+	}
+	enc.WriteString("kind")
+	if err := enc.WriteValue("CELL"); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		key, want string
+		mismatch  bool
+	}{
+		{"kind", "ROW", true}, {"kind", "CELL", false}, {"KIND", "ROW", false},
+		{"page", "9", false}, {"nested", "ROW", false}, {"missing", "", false},
+	} {
+		d := BinaryDecoder{Data: enc.Buf}
+		if d.MetadataStringMismatch(tc.key, tc.want) != tc.mismatch {
+			t.Errorf("unexpected predicate for %q = %q", tc.key, tc.want)
+		}
+	}
+	for i := range enc.Buf {
+		d := BinaryDecoder{Data: enc.Buf[:i]}
+		if d.MetadataStringMismatch("kind", "ROW") {
+			t.Fatalf("rejected incomplete input at %d", i)
+		}
+	}
+}

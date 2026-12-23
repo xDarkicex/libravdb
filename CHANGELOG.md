@@ -15,6 +15,15 @@ All releases follow [Go module versioning](https://go.dev/doc/modules/version-nu
 
 In fresh-process PCF runs with 1.5 GiB of input per workload, median open was 6.99 ms for mixed writes and 5.57 ms for overwrites. Two of 18,432 opens exceeded 100 ms. Neither workload required a full rewrite. See [storage and retention details](docs/architecture/overview.md#single-file-retention-and-wal-compaction).
 
+## 1.6.55 - 2026-12-22
+
+### Cold graph queries and checkpoint serialization
+
+- Start eligible one-hop graph queries from a known endpoint, including reverse-direction lookups. Check string predicates before decoding nested metadata while retaining the original predicate evaluation and first-access page checksum validation.
+- Reuse bulk WAL payload sizes and page-directory layout during checkpoint creation to avoid repeated index encoding.
+- In 30 cold one-shot PCF command runs per graph query, medians were 76.49 ms for `PCF_HAS_ENTITY`, 69.47 ms for `CONTAINS` and 63.37 ms for `COLUMN_HEADER_OF`. All 90 graph command runs were below 100 ms. The unindexed `SPASA` text lookup median was 80.76 ms, with two runs above 100 ms.
+- On the matching 34,709-item invoice suite, create, ingestion and close took a median 2.139 s, compared with 2.164 s on v1.6.53 and 2.205 s on v1.6.54. Median close was 115.70 ms, and the file was 61.18 MiB.
+
 ## 1.6.53 - 2026-12-18
 
 ### Vector storage and batch writes ([#53](https://github.com/xDarkicex/libravdb/pull/53))

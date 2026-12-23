@@ -206,7 +206,13 @@ func (db *Database) executeCypherMultiPath(ctx context.Context, src []byte, doc 
 			return nil, ErrEpochSnapshotMismatch
 		}
 		if ownsEpoch && !pinnedSnapshot && q.explain == nil {
-			q.lookup = q.anchorLookup(collection, epoch)
+			q.lookup, err = q.tableAnchorLookup(collection, epoch)
+			if err != nil {
+				return nil, err
+			}
+			if q.lookup == nil {
+				q.lookup = q.anchorLookup(collection, epoch)
+			}
 		}
 		if err := q.prepareGraph(collection, epoch); err != nil {
 			return nil, err

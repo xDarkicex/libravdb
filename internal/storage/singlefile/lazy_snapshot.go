@@ -48,6 +48,9 @@ func (r *recordValue) readMetadata() map[string]any {
 }
 
 func (r *recordValue) encodedSize() int {
+	if r.payloadSize != 0 {
+		return int(r.payloadSize)
+	}
 	if r.pages != nil {
 		size := len(r.pageSlot())
 		runtime.KeepAlive(r.pages)
