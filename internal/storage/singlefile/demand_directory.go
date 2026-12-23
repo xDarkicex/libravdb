@@ -20,9 +20,17 @@ import (
 // A separate chunk kind lets old readers ignore these optional directories.
 const directoryChunk = 0x5053
 const hintOffset = 512
-const directoryMagic = "LVRD0001"
+const legacyDirectoryMagic = "LVRD0001"
+const directoryMagic = "LVRD0002"
+
+// Base is zero only while writing a page local to the new chunk.
+type runExtent struct {
+	Base int64
+	Span extent
+}
 
 type rowPage struct {
+	Base             int64
 	First, Last      string
 	Low, High        uint32
 	MinNode, MaxNode uint64
@@ -30,6 +38,7 @@ type rowPage struct {
 }
 type runDirectory struct {
 	Length uint32
+	origin int64
 	pagedRun
 	mapping *pageRegion
 	cache   sync.Map
@@ -37,12 +46,29 @@ type runDirectory struct {
 
 func encodeRunDirectory(r *pagedRun) ([]byte, error) {
 	var data, root bytes.Buffer
+	if len(r.Graph) > 0 {
+		if err := gob.NewEncoder(&data).Encode(r.Graph); err != nil {
+			return nil, err
+		}
+		r.GraphPages = append(r.GraphPages, runExtent{Span: extent{Size: uint32(data.Len()), CRC: crc32.Checksum(data.Bytes(), castagnoli)}})
+		r.Graph = nil
+	}
 	for name, c := range r.Collections {
+		// A new page must never span a retained key range.
+		retained := c.Pages
+		c.Pages = nil
 		keys := slices.Sorted(maps.Keys(c.Rows))
 		for len(keys) > 0 {
+			for len(retained) > 0 && retained[0].Last < keys[0] {
+				c.Pages = append(c.Pages, retained[0])
+				retained = retained[1:]
+			}
+			if len(retained) > 0 && retained[0].First <= keys[0] {
+				return nil, ErrPageCorrupt
+			}
 			p := rowPage{First: keys[0], Low: ^uint32(0), MinNode: ^uint64(0)}
 			rows := make(map[string]runRow)
-			for size := 0; len(keys) > 0 && size < 32768; {
+			for size := 0; len(keys) > 0 && size < 32768 && (len(retained) == 0 || keys[0] < retained[0].First); {
 				id := keys[0]
 				keys = keys[1:]
 				v := c.Rows[id]
@@ -61,6 +87,7 @@ func encodeRunDirectory(r *pagedRun) ([]byte, error) {
 			p.Span = extent{uint32(start), uint32(data.Len() - start), crc32.Checksum(data.Bytes()[start:], castagnoli)}
 			c.Pages = append(c.Pages, p)
 		}
+		c.Pages = append(c.Pages, retained...)
 		c.Rows = nil
 		r.Collections[name] = c
 	}
@@ -88,9 +115,10 @@ func (d *demandView) publishHint(f *os.File, off int64) error {
 func (d *demandView) readDirectories(f *os.File, size int64) {
 	var h [40]byte
 	le := binary.LittleEndian
-	if _, err := f.ReadAt(h[:], hintOffset); err != nil || string(h[:8]) != directoryMagic || le.Uint32(h[36:]) != crc32.Checksum(h[:36], castagnoli) || le.Uint64(h[8:]) != uint64(d.end()) || le.Uint64(h[16:]) != d.LSN || le.Uint32(h[32:]) != d.meta.IndexChecksum {
+	if _, err := f.ReadAt(h[:], hintOffset); err != nil || (string(h[:8]) != directoryMagic && string(h[:8]) != legacyDirectoryMagic) || le.Uint32(h[36:]) != crc32.Checksum(h[:36], castagnoli) || le.Uint64(h[8:]) != uint64(d.end()) || le.Uint64(h[16:]) != d.LSN || le.Uint32(h[32:]) != d.meta.IndexChecksum {
 		return
 	}
+	legacy := string(h[:8]) == legacyDirectoryMagic
 	off := int64(le.Uint64(h[24:]))
 	var dirs []*runDirectory
 	limit := size
@@ -105,7 +133,7 @@ func (d *demandView) readDirectories(f *os.File, size int64) {
 		ch := decodeChunkHeader(b[:16])
 		end := off + 16 + int64(ch.PayloadLen)
 		n := le.Uint32(b[24:])
-		if ch.Magic != chunkMagic || ch.Kind != directoryChunk || ch.PayloadLen > maxChunkSize || end > limit || string(b[16:24]) != directoryMagic || int64(n)+16 > int64(ch.PayloadLen) {
+		if ch.Magic != chunkMagic || ch.Kind != directoryChunk || ch.PayloadLen > maxChunkSize || end > limit || !bytes.Equal(b[16:24], h[:8]) || int64(n)+16 > int64(ch.PayloadLen) {
 			return
 		}
 		if len(dirs) > 0 && end != limit {
@@ -119,6 +147,9 @@ func (d *demandView) readDirectories(f *os.File, size int64) {
 		if gob.NewDecoder(bytes.NewReader(root)).Decode(&r.pagedRun) != nil || r.End != off || r.Start < d.end() || r.Start > off || r.Previous < 0 || r.Previous >= r.Start {
 			return
 		}
+		if !legacy && r.Previous != 0 || legacy && len(r.GraphPages) != 0 {
+			return
+		}
 		if len(dirs) > 0 && dirs[len(dirs)-1].Base != r.LSN {
 			return
 		}
@@ -129,23 +160,53 @@ func (d *demandView) readDirectories(f *os.File, size int64) {
 		// The chunk header itself has no checksum. Derive the frontier
 		// independently from the protected directory before skipping any WAL.
 		var total uint64
+		// Local offsets are relative to the new data section. Shared offsets
+		// must be entirely within the already committed prefix.
+		bind := func(base *int64, s extent) bool {
+			n := int64(s.Off) + int64(s.Size)
+			if *base == 0 {
+				*base = start
+				total += uint64(s.Size)
+				return n <= end-start
+			}
+			return !legacy && *base >= d.end() && *base <= off-n
+		}
 		for _, c := range r.Collections {
-			for _, p := range c.Pages {
-				total += uint64(p.Span.Size)
-				if uint64(p.Span.Off)+uint64(p.Span.Size) > uint64(end-start) {
+			for i := range c.Pages {
+				p := &c.Pages[i]
+				if !bind(&p.Base, p.Span) || p.First > p.Last || i > 0 && c.Pages[i-1].Last >= p.First {
 					return
 				}
+			}
+		}
+		for i := range r.GraphPages {
+			p := &r.GraphPages[i]
+			if !bind(&p.Base, p.Span) {
+				return
 			}
 		}
 		if total != uint64(end-start) {
 			return
 		}
-		if end > start {
-			r.mapping = mapSnapshot(f, start, int(end-start))
+		r.origin = d.end()
+		if legacy {
+			r.origin = start
+		}
+		if end > r.origin {
+			r.mapping = mapSnapshot(f, r.origin, int(end-r.origin))
 			if r.mapping == nil {
 				return
 			}
 		}
+		for _, p := range r.GraphPages {
+			raw := r.region(p)
+			var g []runGraph
+			if crc32.Checksum(raw, castagnoli) != p.Span.CRC || gob.NewDecoder(bytes.NewReader(raw)).Decode(&g) != nil {
+				return
+			}
+			r.Graph = append(r.Graph, g...)
+		}
+		runtime.KeepAlive(r)
 		r.Length = ch.PayloadLen
 		dirs = append(dirs, r)
 		limit, off = r.Start, r.Previous
@@ -156,17 +217,23 @@ func (d *demandView) readDirectories(f *os.File, size int64) {
 	}
 }
 
+// Bounds are checked while binding the protected directory.
+func (r *runDirectory) region(p runExtent) []byte {
+	return r.mapping.data[p.Base-r.origin+int64(p.Span.Off):][:p.Span.Size]
+}
+
 func (r *runDirectory) page(d *demandView, p rowPage) (map[string]runRow, error) {
-	if x, ok := r.cache.Load(p.Span); ok {
+	key := runExtent{p.Base, p.Span}
+	if x, ok := r.cache.Load(key); ok {
 		return x.(map[string]runRow), nil
 	}
 	defer runtime.KeepAlive(r)
 	s := p.Span
-	if r.mapping != nil && uint64(s.Off)+uint64(s.Size) <= uint64(len(r.mapping.data)) {
-		raw := r.mapping.data[s.Off:][:s.Size]
+	if r.mapping != nil {
+		raw := r.region(key)
 		var rows map[string]runRow
 		if crc32.Checksum(raw, castagnoli) == s.CRC && gob.NewDecoder(bytes.NewReader(raw)).Decode(&rows) == nil {
-			x, _ := r.cache.LoadOrStore(s, rows)
+			x, _ := r.cache.LoadOrStore(key, rows)
 			return x.(map[string]runRow), nil
 		}
 	}

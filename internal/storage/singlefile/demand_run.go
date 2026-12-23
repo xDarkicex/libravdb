@@ -18,6 +18,7 @@ type pagedRun struct {
 	Collections         map[string]runCollection
 	Tombstones          []uint64
 	Graph               []runGraph
+	GraphPages          []runExtent
 }
 type runCollection struct {
 	Pages          []rowPage
@@ -79,8 +80,8 @@ func (e *Engine) prepareRun(start int64, base uint64, graph, tombs int) error {
 		}
 		r.Collections[name] = a
 	}
-	if dirs := e.demand.directories; len(dirs) > 0 {
-		r.Previous = dirs[0].End
+	if err := e.demand.consolidate(&r); err != nil {
+		return err
 	}
 	data, err := encodeRunDirectory(&r)
 	if err != nil {
