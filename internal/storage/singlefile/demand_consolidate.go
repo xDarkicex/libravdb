@@ -15,6 +15,11 @@ func (d *demandView) consolidate(r *pagedRun) error {
 		return nil
 	}
 	r.Start, r.Base = d.end(), d.LSN
+	prevRoot := dirs[0]
+	r.alloc.free = slices.Clone(prevRoot.Free)
+	if prevRoot.pin != nil {
+		r.alloc.retire(prevRoot.End, prevRoot.End+32, extent{Size: prevRoot.rootSize})
+	}
 	var graph []runGraph
 	var tombstones []uint64
 	for i := len(dirs) - 1; i >= 0; i-- {
@@ -27,6 +32,9 @@ func (d *demandView) consolidate(r *pagedRun) error {
 		tombstones = append(tombstones, prev.Tombstones...)
 	}
 	r.Graph = append(graph, r.Graph...)
+	if err := r.mergeGraph(prevRoot); err != nil {
+		return err
+	}
 	r.Tombstones = append(tombstones, r.Tombstones...)
 	for name, c := range r.Collections {
 		holes := make(map[uint32]bool)
@@ -45,6 +53,7 @@ func (d *demandView) consolidate(r *pagedRun) error {
 					c.Pages = append(c.Pages, p)
 					continue
 				}
+				r.alloc.retire(p.Owner, p.Base, p.Span)
 				rows, err := old.page(d, p)
 				if err != nil {
 					return err

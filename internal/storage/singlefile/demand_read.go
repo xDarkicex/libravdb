@@ -21,6 +21,7 @@ type demandView struct {
 	deletedOrdinals map[string]map[uint32]struct{}
 	directories     []*runDirectory
 	pendingRun      []byte
+	pendingReuse    []reuseWrite
 	replayStart     int64
 	postingOnce     sync.Once
 	postingErr      error

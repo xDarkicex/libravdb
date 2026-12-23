@@ -11,6 +11,9 @@ const runBytes = 1 << 20
 const runTransactions = 512
 
 type pagedRun struct {
+	Free                []freeSlot
+	alloc               runAllocator
+	graphData           []byte
 	Previous            int64
 	Start, End          int64
 	Base, LSN, Tx, Node uint64
@@ -80,6 +83,9 @@ func (e *Engine) prepareRun(start int64, base uint64, graph, tombs int) error {
 		}
 		r.Collections[name] = a
 	}
+	if dirs := e.demand.directories; len(dirs) > 0 && len(dirs[0].Free) > 0 && olderGenerationsIdle(e.file, dirs[0].End) {
+		r.alloc.f = e.file
+	}
 	if err := e.demand.consolidate(&r); err != nil {
 		return err
 	}
@@ -89,6 +95,7 @@ func (e *Engine) prepareRun(start int64, base uint64, graph, tombs int) error {
 	}
 	if len(data) <= maxChunkSize {
 		e.demand.pendingRun = data
+		e.demand.pendingReuse = r.alloc.writes
 	}
 	return nil
 }

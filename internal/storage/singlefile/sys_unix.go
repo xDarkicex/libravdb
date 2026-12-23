@@ -36,18 +36,6 @@ func createTempDatabaseFile(dir, prefix string) (*os.File, error) {
 	return os.CreateTemp(dir, prefix+"*")
 }
 
-func lockFileExclusive(file *os.File) error {
-	return syscall.Flock(int(file.Fd()), syscall.LOCK_EX)
-}
-
-func tryLockFileExclusive(file *os.File) error {
-	return syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
-}
-
-func unlockFileHandle(file *os.File) error {
-	return syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
-}
-
 func requireSingleLink(_ *os.File, info os.FileInfo) error {
 	stat, ok := info.Sys().(*syscall.Stat_t)
 	if !ok || stat.Nlink != 1 {

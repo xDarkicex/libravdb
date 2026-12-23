@@ -131,6 +131,22 @@ func (e *Engine) beginRowCommit() error {
 	if d := e.demand; d != nil && d.pendingRun != nil {
 		data := d.pendingRun
 		d.pendingRun = nil
+		// Recycled ranges were unreachable before this commit. A crash before
+		// publishing the new hint leaves the previous root and WAL intact.
+		for _, w := range d.pendingReuse {
+			if _, err := e.file.WriteAt(w.data, w.off); err != nil {
+				e.endCommit()
+				return err
+			}
+		}
+		if traceEnabled() {
+			var reused int
+			for _, w := range d.pendingReuse {
+				reused += len(w.data)
+			}
+			fmt.Fprintf(os.Stderr, "singlefile: reused_bytes=%d\n", reused)
+		}
+		d.pendingReuse = nil
 		if _, err := e.appendChunkLocked(directoryChunk, data); err != nil {
 			rollback := e.file.Truncate(e.walAppliedOffset)
 			e.endCommit()

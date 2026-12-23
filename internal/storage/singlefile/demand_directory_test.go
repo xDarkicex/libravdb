@@ -114,10 +114,13 @@ func TestDemandConsolidationSharesImmutableExtents(t *testing.T) {
 	if !slices.Equal(third.directories[0].Collections["c"].Pages, fourth.directories[0].Collections["c"].Pages) {
 		t.Fatal("graph-only commit rewrote row pages")
 	}
+	if second.directories[0].GraphPages[0] != third.directories[0].GraphPages[0] {
+		t.Fatal("unchanged graph block rewritten")
+	}
 	for i, d := range []*demandView{first, second, third, fourth} {
 		root := d.directories[0]
-		if len(root.Graph) != i+1 || root.GraphPages[0] != first.directories[0].GraphPages[0] {
-			t.Fatal("graph page not shared")
+		if len(root.Graph) != i+1 || len(root.GraphPages) != []int{1, 1, 2, 1}[i] {
+			t.Fatal("graph carry did not consolidate")
 		}
 		for j, g := range root.Graph {
 			if g.Commit != uint64(4+j) {
