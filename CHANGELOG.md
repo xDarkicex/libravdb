@@ -2,6 +2,14 @@
 
 All releases follow [Go module versioning](https://go.dev/doc/modules/version-numbers). The Go module path is `github.com/xDarkicex/libravdb` (major version 1). Human release numbers are mapped to Go module versions below.
 
+## 1.6.57 - 2026-12-27
+
+### Faster indexed Cypher MATCH queries
+
+- Use secondary indexes for text equality predicates on eligible fixed-length paths within a single graph table. A predicate on an intermediate or final vertex can narrow the starting nodes. The executor rechecks the full predicate and preserves duplicate matches.
+- For eligible unfiltered chains, find starting nodes from the first edge type. Stop traversal once a simple unordered projection satisfies LIMIT. Use ORDER BY when the choice of returned rows matters.
+- On the NEC fixture, warm Python three-hop cell lookups took about 4.6 ms for page 0740 and 3.0 ms for page 0164. Full results matched the reference scan, including repeated headers. The Go benchmark accepts a fixture path through `LIBRAVDB_NEC_STORE`.
+
 ## 1.6.56 - 2026-12-27
 
 ### Streaming snapshots and recovery

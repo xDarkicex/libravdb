@@ -244,7 +244,7 @@ func (db *Database) executeCypherMultiPath(ctx context.Context, src []byte, doc 
 	if q.decisionLease != nil {
 		defer q.txn.ReleaseDecisions(q.decisionLease)
 	}
-	if err := q.runPipeline(); err != nil {
+	if err := q.runPipeline(); err != nil && err != errChainLimit {
 		if q.lookup != nil && (err == errRetryGraphScan || (err == ErrCypherMultiPathWorkBudget && q.lookup.estimated)) {
 			// A commit invalidated the live index or a conservative charge
 			// might have exceeded the exact cost of the unobserved suffix.
@@ -1215,6 +1215,9 @@ func (q *cypherMultiPathQuery) finishStage(i int) error {
 			} else {
 				q.rows = append(q.rows, row)
 			}
+			if q.chainComplete() {
+				return errChainLimit
+			}
 			if q.explain != nil {
 				q.explain[i].OutputRows++
 			}
@@ -1243,9 +1246,15 @@ func (q *cypherMultiPathQuery) advanceStage(i int) error {
 			return nil
 		}
 		if q.idStream != nil {
-			return q.streamIDRow(nil)
+			if err := q.streamIDRow(nil); err != nil {
+				return err
+			}
+		} else {
+			q.rows = append(q.rows, q.bindingRow(q.binding))
 		}
-		q.rows = append(q.rows, q.bindingRow(q.binding))
+		if q.chainComplete() {
+			return errChainLimit
+		}
 		return nil
 	}
 	if err := q.charge(); err != nil {

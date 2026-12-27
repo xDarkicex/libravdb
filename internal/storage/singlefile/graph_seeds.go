@@ -72,3 +72,10 @@ func (e *Engine) currentGraphSnapshot(snapshot uint64) bool {
 func graphPointRecord(id string, r *recordValue) storage.TemporalRecord {
 	return storage.TemporalRecord{ID: id, Vector: cloneVector(r.readVector()), Metadata: r.readMetadata(), Ordinal: r.Ordinal, Version: r.Version}
 }
+
+// GraphSnapshotCurrent validates a batch of candidate IDs, including an empty posting.
+func (e *Engine) GraphSnapshotCurrent(snapshot uint64) bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.currentGraphSnapshot(snapshot)
+}

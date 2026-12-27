@@ -14,6 +14,8 @@ type tableAnchor struct {
 	target, field, want      string
 	sourceField, sourceValue string
 	seeds                    []singlefile.GraphSeed
+	starts                   []uint64
+	limit                    int
 }
 
 // Only a fresh, unfiltered epoch may use the current table directories.
@@ -25,10 +27,19 @@ func (q *cypherMultiPathQuery) tableAnchorLookup(c *Collection, epoch *EpochTx) 
 		return nil, nil
 	}
 	s := q.stages[0]
-	if s.match != nil || len(s.paths) != 1 || s.where.Kind != parser.NodeKindBinaryExpr {
+	if s.match != nil || len(s.paths) != 1 {
 		return nil, nil
 	}
 	p := s.paths[0]
+	if len(p.edges) > 0 {
+		lookup, err := q.chainAnchor(engine, c, epoch, s)
+		if lookup != nil || err != nil || len(p.edges) > 1 {
+			return lookup, err
+		}
+	}
+	if s.where.Kind != parser.NodeKindBinaryExpr {
+		return nil, nil
+	}
 	if p.named != nil || len(p.vertices) != 2 || len(p.edges) != 1 || p.edges[0].quantified || p.edges[0].alias != "" {
 		return nil, nil
 	}
