@@ -721,6 +721,12 @@ func (q *cypherMultiPathQuery) matchesVertex(node uint64, record Record, vertex 
 }
 
 func cypherReturnOrderNames(src []byte, doc *parser.QueryDoc, stmt *parser.SelectStmt) ([]string, error) {
+	return cypherOrderNames(src, doc, stmt, false)
+}
+
+// An empty name denotes a qualified property evaluated against the
+// original binding. DISTINCT and aggregates lose that one-to-one mapping.
+func cypherOrderNames(src []byte, doc *parser.QueryDoc, stmt *parser.SelectStmt, allowHidden bool) ([]string, error) {
 	names := make([]string, 0, len(stmt.OrderTerms))
 	for _, term := range stmt.OrderTerms {
 		if term.Expr.Kind != parser.NodeKindIdentifier {
@@ -744,7 +750,7 @@ func cypherReturnOrderNames(src []byte, doc *parser.QueryDoc, stmt *parser.Selec
 				}
 			}
 		}
-		if name == "" {
+		if name == "" && (!allowHidden || qualifier == "" || stmt.Distinct) {
 			return nil, catalog.ErrMultiPathSourceUnsupported
 		}
 		names = append(names, name)

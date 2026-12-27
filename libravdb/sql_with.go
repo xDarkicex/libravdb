@@ -260,21 +260,27 @@ func (db *Database) projectCypherReturn(ctx context.Context, src []byte, doc *pa
 			out = append(out, projected)
 		}
 	}
-	return db.finishCypherProjection(ctx, src, doc, stmt, projections, columns, out, params, legacy)
+	return db.finishCypherProjection(ctx, src, doc, stmt, projections, columns, out, rows, params, legacy)
 }
 
-func (db *Database) finishCypherProjection(ctx context.Context, src []byte, doc *parser.QueryDoc, stmt *parser.SelectStmt, projections []parser.Projection, columns []string, out []virtualSQLRow, params *optimizer.ParameterSet, legacy QueryParams) ([]virtualSQLRow, []string, error) {
+func (db *Database) finishCypherProjection(ctx context.Context, src []byte, doc *parser.QueryDoc, stmt *parser.SelectStmt, projections []parser.Projection, columns []string, out, source []virtualSQLRow, params *optimizer.ParameterSet, legacy QueryParams) ([]virtualSQLRow, []string, error) {
+	offset := virtualClauseInt(doc, src, stmt.Offset, stmt.OffsetExpr, params)
+	limit := virtualClauseInt(doc, src, stmt.Limit, stmt.LimitExpr, params)
 	if stmt.Distinct {
 		out = cypherDistinctRows(src, doc, projections, out)
 	}
 	if len(stmt.OrderTerms) > 0 {
 		var err error
 		if groupedCypherQuery(ctx) != nil {
-			names, orderErr := cypherReturnOrderNames(src, doc, stmt)
+			names, orderErr := cypherOrderNames(src, doc, stmt, len(source) == len(out))
 			if orderErr != nil {
 				return nil, nil, orderErr
 			}
-			out, err = applyGroupedCypherOrderTerms(ctx, src, doc, stmt.OrderTerms, out, params, legacy, db, names...)
+			window := 0
+			if limit > 0 && limit < len(out)-max(0, offset) {
+				window = limit + max(0, offset)
+			}
+			out, err = orderCypherRows(ctx, src, doc, stmt.OrderTerms, out, params, legacy, db, names, source, window)
 		} else {
 			out, err = applyCypherOrderTerms(ctx, src, doc, stmt.OrderTerms, out, params, legacy, db)
 		}
@@ -282,7 +288,7 @@ func (db *Database) finishCypherProjection(ctx context.Context, src []byte, doc 
 			return nil, nil, err
 		}
 	}
-	offset := virtualClauseInt(doc, src, stmt.Offset, stmt.OffsetExpr, params)
+
 	if offset > 0 {
 		if offset >= len(out) {
 			out = nil
@@ -290,7 +296,7 @@ func (db *Database) finishCypherProjection(ctx context.Context, src []byte, doc 
 			out = out[offset:]
 		}
 	}
-	limit := virtualClauseInt(doc, src, stmt.Limit, stmt.LimitExpr, params)
+
 	if limit >= 0 && limit < len(out) {
 		out = out[:limit]
 	}

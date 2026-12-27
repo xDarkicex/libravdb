@@ -124,6 +124,7 @@ func (q *cypherMultiPathQuery) loadAnchor() error {
 	if t := a.table; t != nil {
 		q.tableLabels[t.target] = true
 		q.nodes = t.starts
+		q.orderedWindow = t.orderedWindow
 		if t.target != q.collectionName {
 			q.graphOwners = []string{t.target}
 		}

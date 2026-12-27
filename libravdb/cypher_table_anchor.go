@@ -16,6 +16,7 @@ type tableAnchor struct {
 	seeds                    []singlefile.GraphSeed
 	starts                   []uint64
 	limit                    int
+	orderedWindow            int
 }
 
 // Only a fresh, unfiltered epoch may use the current table directories.

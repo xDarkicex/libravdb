@@ -2,6 +2,14 @@
 
 All releases follow [Go module versioning](https://go.dev/doc/modules/version-numbers). The Go module path is `github.com/xDarkicex/libravdb` (major version 1). Human release numbers are mapped to Go module versions below.
 
+## 1.6.58 - 2026-12-27
+
+### Ordered Cypher MATCH queries
+
+- Standalone MATCH queries can sort by qualified properties omitted from RETURN when the projection has no DISTINCT or aggregates. For example, `ORDER BY rh.id, row.id, cell.id, ch.id LIMIT 15` keeps the four IDs out of the result unless explicitly requested.
+- Indexed fixed-length paths can visit starting IDs and first-hop IDs in order, finishing tied groups before stopping at SKIP plus LIMIT. Small windows over text keys can use a top-K heap. Unordered MATCH keeps its existing traversal behavior.
+- Across 100 warm Python SDK runs on the NEC fixture, median three-hop lookup times with hidden sort keys were 5.24 ms for page 0740 (15 rows) and 3.26 ms for page 0164 (10 rows). Both ordered results matched a full sort with the IDs projected.
+
 ## 1.6.57 - 2026-12-27
 
 ### Faster indexed Cypher MATCH queries

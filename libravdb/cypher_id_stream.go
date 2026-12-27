@@ -45,6 +45,12 @@ func (q *cypherMultiPathQuery) prepareIDReturn() {
 	if q.vectorName == "id" || len(q.graphOwners) > 0 || !qualifiedIDReturn(q.src, q.doc, q.stmt) {
 		return
 	}
+	// Hidden keys require the original binding until ordering is complete.
+	if len(q.stmt.OrderTerms) > 0 {
+		if _, err := cypherReturnOrderNames(q.src, q.doc, q.stmt); err != nil {
+			return
+		}
+	}
 	s := &cypherIDStream{projections: q.doc.Projections[q.stmt.ProjectionsStart : q.stmt.ProjectionsStart+q.stmt.ProjectionsCount], remaining: -1}
 	for _, p := range s.projections {
 		id := q.doc.Identifiers[p.Expr.ID]

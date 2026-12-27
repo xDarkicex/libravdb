@@ -1,6 +1,7 @@
 package libravdb
 
 import (
+	"cmp"
 	"context"
 	"sort"
 	"strings"
@@ -10,9 +11,14 @@ import (
 )
 
 func applyGroupedCypherOrderTerms(ctx context.Context, src []byte, doc *parser.QueryDoc, terms []parser.OrderTerm, rows []virtualSQLRow, params *optimizer.ParameterSet, legacy QueryParams, db *Database, returnNames ...string) ([]virtualSQLRow, error) {
+	return orderCypherRows(ctx, src, doc, terms, rows, params, legacy, db, returnNames, nil, 0)
+}
+
+func orderCypherRows(ctx context.Context, src []byte, doc *parser.QueryDoc, terms []parser.OrderTerm, rows []virtualSQLRow, params *optimizer.ParameterSet, legacy QueryParams, db *Database, returnNames []string, source []virtualSQLRow, window int) ([]virtualSQLRow, error) {
 	type orderedRow struct {
-		row  virtualSQLRow
-		keys []interface{}
+		row     virtualSQLRow
+		keys    []interface{}
+		ordinal int
 	}
 	ordered := make([]orderedRow, len(rows))
 	// All keys live until this sort finishes.
@@ -23,33 +29,80 @@ func applyGroupedCypherOrderTerms(ctx context.Context, src []byte, doc *parser.Q
 		}
 		keys := storage[i*len(terms) : (i+1)*len(terms)]
 		for j, term := range terms {
-			if len(returnNames) != 0 {
+			if len(returnNames) != 0 && returnNames[j] != "" {
 				keys[j], _ = lookupVirtualMapValue(row.Values, returnNames[j])
 				continue
 			}
-			value, _, err := db.virtualExprValue(ctx, src, doc, term.Expr, row, params, legacy)
+			input := row
+			if len(source) > 0 {
+				input = source[i]
+			}
+			value, _, err := db.virtualExprValue(ctx, src, doc, term.Expr, input, params, legacy)
 			if err != nil {
 				return nil, err
 			}
 			keys[j] = value
 		}
-		ordered[i] = orderedRow{row: row, keys: keys}
+		ordered[i] = orderedRow{row: row, keys: keys, ordinal: i}
 	}
-	sort.SliceStable(ordered, func(i, j int) bool {
-		for k, term := range terms {
-			left, right := ordered[i].keys[k], ordered[j].keys[k]
-			if left == nil && right == nil {
+	// A heap requires a transitive comparison. Numeric strings may
+	// compare numerically to each other but lexically to other strings.
+	// Preserve the original stable sorter for mixed and coercible values.
+	lexical := window > 0 && window < len(rows)/2
+	if lexical {
+		for _, value := range storage {
+			if value == nil {
 				continue
 			}
-			if left == nil || right == nil {
-				return (left == nil) == term.IsDesc
+			text, ok := value.(string)
+			if !ok {
+				lexical = false
+				break
 			}
-			if cmp := compareVirtualValues(left, right); cmp != 0 {
-				return (cmp > 0) == term.IsDesc
+			if _, numeric := toFloat(text); numeric {
+				lexical = false
+				break
 			}
 		}
-		return ordered[i].row.ID < ordered[j].row.ID
-	})
+	}
+	compare := func(a, b orderedRow) int {
+		for k, term := range terms {
+			left, right := a.keys[k], b.keys[k]
+			var c int
+			switch {
+			case left == nil && right == nil:
+				continue
+			case left == nil:
+				c = 1
+			case right == nil:
+				c = -1
+			case lexical:
+				c = strings.Compare(left.(string), right.(string))
+			default:
+				c = compareVirtualValues(left, right)
+			}
+			if c != 0 {
+				if term.IsDesc {
+					return -c
+				}
+				return c
+			}
+		}
+		if c := strings.Compare(a.row.ID, b.row.ID); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.ordinal, b.ordinal)
+	}
+	if lexical {
+		top := bestK[orderedRow]{k: window, compare: compare}
+		for _, r := range ordered {
+			top.offer(r)
+		}
+		ordered = top.sorted()
+		rows = rows[:len(ordered)]
+	} else {
+		sort.SliceStable(ordered, func(i, j int) bool { return compare(ordered[i], ordered[j]) < 0 })
+	}
 	for i := range ordered {
 		rows[i] = ordered[i].row
 	}

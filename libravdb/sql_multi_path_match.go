@@ -114,6 +114,7 @@ type cypherMultiPathQuery struct {
 	nodes                   []uint64
 	records                 map[uint64]Record
 	lookup                  *anchoredGraphRead
+	orderedWindow           int
 	byRecordID              map[string]uint64
 	duplicateIDs            map[string][]uint64
 	wideVertices            map[uint64]int
@@ -270,7 +271,7 @@ func (q *cypherMultiPathQuery) finishReturn() (*SearchResults, error) {
 		ps := doc.Projections[stmt.ProjectionsStart : stmt.ProjectionsStart+1]
 		name := cypherProjectionName(src, doc, ps[0])
 		rows = []virtualSQLRow{{Values: map[string]any{name: int64(q.matchCount)}}}
-		rows, columns, err = db.finishCypherProjection(q.ctx, src, doc, stmt, ps, []string{name}, rows, params, legacy)
+		rows, columns, err = db.finishCypherProjection(q.ctx, src, doc, stmt, ps, []string{name}, rows, nil, params, legacy)
 	} else if s := q.idStream; s != nil {
 		if s.direct != nil {
 			out := &SearchResults{Columns: s.columns, ColumnTypes: virtualProjectionTypes(db, doc, src, stmt, s.columns), Total: len(s.direct), Results: make([]*SearchResult, len(s.direct))}
@@ -283,7 +284,7 @@ func (q *cypherMultiPathQuery) finishReturn() (*SearchResults, error) {
 		if s.top != nil {
 			rows, err = s.finishTop(q.ctx)
 		} else if !s.windowed {
-			rows, columns, err = db.finishCypherProjection(q.ctx, src, doc, stmt, s.projections, columns, rows, params, legacy)
+			rows, columns, err = db.finishCypherProjection(q.ctx, src, doc, stmt, s.projections, columns, rows, nil, params, legacy)
 		}
 	} else {
 		rows, columns, err = db.projectCypherReturn(q.ctx, src, doc, stmt, q.rows, params, legacy)
@@ -862,8 +863,22 @@ func (b *cypherMatchPlanBuilder) validateReturn() error {
 		}
 	}
 	if len(b.stmt.OrderTerms) > 0 {
-		if _, err := cypherReturnOrderNames(b.src, b.doc, b.stmt); err != nil {
+		names, err := cypherOrderNames(b.src, b.doc, b.stmt, !b.mixed)
+		if err != nil {
 			return err
+		}
+		for i, name := range names {
+			if name != "" {
+				continue
+			}
+			for _, p := range b.doc.Projections[b.stmt.ProjectionsStart : b.stmt.ProjectionsStart+b.stmt.ProjectionsCount] {
+				if cypherProjectionAggregate(b.src, b.doc, p.Expr) {
+					return catalog.ErrMultiPathSourceUnsupported
+				}
+			}
+			if err := b.validateScalar(b.stmt.OrderTerms[i].Expr, "ORDER BY"); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -1302,6 +1317,9 @@ func (q *cypherMultiPathQuery) matchPath(stageIndex, pathIndex int, used map[cyp
 		return err
 	}
 	for _, node := range starts {
+		if q.orderedWindow > 0 && len(q.rows) >= q.orderedWindow {
+			break
+		}
 		if err := q.visitVertex(stageIndex, pathIndex, 0, node, used, trail); err != nil {
 			return err
 		}
@@ -1392,7 +1410,19 @@ func (q *cypherMultiPathQuery) visitRelationships(stageIndex, pathIndex, positio
 			return nil
 		}
 	}
-	for _, view := range views {
+	ordered := false
+	if q.orderedWindow > 0 && position == 0 && band.Dir != 0 && len(q.stmt.OrderTerms) > 1 {
+		var err error
+		views, ordered, err = q.orderFirstHop(views, band)
+		if err != nil {
+			return err
+		}
+	}
+	for i, view := range views {
+		if ordered && len(q.rows) >= q.orderedWindow && i > 0 && views[i-1].Edge.Target != view.Edge.Target {
+			break
+		}
+
 		if err := q.charge(); err != nil {
 			return err
 		}

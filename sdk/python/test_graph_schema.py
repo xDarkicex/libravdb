@@ -52,10 +52,10 @@ def test_native_fanout():
         match = "MATCH (r:runs)-[:OWNS_DOC]->(d:docs) RETURN d.id AS dst"
         try:
             db.query("CREATE GRAPH TABLE runs (id TEXT PRIMARY KEY)")
-            db.query("CREATE GRAPH TABLE docs (id TEXT PRIMARY KEY)")
+            db.query("CREATE GRAPH TABLE docs (id TEXT PRIMARY KEY, title TEXT)")
             db.query("CREATE EDGE TYPE IF NOT EXISTS OWNS_DOC")
             db.query("INSERT INTO runs (id) VALUES ('r')")
-            db.query("INSERT INTO docs (id) VALUES ('α'),('β')")
+            db.query("INSERT INTO docs (id, title) VALUES ('α','zulu'),('β','alpha')")
             with db.begin_epoch() as ep:
                 try:
                     ep.add_outgoing_edges("runs", "r", "OWNS_DOC", "docs", ["α", "missing"])
@@ -71,6 +71,9 @@ def test_native_fanout():
         try:
             rows = db.query(match)["results"]
             assert sorted(row["metadata"]["dst"] for row in rows) == ["α", "β"]
+            for direction, expected in [("ASC", "β"), ("DESC", "α")]:
+                result = db.query(f"{match} ORDER BY d.title {direction} LIMIT 1")
+                assert [row["metadata"] for row in result["results"]] == [{"dst": expected}]
         finally:
             db.close()
 

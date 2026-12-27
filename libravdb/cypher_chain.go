@@ -3,6 +3,8 @@ package libravdb
 import (
 	"context"
 	"errors"
+	"math"
+	"slices"
 	"strings"
 
 	"github.com/xDarkicex/lexer"
@@ -64,6 +66,9 @@ func (q *cypherMultiPathQuery) chainAnchor(engine *singlefile.Engine, c *Collect
 		position, ids, used, err := q.indexedChainIDs(c, s)
 		if err != nil || !used {
 			return nil, err
+		}
+		if position == 0 && len(q.stmt.OrderTerms) > 0 {
+			t.orderedWindow = q.orderChainStarts(ids, p.vertices[0].alias)
 		}
 		for _, id := range ids {
 			if err := q.ctx.Err(); err != nil {
@@ -189,4 +194,99 @@ func chainPrefix(ctx context.Context, txn *graph.Txn, edges []cypherMultiPathEdg
 		nodes = next
 	}
 	return nodes, nil
+}
+
+// Each indexed start owns one complete group of equal leading keys. Visit
+// groups in order and finish the boundary group before applying secondary
+// keys, SKIP and LIMIT. Never cut off in the middle of a group.
+func (q *cypherMultiPathQuery) orderChainStarts(ids []string, alias string) int {
+	s := q.stmt
+	if s.Distinct || alias == "" {
+		return 0
+	}
+	n := virtualClauseInt(q.doc, q.src, s.Limit, s.LimitExpr, q.params)
+	skip := max(0, virtualClauseInt(q.doc, q.src, s.Offset, s.OffsetExpr, q.params))
+	if n <= 0 || n > math.MaxInt-skip {
+		return 0
+	}
+	// Fully projected ID queries already have a streaming top-K plan.
+	if qualifiedIDReturn(q.src, q.doc, s) {
+		if _, err := cypherReturnOrderNames(q.src, q.doc, s); err == nil {
+			return 0
+		}
+	}
+	first := s.OrderTerms[0]
+	if first.Expr.Kind != parser.NodeKindIdentifier {
+		return 0
+	}
+	key := q.doc.Identifiers[first.Expr.ID]
+	names := make(map[string]bool)
+	for _, p := range q.doc.Projections[s.ProjectionsStart : s.ProjectionsStart+s.ProjectionsCount] {
+		name := strings.ToLower(cypherProjectionName(q.src, q.doc, p))
+		if names[name] {
+			return 0
+		}
+		names[name] = true
+		if p.Expr.Kind != parser.NodeKindIdentifier {
+			return 0
+		}
+	}
+	if sourceSpan(q.src, key.QualStart, key.QualEnd) != alias || sourceSpan(q.src, key.Start, key.End) != "id" {
+		return 0
+	}
+	// The generic sorter compares pairs of numeric strings numerically.
+	// Mixed numeric/text ordering cannot safely use lexical group pruning.
+	for _, id := range ids {
+		if _, ok := toFloat(id); ok {
+			return 0
+		}
+	}
+	slices.Sort(ids)
+	if first.IsDesc {
+		slices.Reverse(ids)
+	}
+	return n + skip
+}
+
+// When the second key is the next vertex ID, each directed adjacency
+// list can also be visited in key order. Keep parallel edges together:
+// later keys can still change the winners within a target group.
+func (q *cypherMultiPathQuery) orderFirstHop(views []graph.EdgeView, band EdgePlan) ([]graph.EdgeView, bool, error) {
+	term := q.stmt.OrderTerms[1]
+	alias := q.stages[0].paths[0].vertices[1].alias
+	if alias == "" || term.Expr.Kind != parser.NodeKindIdentifier {
+		return views, false, nil
+	}
+	key := q.doc.Identifiers[term.Expr.ID]
+	if sourceSpan(q.src, key.QualStart, key.QualEnd) != alias || sourceSpan(q.src, key.Start, key.End) != "id" {
+		return views, false, nil
+	}
+	ordered := make([]graph.EdgeView, 0, len(views))
+	for _, v := range views {
+		if err := q.ctx.Err(); err != nil {
+			return nil, false, err
+		}
+		if band.KindSet != (graph.KindSet{}) && !band.KindSet.Has(v.Edge.GetKind()) {
+			continue
+		}
+		r, ok, err := q.graphRecord(v.Edge.Target)
+		if err != nil {
+			return nil, false, err
+		}
+		if !ok {
+			continue
+		}
+		if _, numeric := toFloat(r.ID); numeric {
+			return views, false, nil
+		}
+		ordered = append(ordered, v)
+	}
+	slices.SortStableFunc(ordered, func(a, b graph.EdgeView) int {
+		c := strings.Compare(q.records[a.Edge.Target].ID, q.records[b.Edge.Target].ID)
+		if term.IsDesc {
+			return -c
+		}
+		return c
+	})
+	return ordered, true, nil
 }
