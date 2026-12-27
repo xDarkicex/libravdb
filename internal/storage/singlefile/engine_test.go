@@ -991,7 +991,7 @@ func TestRecoveryIgnoresTruncatedFinalWALFrame(t *testing.T) {
 		t.Fatal(err)
 	}
 	lastWALOffset := -1
-	lastWALPayload := uint32(0)
+	lastWALPayload := uint64(0)
 	for offset := 3 * pageSize; offset+16 <= len(contents); {
 		header := decodeChunkHeader(contents[offset : offset+16])
 		if header.Magic != chunkMagic || uint64(header.PayloadLen) > uint64(len(contents)-offset-16) {

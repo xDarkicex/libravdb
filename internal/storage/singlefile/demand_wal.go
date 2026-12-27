@@ -36,7 +36,7 @@ func (d *demandView) acceptTail(f *os.File, size int64) bool {
 			return false
 		}
 		frame := decodeWALHeader(buf[16:])
-		if frame.LSN <= d.LSN || frame.PayloadLen != h.PayloadLen-40 {
+		if frame.LSN <= d.LSN || uint64(frame.PayloadLen) != h.PayloadLen-40 {
 			return false
 		}
 		switch frame.RecordType {

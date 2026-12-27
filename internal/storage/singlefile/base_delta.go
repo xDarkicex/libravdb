@@ -320,7 +320,7 @@ func (e *Engine) TryReplaceBase(retention time.Duration, pin uint64) (bool, erro
 	if err != nil {
 		return false, err
 	}
-	h.FormatVersion = sealedVersion
+	h.FormatVersion = max(h.FormatVersion, sealedVersion)
 	h.Seal = baseSeal{Base: d.LSN, Floor: floor, Offset: off, End: end}
 	tmp, err := cloneForPack(e.file, e.path)
 	if err != nil {

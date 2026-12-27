@@ -2,6 +2,27 @@
 
 All releases follow [Go module versioning](https://go.dev/doc/modules/version-numbers). The Go module path is `github.com/xDarkicex/libravdb` (major version 1). Human release numbers are mapped to Go module versions below.
 
+## 1.6.56 - 2026-12-27
+
+### Streaming snapshots and recovery
+
+**Upgrade every reader and writer before crossing 4 GiB.** Keep a pre-upgrade backup for rollback. Publishing a snapshot of 4 GiB or larger upgrades the file header to version 6. Older binaries cannot open that version.
+
+- Recover existing snapshots between 2 and 4 GiB that earlier readers rejected, including stores where both metapages reference large snapshots.
+- Stream large checkpoints, compactions and backups through a temporary file. Use 64-bit snapshot lengths and verify CRC32C before publication. Allow space for the temporary image alongside the output.
+- Preserve earlier checkpoints on failed snapshot appends and replay WAL across large snapshots. Separate WAL and index chunk limits remain unchanged.
+
+See [large snapshots and upgrades](docs/architecture/storage.md#large-snapshots-and-upgrades).
+
+## 1.6.55 - 2026-12-22
+
+### Cold graph queries and checkpoint serialization
+
+- Start eligible one-hop graph queries from a known endpoint, including reverse-direction lookups. Check string predicates before decoding nested metadata while retaining the original predicate evaluation and first-access page checksum validation.
+- Reuse bulk WAL payload sizes and page-directory layout during checkpoint creation to avoid repeated index encoding.
+- In 30 cold one-shot PCF command runs per graph query, medians were 76.49 ms for `PCF_HAS_ENTITY`, 69.47 ms for `CONTAINS` and 63.37 ms for `COLUMN_HEADER_OF`. All 90 graph command runs were below 100 ms. The unindexed `SPASA` text lookup median was 80.76 ms, with two runs above 100 ms.
+- On the matching 34,709-item invoice suite, create, ingestion and close took a median 2.139 s, compared with 2.164 s on v1.6.53 and 2.205 s on v1.6.54. Median close was 115.70 ms, and the file was 61.18 MiB.
+
 ## 1.6.54 - 2026-12-22
 
 ### Writable single-file recovery ([#54](https://github.com/xDarkicex/libravdb/pull/54))
@@ -14,15 +35,6 @@ All releases follow [Go module versioning](https://go.dev/doc/modules/version-nu
 - Improve JOIN MATCH filtering and destination lookup while respecting transaction-local changes.
 
 In fresh-process PCF runs with 1.5 GiB of input per workload, median open was 6.99 ms for mixed writes and 5.57 ms for overwrites. Two of 18,432 opens exceeded 100 ms. Neither workload required a full rewrite. See [storage and retention details](docs/architecture/overview.md#single-file-retention-and-wal-compaction).
-
-## 1.6.55 - 2026-12-22
-
-### Cold graph queries and checkpoint serialization
-
-- Start eligible one-hop graph queries from a known endpoint, including reverse-direction lookups. Check string predicates before decoding nested metadata while retaining the original predicate evaluation and first-access page checksum validation.
-- Reuse bulk WAL payload sizes and page-directory layout during checkpoint creation to avoid repeated index encoding.
-- In 30 cold one-shot PCF command runs per graph query, medians were 76.49 ms for `PCF_HAS_ENTITY`, 69.47 ms for `CONTAINS` and 63.37 ms for `COLUMN_HEADER_OF`. All 90 graph command runs were below 100 ms. The unindexed `SPASA` text lookup median was 80.76 ms, with two runs above 100 ms.
-- On the matching 34,709-item invoice suite, create, ingestion and close took a median 2.139 s, compared with 2.164 s on v1.6.53 and 2.205 s on v1.6.54. Median close was 115.70 ms, and the file was 61.18 MiB.
 
 ## 1.6.53 - 2026-12-18
 

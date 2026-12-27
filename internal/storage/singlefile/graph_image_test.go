@@ -104,7 +104,7 @@ func TestGraphImagePreSnapshotSuffix(t *testing.T) {
 		t.Fatal(err)
 	}
 	tail := imageEdge(t, e, 3)
-	if err := e.publishCheckpointLocked(data, &prefix); err != nil {
+	if err := e.publishCheckpointLocked(memorySnapshot(data), &prefix); err != nil {
 		t.Fatal(err)
 	}
 	r := coordinationEngine(t, path)

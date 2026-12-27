@@ -15,7 +15,7 @@ type changePages struct {
 	data    []byte
 	slots   []changeSlot
 }
-type changeSlot struct{ start, end uint32 }
+type changeSlot struct{ start, end int }
 
 func (p *changePages) row(i uint64) changeMutation {
 	defer runtime.KeepAlive(p)
@@ -96,7 +96,7 @@ func (p *changePages) indexCommit(d *util.BinaryDecoder, prev uint64, base int) 
 		if err := scanChangeReference(d, nil); err != nil {
 			return c, err
 		}
-		p.slots = append(p.slots, changeSlot{uint32(start), uint32(d.Off - base)})
+		p.slots = append(p.slots, changeSlot{start, d.Off - base})
 	}
 	return c, nil
 }

@@ -76,7 +76,11 @@ func usePageCodec(state *persistedState) bool {
 }
 
 func encodeDirectory(state *persistedState, enc *util.BinaryEncoder, pages *pageWriter) ([]byte, error) {
-	if err := writeDirectoryHeader(state, enc); err != nil {
+	return encodeDirectoryTo(state, enc, pages, nil)
+}
+
+func encodeDirectoryTo(state *persistedState, enc *util.BinaryEncoder, pages *pageWriter, out *snapshotImage) ([]byte, error) {
+	if err := writeDirectoryHeader(state, enc, out); err != nil {
 		return nil, err
 	}
 	names := make([]string, 0, len(state.Collections))
@@ -88,11 +92,11 @@ func encodeDirectory(state *persistedState, enc *util.BinaryEncoder, pages *page
 	for _, name := range names {
 		collection := state.Collections[name]
 		enc.WriteString(name)
-		if err := writeCollection(enc, collection, pages); err != nil {
+		if err := writeCollection(enc, collection, pages, out); err != nil {
 			return nil, err
 		}
 	}
-	if err := encodeChanges(state, enc); err != nil {
+	if err := encodeChangesTo(state, enc, out); err != nil {
 		return nil, err
 	}
 	// Optional v9 tail. Legacy v9 readers stop after the change feed.
@@ -958,7 +962,7 @@ func decodeCollectionDeclarations(data []byte) (map[string]uint8, []string, []st
 	return schema, indexed, sqlIndexes, sqlIndexedFields, nil
 }
 
-func writeCollection(enc *util.BinaryEncoder, collection *persistedCollection, pages *pageWriter) error {
+func writeCollection(enc *util.BinaryEncoder, collection *persistedCollection, pages *pageWriter, out *snapshotImage) error {
 	enc.WriteUint64(collection.ID)
 	if err := writeCollectionConfig(enc, collection.Config); err != nil {
 		return err
@@ -986,14 +990,17 @@ func writeCollection(enc *util.BinaryEncoder, collection *persistedCollection, p
 		if err := pages.write(enc, record); err != nil {
 			return err
 		}
+		if err := out.flush(enc); err != nil {
+			return err
+		}
 	}
 	if pages != nil && pages.layout != nil {
 		pages.layout[collection] = collectionLayout{ids: ids, history: len(enc.Buf)}
 	}
-	return writeSnapshotHistory(enc, collection)
+	return writeSnapshotHistory(enc, collection, out)
 }
 
-func writeSnapshotHistory(enc *util.BinaryEncoder, collection *persistedCollection) error {
+func writeSnapshotHistory(enc *util.BinaryEncoder, collection *persistedCollection, out *snapshotImage) error {
 	// Historical versions (snapshot codec v4+).
 	numHistorical := uint32(len(collection.HistoricalVersions))
 	enc.WriteUint32(numHistorical)
@@ -1010,6 +1017,9 @@ func writeSnapshotHistory(enc *util.BinaryEncoder, collection *persistedCollecti
 			start := len(enc.Buf)
 			span := collection.encodedHistory[id]
 			enc.Buf = append(enc.Buf, span.data...)
+			if err := out.flush(enc); err != nil {
+				return err
+			}
 			for _, v := range versions[span.count:] {
 				enc.WriteUint64(v.BeginLSN)
 				enc.WriteUint64(v.EndLSN)
@@ -1018,8 +1028,11 @@ func writeSnapshotHistory(enc *util.BinaryEncoder, collection *persistedCollecti
 				if err := enc.WriteMetadata(v.Metadata); err != nil {
 					return err
 				}
+				if err := out.flush(enc); err != nil {
+					return err
+				}
 			}
-			if collection.encodedHistory != nil {
+			if out == nil && collection.encodedHistory != nil {
 				collection.encodedHistory[id] = historySpan{count: len(versions), data: enc.Buf[start:len(enc.Buf):len(enc.Buf)]}
 			}
 		}
@@ -1486,13 +1499,16 @@ func decodePageDirectory(root []byte, pages *pageReader, lazy bool) (*persistedS
 	return state, err
 }
 
-func writeDirectoryHeader(state *persistedState, enc *util.BinaryEncoder) error {
+func writeDirectoryHeader(state *persistedState, enc *util.BinaryEncoder, out *snapshotImage) error {
 	enc.AppendByte(snapshotCodecVersion)
 	enc.WriteUint64(state.NextCollectionID)
 	enc.WriteUint64(state.NextGraphNodeID)
 	enc.WriteUint32(uint32(len(state.TombstonedGraphNodeIDs)))
 	for _, id := range state.TombstonedGraphNodeIDs {
 		enc.WriteUint64(id)
+		if err := out.flush(enc); err != nil {
+			return err
+		}
 	}
 	if uint64(len(state.CommitCatalog)) > uint64(^uint32(0)) {
 		return fmt.Errorf("commit catalog too large: %d", len(state.CommitCatalog))
@@ -1501,6 +1517,9 @@ func writeDirectoryHeader(state *persistedState, enc *util.BinaryEncoder) error 
 	for _, entry := range state.CommitCatalog {
 		enc.WriteUint64(entry.LSN)
 		enc.WriteUint64(uint64(entry.Timestamp))
+		if err := out.flush(enc); err != nil {
+			return err
+		}
 	}
 	enc.WriteUint64(state.OldestRetainedLSN)
 	if uint64(len(state.EdgeKinds)) > uint64(^uint32(0)) {

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"log"
+	"math"
 	"runtime"
 	"sync"
 
@@ -52,6 +53,13 @@ func encodePagedState(state *persistedState, enc *util.BinaryEncoder, layout sna
 	if err != nil {
 		return nil, err
 	}
+	// Only payload offsets carry the high-bit tag. The directory can
+	// extend past 2 GiB, but splitPages requires the payload to fit 31 bits.
+	if uint64(len(enc.Buf)-pageHeader) >= uint64(pageAddress) {
+		clear(layout)
+		enc.Buf = enc.Buf[:0]
+		return encodeDirectory(state, enc, nil)
+	}
 	w.seal()
 	data := enc.Buf[pageHeader:]
 	binary.LittleEndian.PutUint32(enc.Buf[1:], uint32(len(data)))
@@ -69,8 +77,9 @@ func encodePagedState(state *persistedState, enc *util.BinaryEncoder, layout sna
 		layout[id] = off
 	}
 	enc.Buf = append(enc.Buf, root[1:]...)
-	if len(enc.Buf) > maxChunkSize {
+	if len(enc.Buf) > math.MaxUint32 {
 		// A valid v9 snapshot near the chunk limit can lack room for page headers.
+		clear(layout)
 		enc.Buf = enc.Buf[:0]
 		return encodeDirectory(state, enc, nil)
 	}
@@ -111,6 +120,7 @@ type pageRegion struct {
 type pageReader struct {
 	region *pageRegion
 	next   uint32
+	inline bool // v9 mapped records carry their payload directly in the directory
 }
 
 func splitPages(data []byte, region *pageRegion) ([]byte, *pageReader, error) {
@@ -209,6 +219,13 @@ func checkPageRow(data []byte) (uint32, error) {
 }
 
 func (p *pageReader) load(r *recordValue, d *util.BinaryDecoder, labels *labelCache, lazy bool) error {
+	if p != nil && p.inline {
+		if err := r.deferVector(d); err != nil {
+			return err
+		}
+		r.pending.region = p.region
+		return r.deferMetadata(d)
+	}
 	if p == nil || !wideField(d, pageAddress-1) {
 		return r.loadPayload(d, labels, lazy && p == nil)
 	}
@@ -257,7 +274,7 @@ func (e *Engine) readSnapshotRegion(meta *metaPage) (*persistedState, error) {
 	if err != nil {
 		return nil, err
 	}
-	if uint64(header.PayloadLen) != meta.SnapshotLength {
+	if header.PayloadLen != meta.SnapshotLength {
 		return nil, fmt.Errorf("snapshot length %d does not match chunk length %d", meta.SnapshotLength, header.PayloadLen)
 	}
 	// Page three is subject to legacy catalog relocation. Never retain
@@ -266,6 +283,18 @@ func (e *Engine) readSnapshotRegion(meta *metaPage) (*persistedState, error) {
 		var version [1]byte
 		if _, err := e.file.ReadAt(version[:], int64(off)+16); err != nil {
 			return nil, err
+		}
+		if header.PayloadLen > math.MaxUint32 && version[0] != snapshotCodecVersion {
+			return nil, fmt.Errorf("invalid streamed snapshot codec %d", version[0])
+		}
+		if version[0] == snapshotCodecVersion && header.PayloadLen >= streamThreshold {
+			if region := mapSnapshot(e.file, int64(off)+16, int(header.PayloadLen)); region != nil {
+				defer runtime.KeepAlive(region)
+				if crc32.Checksum(region.data, castagnoli) != header.Checksum {
+					return nil, fmt.Errorf("invalid streamed snapshot checksum")
+				}
+				return decodeDirectory(region.data[1:], true, &pageReader{region: region, inline: true})
+			}
 		}
 		if version[0] == pageCodec {
 			if region := mapSnapshot(e.file, int64(off)+16, int(header.PayloadLen)); region != nil {

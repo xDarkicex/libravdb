@@ -217,7 +217,7 @@ type chunkHeader struct {
 	Magic      uint32
 	Kind       uint16
 	Version    uint16
-	PayloadLen uint32
+	PayloadLen uint64
 	Checksum   uint32
 }
 
@@ -1295,7 +1295,7 @@ func (e *Engine) loadIndexes(chosen *metaPage) error {
 	}
 
 	// Read and validate the index chunk.
-	indexBlock, err := e.readChunkAt(chosen.IndexOffset)
+	indexBlock, err := e.readChunkAtKind(chosen.IndexOffset, chunkTypeIndex)
 	if err != nil {
 		// Index chunk unreadable — rebuild all.
 		return e.rebuildIndexesFromRecords()
@@ -1853,8 +1853,8 @@ func (e *Engine) readHeaderAllowLegacy() (*fileHeader, error) {
 		return nil, fmt.Errorf("invalid database file magic")
 	}
 	version := binary.LittleEndian.Uint16(buf[8:10])
-	if version != formatVersion && ((version < packedHeaderVersion || version > historyVersion) || string(buf[:8]) != fileMagic) && (version != 1 || string(buf[:8]) != legacyFileMagic) {
-		return nil, fmt.Errorf("unsupported database format version %d (reader supports %d through %d)", version, formatVersion, historyVersion)
+	if version != formatVersion && ((version < packedHeaderVersion || version > streamVersion) || string(buf[:8]) != fileMagic) && (version != 1 || string(buf[:8]) != legacyFileMagic) {
+		return nil, fmt.Errorf("unsupported database format version %d (reader supports %d through %d)", version, formatVersion, streamVersion)
 	}
 	header := &fileHeader{}
 	copy(header.Magic[:], buf[:8])
@@ -1865,7 +1865,7 @@ func (e *Engine) readHeaderAllowLegacy() (*fileHeader, error) {
 	header.CreatedUnixNano = binary.LittleEndian.Uint64(buf[24:32])
 
 	if version >= sealedVersion {
-		if !header.Seal.decode(buf, version == historyVersion) {
+		if !header.Seal.decode(buf, version >= historyVersion) {
 			return nil, ErrPageCorrupt
 		}
 	}
@@ -2079,14 +2079,14 @@ func (e *Engine) checkedChunkHeader(offset uint64, expectedKind uint16) (chunkHe
 	if header.Version == 0 || header.Version > formatVersion {
 		return chunkHeader{}, fmt.Errorf("unsupported chunk version %d at offset %d", header.Version, offset)
 	}
-	if header.PayloadLen > maxChunkSize {
-		return chunkHeader{}, fmt.Errorf("chunk size %d exceeds limit %d at offset %d", header.PayloadLen, maxChunkSize, offset)
+	if err := checkChunkSize(header.Kind, header.PayloadLen); err != nil {
+		return chunkHeader{}, fmt.Errorf("%w at offset %d", err, offset)
 	}
 	return e.validateChunkExtent(offset, header)
 }
 
 func (e *Engine) validateChunkExtent(offset uint64, header chunkHeader) (chunkHeader, error) {
-	chunkEnd := offset + 16 + uint64(header.PayloadLen)
+	chunkEnd := offset + 16 + header.PayloadLen
 	if chunkEnd < offset {
 		return chunkHeader{}, fmt.Errorf("chunk at offset %d overflows file address range", offset)
 	}
@@ -2112,11 +2112,18 @@ func (e *Engine) readCheckedPayload(offset uint64, header chunkHeader) ([]byte, 
 }
 
 func decodeChunkHeader(buf []byte) chunkHeader {
+	if binary.LittleEndian.Uint32(buf) == streamMagic {
+		size := binary.LittleEndian.Uint64(buf[8:])
+		if size <= math.MaxUint32 || size > maxSnapshotSize {
+			return chunkHeader{}
+		}
+		return chunkHeader{Magic: chunkMagic, Kind: chunkTypeSnapshot, Version: formatVersion, PayloadLen: size, Checksum: binary.LittleEndian.Uint32(buf[4:])}
+	}
 	return chunkHeader{
 		Magic:      binary.LittleEndian.Uint32(buf[0:4]),
 		Kind:       binary.LittleEndian.Uint16(buf[4:6]),
 		Version:    binary.LittleEndian.Uint16(buf[6:8]),
-		PayloadLen: binary.LittleEndian.Uint32(buf[8:12]),
+		PayloadLen: uint64(binary.LittleEndian.Uint32(buf[8:12])),
 		Checksum:   binary.LittleEndian.Uint32(buf[12:16]),
 	}
 }
@@ -2269,7 +2276,7 @@ func (e *Engine) replayWALRange(lastApplied uint64, startOffset, fileSize int64)
 			break
 		}
 		started = true
-		if chunk.PayloadLen > maxChunkSize {
+		if chunk.PayloadLen > chunkLimit(chunk.Kind) {
 			if chunk.Kind != chunkTypeWAL {
 				break
 			}
@@ -2287,7 +2294,7 @@ func (e *Engine) replayWALRange(lastApplied uint64, startOffset, fileSize int64)
 		// re-validating them here is redundant and fatal on legitimate
 		// corruption that those paths already handle gracefully.
 		if chunk.Kind != chunkTypeWAL {
-			offset += int64(16 + chunk.PayloadLen)
+			offset = chunkEnd
 			continue
 		}
 
@@ -2338,7 +2345,7 @@ func (e *Engine) replayWALRange(lastApplied uint64, startOffset, fileSize int64)
 			case recordTypeTxAbort:
 				delete(pending, record.Header.TxID)
 			}
-			offset += int64(16 + chunk.PayloadLen)
+			offset = chunkEnd
 			continue
 		}
 		switch record.Header.RecordType {
@@ -2373,7 +2380,7 @@ func (e *Engine) replayWALRange(lastApplied uint64, startOffset, fileSize int64)
 		default:
 			pending[record.Header.TxID] = append(pending[record.Header.TxID], record)
 		}
-		offset += int64(16 + chunk.PayloadLen)
+		offset = chunkEnd
 	}
 	e.discardedTxs += uint64(len(pending))
 	if e.indexProvider != nil {
@@ -4116,7 +4123,7 @@ func (e *Engine) checkpointLocked() error {
 
 // publishCheckpointLocked runs under both the engine and file locks.
 // An older snapshot is valid only with its complete, synced WAL suffix.
-func (e *Engine) publishCheckpointLocked(prepared []byte, prefix *checkpointPoint) (result error) {
+func (e *Engine) publishCheckpointLocked(prepared *snapshotImage, prefix *checkpointPoint) (result error) {
 	applied := e.lastLSN.Load()
 	if prefix != nil {
 		applied = prefix.lsn
@@ -4155,14 +4162,20 @@ func (e *Engine) publishCheckpointLocked(prepared []byte, prefix *checkpointPoin
 	var scratch *memory.Arena
 	if prepared == nil {
 		estimated := estimateStateSize(e.state)
-		if e.walWriteArena != nil {
+		var data []byte
+		if estimated >= streamThreshold {
+			snapshot, err = streamSnapshot(e.path, e.state)
+			if err == nil {
+				defer snapshot.close()
+			}
+		} else if e.walWriteArena != nil {
 			var buf []byte
 			buf, scratch, err = e.allocateWALWriteBufferLocked(max(estimated, walWriteArenaSize))
 			if err == nil {
-				snapshot, err = encodeIndexedState(e.state, &util.BinaryEncoder{Buf: buf}, layout)
+				data, err = encodeIndexedState(e.state, &util.BinaryEncoder{Buf: buf}, layout)
 			}
 		} else {
-			snapshot, err = encodeIndexedSized(e.state, estimated, layout)
+			data, err = encodeIndexedSized(e.state, estimated, layout)
 		}
 		if err != nil {
 			if scratch != nil {
@@ -4170,9 +4183,11 @@ func (e *Engine) publishCheckpointLocked(prepared []byte, prefix *checkpointPoin
 			}
 			return fmt.Errorf("marshal snapshot: %w", err)
 		}
+		if snapshot == nil {
+			snapshot = memorySnapshot(data)
+		}
 	}
-	snapshotSize := len(snapshot)
-	snapshotOffset, err := e.appendChunkLocked(chunkTypeSnapshot, snapshot)
+	snapshotSize := snapshot.size
 	if scratch != nil {
 		defer func() {
 			if freeErr := scratch.Free(); freeErr != nil {
@@ -4180,12 +4195,26 @@ func (e *Engine) publishCheckpointLocked(prepared []byte, prefix *checkpointPoin
 			}
 		}()
 	}
+	stat, err := e.file.Stat()
 	if err != nil {
+		return err
+	}
+	snapshotOffset := uint64(stat.Size())
+	if snapshot.size > math.MaxUint32 {
+		// Leave the mutable catalog page outside any mapped image.
+		snapshotOffset = max(snapshotOffset, 4*pageSize)
+	}
+	if err := snapshot.writeAt(e.file, int64(snapshotOffset), false); err != nil {
+		// A short append cannot be left ahead of future committed WAL frames.
+		if rollback := e.file.Truncate(stat.Size()); rollback != nil {
+			e.disableWrites()
+			return errors.Join(err, rollback)
+		}
 		return err
 	}
 
 	// STEP 2: serialize and write index chunk (after snapshot, before metapage)
-	indexBlock, indexChecksum, err := e.snapshotIndexes(applied, prefix, snapshot, layout)
+	indexBlock, indexChecksum, err := e.snapshotIndexes(applied, prefix, snapshot.data, layout)
 	if err != nil {
 		return fmt.Errorf("serialize indexes: %w", err)
 	}
@@ -4230,7 +4259,7 @@ func (e *Engine) publishCheckpointLocked(prepared []byte, prefix *checkpointPoin
 		rootFreelist = math.MaxUint64
 	}
 
-	stat, err := e.file.Stat()
+	stat, err = e.file.Stat()
 	if err != nil {
 		return err
 	}
@@ -4246,7 +4275,7 @@ func (e *Engine) publishCheckpointLocked(prepared []byte, prefix *checkpointPoin
 		PageCount:              pageCount,
 		CollectionCount:        uint64(e.visibleCollectionCountLocked()),
 		SnapshotOffset:         snapshotOffset,
-		SnapshotLength:         uint64(snapshotSize),
+		SnapshotLength:         snapshotSize,
 		IndexOffset:            indexOffset,
 		IndexLength:            indexLength,
 		IndexChecksum:          indexChecksum,
@@ -4282,6 +4311,7 @@ func (e *Engine) publishCheckpointLocked(prepared []byte, prefix *checkpointPoin
 	}
 
 	// STEP 5: write header (publishes the new metapage as authoritative)
+	snapshot.setVersion(header)
 	header.LastCheckpointLSN = applied
 	header.ActiveMetaPage = nextMetaPage
 	header.WALHeadPage = pageCount
@@ -4442,17 +4472,17 @@ func (e *Engine) Backup(ctx context.Context, destPath string) error {
 	phase1Size, phase1LSN := capture.size, capture.lsn
 
 	// Phase 2: Serialization and writing backup file (Unlocked)
-	snapshotBytes, err := encodeStateBinary(snapshotState)
+	snapshot, err := encodeDiskSnapshot(destPath, snapshotState, nil)
 	if err != nil {
 		return fmt.Errorf("backup encode state: %w", err)
 	}
-	if len(snapshotBytes) > maxChunkSize {
-		return fmt.Errorf("backup snapshot size %d exceeds limit %d", len(snapshotBytes), maxChunkSize)
-	}
-
+	defer snapshot.close()
 	indexBlock, indexChecksum, err := e.indexesWithGraph(snapshotState, phase1LSN, true, capture.graphWAL, true, nil, nil)
 	if err != nil {
 		return fmt.Errorf("serialize indexes: %w", err)
+	}
+	if err := checkChunkSize(chunkTypeIndex, uint64(len(indexBlock))); err != nil {
+		return fmt.Errorf("backup index: %w", err)
 	}
 	destFile, err := os.OpenFile(destPath, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0644)
 	if err != nil {
@@ -4468,10 +4498,10 @@ func (e *Engine) Backup(ctx context.Context, destPath string) error {
 	}()
 
 	snapshotOffset := uint64(3 * pageSize)
-	if len(snapshotState.SQLCatalogData) > 0 {
+	if len(snapshotState.SQLCatalogData) > 0 || snapshot.spool != nil || snapshot.size > math.MaxUint32 {
 		snapshotOffset += pageSize
 	}
-	indexOffset := snapshotOffset + 16 + uint64(len(snapshotBytes))
+	indexOffset := snapshotOffset + 16 + snapshot.size
 	indexLength := uint64(len(indexBlock))
 	totalSize := int64(indexOffset)
 	if len(indexBlock) > 0 {
@@ -4495,6 +4525,7 @@ func (e *Engine) Backup(ctx context.Context, destPath string) error {
 		WALTailPage:       pageCount,
 	}
 	copy(fh.Magic[:], origHeader.Magic[:])
+	snapshot.setVersion(fh)
 
 	bufPtr := pagePool.Get().(*[]byte)
 	buf := *bufPtr
@@ -4515,7 +4546,7 @@ func (e *Engine) Backup(ctx context.Context, destPath string) error {
 		PageCount:       pageCount,
 		CollectionCount: uint64(len(snapshotState.Collections)),
 		SnapshotOffset:  snapshotOffset,
-		SnapshotLength:  uint64(len(snapshotBytes)),
+		SnapshotLength:  snapshot.size,
 		IndexOffset:     indexOffset,
 		IndexLength:     indexLength,
 		IndexChecksum:   indexChecksum,
@@ -4546,19 +4577,9 @@ func (e *Engine) Backup(ctx context.Context, destPath string) error {
 		}
 	}
 
-	var chunkHdr [16]byte
-	binary.LittleEndian.PutUint32(chunkHdr[0:4], chunkMagic)
-	binary.LittleEndian.PutUint16(chunkHdr[4:6], chunkTypeSnapshot)
-	binary.LittleEndian.PutUint16(chunkHdr[6:8], formatVersion)
-	binary.LittleEndian.PutUint32(chunkHdr[8:12], uint32(len(snapshotBytes)))
-	binary.LittleEndian.PutUint32(chunkHdr[12:16], crc32.Checksum(snapshotBytes, castagnoli))
-	if err := writeFullAt(destFile, chunkHdr[:], int64(snapshotOffset)); err != nil {
-		return fmt.Errorf("backup write chunk header: %w", err)
+	if err := snapshot.writeAt(destFile, int64(snapshotOffset), false); err != nil {
+		return fmt.Errorf("backup snapshot: %w", err)
 	}
-	if err := writeFullAt(destFile, snapshotBytes, int64(snapshotOffset)+16); err != nil {
-		return fmt.Errorf("backup write snapshot payload: %w", err)
-	}
-
 	if len(indexBlock) > 0 {
 		var idxHdr [16]byte
 		binary.LittleEndian.PutUint32(idxHdr[0:4], chunkMagic)
@@ -4705,7 +4726,7 @@ func (e *Engine) compactFile() error {
 	return e.compactSnapshotLocked(nil)
 }
 
-func (e *Engine) compactSnapshotLocked(prepared []byte) error {
+func (e *Engine) compactSnapshotLocked(prepared *snapshotImage) error {
 	err := e.compactFileLocked(prepared)
 	if err != nil {
 		e.compactionErrors++
@@ -4811,11 +4832,11 @@ func (e *Engine) graphWALThrough(end int64) ([]byte, error) {
 
 // compactFileLocked implements the actual compaction logic. The caller
 // (compactFile) wraps it to increment compactionErrors on failure.
-func (e *Engine) compactFileLocked(prepared []byte) error {
+func (e *Engine) compactFileLocked(prepared *snapshotImage) error {
 	return e.compactThroughLocked(prepared, nil, nil)
 }
 
-func (e *Engine) compactThroughLocked(prepared []byte, prefix *checkpointPoint, staged *os.File) error {
+func (e *Engine) compactThroughLocked(prepared *snapshotImage, prefix *checkpointPoint, staged *os.File) error {
 	e.state.SQLCatalogData = e.catalogData
 	snapshot := prepared
 	layout := make(snapshotLayout)
@@ -4825,15 +4846,14 @@ func (e *Engine) compactThroughLocked(prepared []byte, prefix *checkpointPoint, 
 		// temporal frontier the append-only checkpoint would publish.
 		e.state.CommitCatalog = append(e.state.CommitCatalog[:0], e.commitCatalog...)
 		e.state.OldestRetainedLSN = e.oldestRetainedLSN
-		snapshot, err = encodeIndexedSized(e.state, estimateStateSize(e.state), layout)
+		snapshot, err = encodeDiskSnapshot(e.path, e.state, layout)
+		if err == nil {
+			defer snapshot.close()
+		}
 	}
 	if err != nil {
 		return fmt.Errorf("compact: encode state: %w", err)
 	}
-	if len(snapshot) > maxChunkSize {
-		return fmt.Errorf("compact: snapshot size %d exceeds limit %d", len(snapshot), maxChunkSize)
-	}
-
 	// Preserve FileID and CreatedUnixNano from the live header.
 	origHeader, err := e.readHeader()
 	if err != nil {
@@ -4871,7 +4891,7 @@ func (e *Engine) compactThroughLocked(prepared []byte, prefix *checkpointPoint, 
 	}
 	var indexed []byte
 	if prefix == nil && prepared == nil {
-		indexed = snapshot
+		indexed = snapshot.data
 	}
 	indexBlock, indexChecksum, err := e.indexesWithGraph(e.state, applied, prepared == nil, graphWAL, true, indexed, layout)
 	if err != nil {
@@ -4898,7 +4918,7 @@ func (e *Engine) compactThroughLocked(prepared []byte, prefix *checkpointPoint, 
 	// it, just like normal checkpoints, so catalog persistence cannot be
 	// overwritten by the snapshot chunk.
 	const snapshotOffset = uint64(4 * pageSize)
-	indexOffset := snapshotOffset + 16 + uint64(len(snapshot))
+	indexOffset := snapshotOffset + 16 + snapshot.size
 	indexLength := uint64(len(indexBlock))
 	totalSize := int64(indexOffset)
 	if len(indexBlock) > 0 {
@@ -4926,6 +4946,7 @@ func (e *Engine) compactThroughLocked(prepared []byte, prefix *checkpointPoint, 
 		WALTailPage:       pageCount,
 	}
 	copy(fh.Magic[:], origHeader.Magic[:])
+	snapshot.setVersion(fh)
 
 	bufPtr := pagePool.Get().(*[]byte)
 	buf := *bufPtr
@@ -4948,7 +4969,7 @@ func (e *Engine) compactThroughLocked(prepared []byte, prefix *checkpointPoint, 
 		PageCount:       pageCount,
 		CollectionCount: uint64(e.visibleCollectionCountLocked()),
 		SnapshotOffset:  snapshotOffset,
-		SnapshotLength:  uint64(len(snapshot)),
+		SnapshotLength:  snapshot.size,
 		IndexOffset:     indexOffset,
 		IndexLength:     indexLength,
 		IndexChecksum:   indexChecksum,
@@ -4971,21 +4992,9 @@ func (e *Engine) compactThroughLocked(prepared []byte, prefix *checkpointPoint, 
 		return fmt.Errorf("compact: write meta B: %w", err)
 	}
 
-	// ── Page 3 (offset 12288): snapshot chunk ─────────────────────────────
-	checksum := crc32.Checksum(snapshot, castagnoli)
-	var chunkHdr [16]byte
-	binary.LittleEndian.PutUint32(chunkHdr[0:4], chunkMagic)
-	binary.LittleEndian.PutUint16(chunkHdr[4:6], chunkTypeSnapshot)
-	binary.LittleEndian.PutUint16(chunkHdr[6:8], formatVersion)
-	binary.LittleEndian.PutUint32(chunkHdr[8:12], uint32(len(snapshot)))
-	binary.LittleEndian.PutUint32(chunkHdr[12:16], checksum)
-	if err := writeFullAt(tmpFile, chunkHdr[:], int64(snapshotOffset)); err != nil {
-		return fmt.Errorf("compact: write chunk header: %w", err)
-	}
-	if staged == nil {
-		if err := writeFullAt(tmpFile, snapshot, int64(snapshotOffset)+16); err != nil {
-			return fmt.Errorf("compact: write snapshot payload: %w", err)
-		}
+	// Write the snapshot after the reserved catalog page.
+	if err := snapshot.writeAt(tmpFile, int64(snapshotOffset), staged != nil); err != nil {
+		return fmt.Errorf("compact snapshot: %w", err)
 	}
 	if len(e.catalogData) > 0 {
 		catalogPage := make([]byte, pageSize)
@@ -5107,19 +5116,26 @@ func (e *Engine) appendChunkLocked(kind uint16, payload []byte) (uint64, error) 
 }
 
 func (e *Engine) appendChunkHeaderPayloadLocked(kind uint16, headerPart, payloadPart []byte) (uint64, error) {
+	size := uint64(len(headerPart)) + uint64(len(payloadPart))
+	if err := checkChunkSize(kind, size); err != nil {
+		return 0, err
+	}
 	offset, err := e.file.Seek(0, io.SeekEnd)
 	if err != nil {
 		return 0, err
 	}
-	payloadLen := uint32(len(headerPart) + len(payloadPart))
 	checksum := crc32.Update(0, castagnoli, headerPart)
 	checksum = crc32.Update(checksum, castagnoli, payloadPart)
 	var header [16]byte
-	binary.LittleEndian.PutUint32(header[0:4], chunkMagic)
-	binary.LittleEndian.PutUint16(header[4:6], kind)
-	binary.LittleEndian.PutUint16(header[6:8], formatVersion)
-	binary.LittleEndian.PutUint32(header[8:12], payloadLen)
-	binary.LittleEndian.PutUint32(header[12:16], checksum)
+	if kind == chunkTypeSnapshot {
+		header = snapshotHeader(size, checksum)
+	} else {
+		binary.LittleEndian.PutUint32(header[0:4], chunkMagic)
+		binary.LittleEndian.PutUint16(header[4:6], kind)
+		binary.LittleEndian.PutUint16(header[6:8], formatVersion)
+		binary.LittleEndian.PutUint32(header[8:12], uint32(size))
+		binary.LittleEndian.PutUint32(header[12:16], checksum)
+	}
 	if err := writeFull(e.file, header[:]); err != nil {
 		return 0, err
 	}
@@ -5151,6 +5167,9 @@ func (e *Engine) appendTransactionBufferLocked(records []walRecord, buf []byte, 
 
 	totalSize := 0
 	for _, record := range records {
+		if err := checkChunkSize(chunkTypeWAL, 40+uint64(len(record.Payload))); err != nil {
+			return 0, err
+		}
 		totalSize += 16 + 40 + len(record.Payload)
 	}
 

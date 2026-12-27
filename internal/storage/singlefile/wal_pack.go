@@ -262,7 +262,7 @@ func (e *Engine) packTailLocked(d *demandView) error {
 		h.FormatVersion = max(h.FormatVersion, packedHeaderVersion)
 		if promote {
 			seal = baseSeal{Base: d.LSN, Floor: e.oldestRetainedLSN, Offset: off, End: final}
-			h.FormatVersion = historyVersion
+			h.FormatVersion = max(h.FormatVersion, historyVersion)
 			h.Seal = seal
 		}
 		if err = writeFixedPage(tmp, 0, encodeHeader(h, make([]byte, pageSize))); err != nil {

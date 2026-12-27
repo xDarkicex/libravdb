@@ -14,6 +14,11 @@ on:
         description: 'Release version (e.g., v1.2.0)'
         required: true
         type: string
+      python_only:
+        description: 'Publish only the Python SDK'
+        required: false
+        default: false
+        type: boolean
       build_only:
         description: 'Build and test without publishing packages'
         required: false
@@ -123,7 +128,7 @@ jobs:
           python -m twine upload sdk/python/dist/*
 
   publish-sdks:
-    if: github.event_name == 'workflow_dispatch' && !inputs.build_only
+    if: github.event_name == 'workflow_dispatch' && !inputs.build_only && !inputs.python_only
     name: Publish Language SDKs
     needs: build-core-binaries
     runs-on: ubuntu-latest

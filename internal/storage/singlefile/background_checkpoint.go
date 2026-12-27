@@ -91,8 +91,17 @@ func (e *Engine) backgroundCheckpoint(done chan struct{}) {
 func (e *Engine) encodeAndPublish(point checkpointPoint, snapshot *persistedState) error {
 	e.historyImage.prepare(snapshot, point)
 	size := estimateStateSize(snapshot)
-	if size <= 0 || uint64(size) > maxChunkSize {
+	if size <= 0 || uint64(size) > maxSnapshotSize {
 		return fmt.Errorf("invalid background snapshot estimate %d", size)
+	}
+	if size >= streamThreshold {
+		image, err := streamSnapshot(e.path, snapshot)
+		if err != nil {
+			return err
+		}
+		defer image.close()
+		e.historyImage.release()
+		return e.publishIfCurrent(point, image)
 	}
 	arena, err := memory.NewArena(uint64(size), 64)
 	if err != nil {
@@ -114,8 +123,8 @@ func (e *Engine) encodeAndPublish(point checkpointPoint, snapshot *persistedStat
 	if err != nil {
 		return err
 	}
-	if uint64(len(data)) > maxChunkSize {
-		return fmt.Errorf("background snapshot too large")
+	if err := checkChunkSize(chunkTypeSnapshot, uint64(len(data))); err != nil {
+		return fmt.Errorf("background snapshot: %w", err)
 	}
 	// Encoding has finished reading the previous image. Only keep native
 	// buffers that did not spill to the Go heap during encoding.
@@ -124,15 +133,15 @@ func (e *Engine) encodeAndPublish(point checkpointPoint, snapshot *persistedStat
 		e.historyImage.retain(snapshot, point, arena)
 		arena = nil
 	}
-	return e.publishIfCurrent(point, data)
+	return e.publishIfCurrent(point, memorySnapshot(data))
 }
 
 // Publish through the captured LSN only. A peer write still invalidates it.
-func (e *Engine) publishIfCurrent(point checkpointPoint, data []byte) error {
+func (e *Engine) publishIfCurrent(point checkpointPoint, data *snapshotImage) error {
 	// Stage the largest write in a private file before taking the commit
 	// lock. Only the fully validated, synced replacement can become live.
 	var staged *os.File
-	if point.offset > 2*(int64(len(data))+4*pageSize+16) {
+	if point.offset > 2*(int64(data.size)+4*pageSize+16) {
 		e.mu.RLock()
 		canStage := e.checkpointPointLocked().extends(point) && e.backgroundEligibleLocked() && !e.closed.Load()
 		if canStage {
@@ -142,7 +151,7 @@ func (e *Engine) publishIfCurrent(point checkpointPoint, data []byte) error {
 			if err != nil {
 				return err
 			}
-			if err := writeFullAt(staged, data, 4*pageSize+16); err != nil {
+			if err := data.writePayload(staged, 4*pageSize+16); err != nil {
 				staged.Close()
 				os.Remove(staged.Name())
 				return err
@@ -183,7 +192,7 @@ func (e *Engine) publishIfCurrent(point checkpointPoint, data []byte) error {
 	}
 	// Bound obsolete snapshot space even under continuous writes. A
 	// compact image replaces the append, avoiding a second snapshot write.
-	if prefix != nil && point.offset > 2*(int64(len(data))+4*pageSize+16) {
+	if prefix != nil && point.offset > 2*(int64(data.size)+4*pageSize+16) {
 		if err := e.compactThroughLocked(data, prefix, staged); err != nil {
 			e.compactionErrors++
 			return err

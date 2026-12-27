@@ -269,7 +269,7 @@ func (d *demandView) readHint(f *os.File, size int64, h [40]byte) {
 			r.Graph = append(r.Graph, g...)
 		}
 		runtime.KeepAlive(r)
-		r.Length = ch.PayloadLen
+		r.Length = uint32(ch.PayloadLen)
 		dirs = append(dirs, r)
 		limit, off = r.Start, r.Previous
 	}

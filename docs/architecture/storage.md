@@ -45,12 +45,37 @@ does not establish that background indexing has finished.
 3. Index restoration uses persisted index data where available. Include
    rebuild time when measuring startup on a database without saved indexes.
 
+### Large snapshots and upgrades
+
+The [snapshot writer](../../internal/storage/singlefile/snapshot_stream.go)
+uses the original 16-byte chunk header through 4,294,967,295 payload bytes.
+Starting at 4 GiB, it writes a 16-byte header containing `LVS6`, a CRC32C
+of the payload and a little-endian 64-bit payload length. Both metapages
+already have 64-bit length fields. Recovery checks the file extent and the
+selected metapage length before decoding the snapshot.
+
+**Upgrade every process that opens the store before crossing 4 GiB.**
+The first published wide snapshot upgrades the file header to version 6.
+Older binaries reject that version, even if later checkpoints shrink.
+The new reader accepts earlier files, including legacy snapshots between
+2 and 4 GiB. Keep a pre-upgrade copy if rollback is required. WAL and
+index chunks retain their separate 2 GiB limits.
+
+At an estimated 3 GiB the encoder switches to streaming inline v9 records
+through a private file in the destination directory. It flushes at record
+boundaries with a 4 MiB buffer target and checks the checksum again during
+the copy. Allow disk space for the temporary image and the output alongside
+the original file. Compaction can also need space for its replacement file.
+On macOS and Linux the reader can map the payload read-only. Recovery still
+scans the full snapshot for integrity, and record directories and historical
+versions require memory. Platforms without mapping use a full buffered read.
+
 ### Page-addressable snapshots
 
 When a collection reaches 4,096 stored records, the next checkpoint can
 write [snapshot codec v10](../../internal/storage/singlefile/snapshot_pages.go).
 The writer retains v9 for smaller stores and falls back to v9 if page
-overhead would exceed the snapshot chunk limit. This reader accepts earlier
+offsets or directory extents would exceed their encoding limits. This reader accepts earlier
 formats. **Keep a pre-upgrade copy if you may need to roll back.** Older
 binaries cannot read v10 checkpoints. A backup made by the new binary can
 also use v10.

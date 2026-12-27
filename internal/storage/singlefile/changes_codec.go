@@ -10,13 +10,16 @@ import (
 
 // Compact references survive physical compaction independently of record history.
 func encodeChanges(state *persistedState, enc *util.BinaryEncoder) error {
+	return encodeChangesTo(state, enc, nil)
+}
+func encodeChangesTo(state *persistedState, enc *util.BinaryEncoder, out *snapshotImage) error {
 	if len(state.ChangeCommits) > math.MaxUint32 {
 		return fmt.Errorf("too many change transactions")
 	}
 	enc.WriteUint64(state.ChangeStartLSN)
 	enc.WriteUint32(uint32(len(state.ChangeCommits)))
 	for _, commit := range state.ChangeCommits {
-		if err := encodeChangeCommit(commit, state.ChangeRows, enc); err != nil {
+		if err := encodeChangeCommitTo(commit, state.ChangeRows, enc, out); err != nil {
 			return err
 		}
 	}
@@ -24,6 +27,9 @@ func encodeChanges(state *persistedState, enc *util.BinaryEncoder) error {
 }
 
 func encodeChangeCommit(commit changeCommit, slab changeColumns, enc *util.BinaryEncoder) error {
+	return encodeChangeCommitTo(commit, slab, enc, nil)
+}
+func encodeChangeCommitTo(commit changeCommit, slab changeColumns, enc *util.BinaryEncoder, out *snapshotImage) error {
 	slabLen := uint64(slab.count())
 	if commit.RowStart > slabLen || uint64(commit.RowCount) > slabLen-commit.RowStart {
 		return fmt.Errorf("invalid change row bounds")
@@ -31,11 +37,17 @@ func encodeChangeCommit(commit changeCommit, slab changeColumns, enc *util.Binar
 	enc.WriteUint64(commit.LSN)
 	enc.WriteBytes(commit.Nonce[:])
 	enc.WriteUint32(commit.RowCount)
-	if slab.frozen.copyRows(enc, commit.RowStart, commit.RowCount) {
+	if err := out.flush(enc); err != nil {
+		return err
+	}
+	if out == nil && slab.frozen.copyRows(enc, commit.RowStart, commit.RowCount) {
 		return nil
 	}
 	for i := uint32(0); i < commit.RowCount; i++ {
 		encodeChangeReference(enc, slab.at(commit.RowStart+uint64(i)))
+		if err := out.flush(enc); err != nil {
+			return err
+		}
 	}
 	return nil
 }
