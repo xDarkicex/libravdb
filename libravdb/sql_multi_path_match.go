@@ -93,6 +93,7 @@ type cypherRelationshipID struct {
 type graphRecordOwner struct{ collection, id string }
 
 type cypherMultiPathQuery struct {
+	integerKeys             map[string][]string
 	graphCollectionOverride string
 	optionalSQLMatch        bool
 	mixedRead               *mixedGraphRead

@@ -2,6 +2,14 @@
 
 All releases follow [Go module versioning](https://go.dev/doc/modules/version-numbers). The Go module path is `github.com/xDarkicex/libravdb` (major version 1). Human release numbers are mapped to Go module versions below.
 
+## 1.6.59 - 2026-12-29
+
+### Integer properties in Cypher MATCH
+
+- Restore declared INTEGER and BIGINT vertex properties from decimal text on private graph table bindings, including records written by earlier versions. Column types follow the table that owns each vertex.
+- Use numeric literals or integer parameters for integer filters. Quoted numbers are strings. Text columns and vertex IDs retain their string values, and nulls stay null.
+- Preserve exact signed 64-bit comparisons without rewriting the database. Regression tests cover range checks, nulls, integer precision and cross-table traversal.
+
 ## 1.6.58 - 2026-12-27
 
 ### Ordered Cypher MATCH queries

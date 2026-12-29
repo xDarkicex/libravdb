@@ -239,23 +239,35 @@ func (q *cypherMultiPathQuery) consumeAnchorEndpoint(alias string, node uint64, 
 	if node == 0 {
 		return nil
 	}
-	a := q.lookup
 	where := q.stages[0].where
+	if known && !pass {
+		q.rejected++
+		return nil
+	}
 	if known {
-		if !pass {
-			q.rejected++
-			return nil
-		}
 		where = parser.NodeRef{}
 	}
-	r := Record{ID: id}
-	if id == "" || where.Kind != parser.NodeKindUnknown {
-		tr, _, _, ok := a.reader.CurrentGraphRecord(q.collectionName, "", node, a.snapshot)
-		if !ok {
-			return errRetryGraphScan
-		}
-		r = Record{ID: tr.ID, Metadata: tr.Metadata, Vector: tr.Vector, Ordinal: tr.Ordinal, Version: tr.Version}
+	r, err := q.endpointRecord(node, id, where)
+	if err != nil {
+		return err
 	}
+	return q.filterEndpoint(alias, node, r, where)
+}
+
+func (q *cypherMultiPathQuery) endpointRecord(node uint64, id string, where parser.NodeRef) (Record, error) {
+	if id != "" && where.Kind == parser.NodeKindUnknown {
+		return Record{ID: id}, nil
+	}
+	a := q.lookup
+	tr, _, _, ok := a.reader.CurrentGraphRecord(q.collectionName, "", node, a.snapshot)
+	if !ok {
+		return Record{}, errRetryGraphScan
+	}
+	return Record{ID: tr.ID, Metadata: tr.Metadata, Vector: tr.Vector, Ordinal: tr.Ordinal, Version: tr.Version}, nil
+}
+
+func (q *cypherMultiPathQuery) filterEndpoint(alias string, node uint64, r Record, where parser.NodeRef) error {
+	a := q.lookup
 	if where.Kind != parser.NodeKindUnknown && a.filterLiteral != nil {
 		if value := r.Metadata[a.filterKey]; value != nil {
 			if _, numeric := cypherNumber(value); numeric {
@@ -268,6 +280,10 @@ func (q *cypherMultiPathQuery) consumeAnchorEndpoint(alias string, node uint64, 
 			}
 		}
 	}
+	return q.advanceEndpoint(alias, node, r, where)
+}
+
+func (q *cypherMultiPathQuery) advanceEndpoint(alias string, node uint64, r Record, where parser.NodeRef) error {
 	q.binding.nodes[alias] = node
 	q.binding.vertices[alias] = r
 	defer delete(q.binding.nodes, alias)
@@ -279,7 +295,7 @@ func (q *cypherMultiPathQuery) consumeAnchorEndpoint(alias string, node uint64, 
 		// Use the existing expression evaluator, preserving null and numeric types.
 		// Special fields and missing properties require normal scope resolution.
 		var row virtualSQLRow
-		if _, present := r.Metadata[key]; present && key != "id" && key != q.vectorName {
+		if _, present := r.Metadata[key]; present && key != "id" && key != q.vectorName && !q.integerKey(key) {
 			row.Scopes = []virtualSQLScope{{Alias: alias, Values: r.Metadata, Vector: r.Vector, CypherNode: node}}
 		} else {
 			row = q.bindingRow(q.binding)
