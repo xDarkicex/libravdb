@@ -16,6 +16,8 @@ const (
 	codecVersion byte = 3 // Binary payload encoding (snapshot state, WAL frames, collection records)
 )
 
+const indexOptionsMagic uint32 = 0x49445801 // IDX, version 1
+
 const snapshotCodecVersion byte = 9 // v4: historical versions; v5: graph tombstones; v6: temporal catalog; v7: edge kinds; v8: edge directionality; v9: change feed
 
 var graphConfigFieldMagic = []byte{'G', 'R', 'P', 'H', 1}
@@ -839,6 +841,20 @@ func encodeCollectionDeclarations(config storage.CollectionConfig) []byte {
 			enc.WriteString(column)
 		}
 	}
+	// Optional extension in the same sorted index order as the base declarations.
+	for i, idx := range indexes {
+		if len(idx.Include) == 0 && idx.WhereColumn == "" {
+			continue
+		}
+		enc.WriteUint32(indexOptionsMagic)
+		enc.WriteUint32(uint32(i))
+		enc.WriteString(idx.WhereColumn)
+		enc.WriteString(idx.WhereTest)
+		enc.WriteUint32(uint32(len(idx.Include)))
+		for _, col := range idx.Include {
+			enc.WriteString(col)
+		}
+	}
 	data := append([]byte(nil), enc.Bytes()...)
 	util.ReleaseBinaryEncoder(enc)
 	return data
@@ -859,6 +875,12 @@ func estimateCollectionDeclarationsSize(config storage.CollectionConfig) int {
 	size += 4
 	for _, index := range config.SQLIndexes {
 		size += 4 + len(index.Name) + 1 + 4
+		if len(index.Include) > 0 || index.WhereColumn != "" {
+			size += 20 + len(index.WhereColumn) + len(index.WhereTest)
+			for _, col := range index.Include {
+				size += 4 + len(col)
+			}
+		}
 		for _, column := range index.Columns {
 			size += 4 + len(column)
 		}
@@ -958,8 +980,27 @@ func decodeCollectionDeclarations(data []byte) (map[string]uint8, []string, []st
 			sqlIndexes = append(sqlIndexes, definition)
 		}
 	}
-	if dec.Off != len(dec.Data) {
-		return nil, nil, nil, nil, fmt.Errorf("trailing bytes in collection declarations: %d", len(dec.Data)-dec.Off)
+	for dec.Off < len(dec.Data) {
+		magic, e1 := dec.ReadUint32()
+		pos, e2 := dec.ReadUint32()
+		if e1 != nil || e2 != nil || magic != indexOptionsMagic || uint64(pos) >= uint64(len(sqlIndexes)) {
+			return nil, nil, nil, nil, fmt.Errorf("invalid index extension")
+		}
+		idx := &sqlIndexes[pos]
+		col, e1 := dec.ReadString()
+		test, e2 := dec.ReadString()
+		n, e3 := dec.ReadUint32()
+		if e1 != nil || e2 != nil || e3 != nil || idx.Unique || idx.WhereColumn != "" || len(idx.Include) > 0 || (col == "") != (test == "") || col == "" && n == 0 {
+			return nil, nil, nil, nil, fmt.Errorf("invalid index options")
+		}
+		idx.WhereColumn, idx.WhereTest = col, test
+		for range n {
+			name, err := dec.ReadString()
+			if err != nil || name == "" {
+				return nil, nil, nil, nil, fmt.Errorf("invalid included column")
+			}
+			idx.Include = append(idx.Include, name)
+		}
 	}
 	return schema, indexed, sqlIndexes, sqlIndexedFields, nil
 }

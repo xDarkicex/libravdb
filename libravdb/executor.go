@@ -5044,7 +5044,7 @@ func (e *Executor) executeDDL(ctx context.Context, plan *optimizer.PhysicalPlan)
 			}
 			return nil, fmt.Errorf("CREATE INDEX: table %q not found", plan.DDLTableName)
 		}
-		if (plan.DDLBM25 != nil || plan.DDLIndexFunction != "") && plan.DDLIfNotExists {
+		if plan.DDLIfNotExists {
 			for _, index := range col.Config().SQLIndexes {
 				if strings.EqualFold(index.Name, plan.DDLIndexName) {
 					return &SearchResults{}, nil
@@ -5142,7 +5142,7 @@ func (e *Executor) executeDDL(ctx context.Context, plan *optimizer.PhysicalPlan)
 			if len(columns) == 0 || plan.DDLIndexName == "" {
 				return nil, fmt.Errorf("CREATE INDEX requires a name and at least one column")
 			}
-			if err := e.persistSQLIndexFields(ctx, col, plan.DDLIndexName, columns, plan.DDLBM25, plan.DDLIndexFunction); err != nil {
+			if err := e.persistSQLIndexFields(ctx, col, columns, plan); err != nil {
 				return nil, err
 			}
 		}
@@ -5205,7 +5205,7 @@ func (e *Executor) executeDDL(ctx context.Context, plan *optimizer.PhysicalPlan)
 					cfg.SQLIndexes = cloneSQLIndexDefinitions(filteredSQL)
 					remainingFields := make(map[string]struct{})
 					for _, index := range cfg.SQLIndexes {
-						if index.BM25 != nil {
+						if index.BM25 != nil || index.WhereColumn != "" {
 							continue
 						}
 						for _, column := range index.Columns {
@@ -5243,6 +5243,9 @@ func (e *Executor) executeDDL(ctx context.Context, plan *optimizer.PhysicalPlan)
 					col.config.SQLIndexedFields = append([]string(nil), cfg.SQLIndexedFields...)
 					col.config.IndexedFields = append([]string(nil), cfg.IndexedFields...)
 					col.mu.Unlock()
+					col.secondarySQL.mu.Lock()
+					clear(col.secondarySQL.compound)
+					col.secondarySQL.mu.Unlock()
 					col.metadataIndexMu.Lock()
 					col.metadataIndex = nil
 					col.metadataIndexBuiltAt = 0
@@ -5334,7 +5337,10 @@ func (e *Executor) executeDDL(ctx context.Context, plan *optimizer.PhysicalPlan)
 // persistSQLIndexFields routes ordinary SQL secondary-index declarations to
 // the same durable metadata posting machinery used by WithIndexedFields. The
 // posting lists remain derived state; only the declaration is WAL-persisted.
-func (e *Executor) persistSQLIndexFields(ctx context.Context, col *Collection, indexName string, columns []string, options *BM25Options, fn string) error {
+func (e *Executor) persistSQLIndexFields(ctx context.Context, col *Collection, columns []string, plan *optimizer.PhysicalPlan) error {
+	indexName, options, fn := plan.DDLIndexName, plan.DDLBM25, plan.DDLIndexFunction
+	include := slices.Clone(plan.DDLInclude)
+	where := plan.DDLWhereColumn
 	if e == nil || e.db == nil || col == nil {
 		return fmt.Errorf("CREATE INDEX: invalid collection")
 	}
@@ -5351,6 +5357,40 @@ func (e *Executor) persistSQLIndexFields(ctx context.Context, col *Collection, i
 	}
 	if stored == nil {
 		return fmt.Errorf("CREATE INDEX: collection %q has no persisted configuration", col.name)
+	}
+	if options == nil && fn == "" && (len(columns) > 1 || len(include) > 0 || where != "") {
+		cat := e.db.Catalog()
+		table, err := cat.GetTable(catalog.HashIdentifier(col.name))
+		if err != nil {
+			return err
+		}
+		resolve := func(name string) (string, error) {
+			field, err := cat.GetColumn(table, catalog.HashIdentifier(name))
+			if err != nil || field.Type == catalog.TypeVector {
+				return "", fmt.Errorf("CREATE INDEX: expected scalar column %q", name)
+			}
+			return cat.ColumnName(table, field), nil
+		}
+		seen := map[string]bool{}
+		for _, list := range [][]string{columns, include} {
+			for i, name := range list {
+				canonical, err := resolve(name)
+				if err != nil {
+					return err
+				}
+				if seen[canonical] {
+					return fmt.Errorf("duplicate index column %q", name)
+				}
+				seen[canonical] = true
+				list[i] = canonical
+			}
+		}
+		if where != "" {
+			where, err = resolve(where)
+			if err != nil {
+				return err
+			}
+		}
 	}
 	if fn != "" {
 		if len(columns) != 1 || strings.EqualFold(columns[0], "id") || strings.EqualFold(columns[0], "uuid") {
@@ -5394,7 +5434,7 @@ func (e *Executor) persistSQLIndexFields(ctx context.Context, col *Collection, i
 		if fn == "" && !e.sqlCollectionColumnExists(col.name, column) {
 			return fmt.Errorf("CREATE INDEX: column %q does not exist on table %q", column, col.name)
 		}
-		if options != nil || fn != "" {
+		if options != nil || fn != "" || where != "" {
 			continue
 		}
 		found := false
@@ -5411,7 +5451,8 @@ func (e *Executor) persistSQLIndexFields(ctx context.Context, col *Collection, i
 	stored.IndexedFields = indexed
 	for _, existing := range stored.SQLIndexes {
 		if strings.EqualFold(existing.Name, indexName) {
-			if existing.Unique || (existing.BM25 == nil) != (options == nil) || !sameColumnSet(existing.Columns, columns) ||
+			if existing.Unique || (existing.BM25 == nil) != (options == nil) || !slices.EqualFunc(existing.Columns, columns, strings.EqualFold) ||
+				!slices.Equal(existing.Include, include) || existing.WhereColumn != where || existing.WhereTest != plan.DDLWhereTest ||
 				options != nil && (!slices.Equal(existing.Columns, columns) || existing.BM25.Tokenizer != options.Tokenizer || !slices.Equal(existing.BM25.Weights, options.Weights)) {
 				return fmt.Errorf("CREATE INDEX %q already exists with a different definition", indexName)
 			}
@@ -5420,9 +5461,10 @@ func (e *Executor) persistSQLIndexFields(ctx context.Context, col *Collection, i
 	}
 	stored.SQLIndexes = append(stored.SQLIndexes, storage.SQLIndexDefinition{
 		Name: indexName, Columns: append([]string(nil), columns...), BM25: options.Clone(),
+		Include: include, WhereColumn: where, WhereTest: plan.DDLWhereTest,
 	})
 	for _, column := range columns {
-		if options != nil || fn != "" {
+		if options != nil || fn != "" || where != "" {
 			continue
 		}
 		found := false
@@ -9342,6 +9384,7 @@ func (e *Executor) materializePgClass(ctx context.Context) ([]*SearchResult, err
 }
 
 type pgCatalogIndex struct {
+	suffix  string
 	bm25    *BM25Options
 	name    string
 	columns []string
@@ -9395,6 +9438,12 @@ func collectionPgCatalogIndexes(tableName string, cfg CollectionConfig) []pgCata
 		add(index.Name, index.Columns, index.Unique)
 		if len(indexes) > before {
 			indexes[before].bm25 = index.BM25
+			if len(index.Include) > 0 {
+				indexes[before].suffix = " INCLUDE (" + strings.Join(index.Include, ", ") + ")"
+			}
+			if index.WhereColumn != "" {
+				indexes[before].suffix += " WHERE " + index.WhereColumn + " " + index.WhereTest
+			}
 		}
 	}
 
@@ -9423,7 +9472,7 @@ func (e *Executor) materializePgIndexes(ctx context.Context) ([]*SearchResult, e
 			if index.unique {
 				prefix = "CREATE UNIQUE INDEX "
 			}
-			definition := prefix + index.name + " ON " + tableName + " (" + strings.Join(index.columns, ", ") + ")"
+			definition := prefix + index.name + " ON " + tableName + " (" + strings.Join(index.columns, ", ") + ")" + index.suffix
 			if o := index.bm25; o != nil {
 				weights, _ := apexjson.Marshal(o.Weights)
 				definition = fmt.Sprintf("CREATE INDEX %s ON %s USING BM25 (%s) WITH (tokenizer = '%s', weights = '%s')", index.name, tableName, strings.Join(index.columns, ", "), o.Tokenizer, weights)

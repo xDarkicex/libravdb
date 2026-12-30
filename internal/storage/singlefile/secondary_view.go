@@ -54,7 +54,7 @@ func (v SecondaryView) Postings(ctx context.Context, field string, keys []string
 	return v.c.secondaryPostings(ctx, v.col, field, keys)
 }
 
-func (v SecondaryView) EachMetadata(ctx context.Context, fn func(uint32, map[string]any)) error {
+func (v SecondaryView) EachMetadata(ctx context.Context, fn func(uint32, string, map[string]any)) error {
 	if v.col.demand != nil {
 		return errMaterializeSecondary
 	}
@@ -67,7 +67,7 @@ func (v SecondaryView) EachMetadata(ctx context.Context, fn func(uint32, map[str
 		}
 		row := v.col.Records[id]
 		if row != nil && !row.Deleted {
-			fn(uint32(ord), row.readMetadata())
+			fn(uint32(ord), id, row.readMetadata())
 		}
 	}
 	return nil

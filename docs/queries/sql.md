@@ -285,6 +285,49 @@ incrementally. If the change history is insufficient, the next lookup
 rebuilds them. Compare cold and warm executions using `index_build_rows`
 alongside `rows_examined`.
 
+### Composite, covering and partial indexes
+
+```sql
+CREATE INDEX public_docs ON documents (category, created_at)
+    INCLUDE (title) WHERE visibility = 'public';
+
+EXPLAIN ANALYZE SELECT id, title FROM documents
+WHERE visibility = 'public' AND category = $1 AND created_at >= $2
+ORDER BY created_at DESC, id LIMIT 10;
+```
+
+- **Composite keys** use consecutive columns from the left. Equality and
+  `IN` can continue to the next key. A range, including `BETWEEN`, ends
+  the usable prefix. Filtering only on `created_at` cannot drive this index.
+- **Covering reads** can return an explicit projection from the cached
+  index when every filter, projection and sort column is available. The
+  cache can hold the ID, keys, included columns and partial filter column.
+  `INCLUDE` adds payload without changing key order. Selecting another
+  column requires a row fetch. Sorting and pagination still apply.
+- **Partial indexes** accept one `WHERE` condition on a scalar column
+  using `= literal`, `IS NULL` or `IS NOT NULL`. Bind parameters in
+  the query. The planner checks the condition again on every execution.
+  Equality requires a matching value and type. A comparison on the same
+  column implies `IS NOT NULL`. Omitting the visibility filter above
+  prevents use of the partial index.
+
+These plans apply to selective live conjunctions on ordinary non-unique
+indexes. OR, transaction and historical queries retain their existing
+plans. The planner prefers longer prefixes, then coverage, then a proven
+partial condition. It rechecks every candidate and can fall back to a
+scan for dense matches or large IN combinations.
+
+Look for `index_key_columns`, `covering_index` and `partial_index` in
+the plan. Zero and false values are omitted. The first lookup builds
+sorted keys in memory. Writes, reopening, a different prefix length or
+comparison type, and adding coverage to a keys-only cache can trigger a
+rebuild. Check `index_build_rows` separately from `rows_examined`.
+
+Index definitions survive reopen and appear in `pg_indexes`. Drop
+dependent indexes before dropping a column. Databases with INCLUDE or
+partial declarations require a reader supporting the 1.6.74 declaration
+extension. Drop those indexes before downgrading.
+
 ### Expression indexes
 
 Use the same function on the column and the search term for case-insensitive

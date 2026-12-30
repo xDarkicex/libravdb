@@ -21,6 +21,10 @@ func (e *Executor) dropSQLColumn(ctx context.Context, col *Collection, name stri
 		return nil, err
 	}
 	for _, idx := range cfg.SQLIndexes {
+		matches := func(c string) bool { return strings.EqualFold(c, column) }
+		if idx.compound() && (matches(idx.WhereColumn) || slices.ContainsFunc(idx.Include, matches) || slices.ContainsFunc(idx.Columns, matches)) {
+			return nil, fmt.Errorf("drop index %q before dropping column %q", idx.Name, column)
+		}
 		if len(idx.Columns) == 1 {
 			if _, field, ok := expressionField(idx.Columns[0]); ok && strings.EqualFold(field, column) {
 				return nil, fmt.Errorf("drop expression index %q before dropping column %q", idx.Name, column)

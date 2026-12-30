@@ -37,4 +37,17 @@ func TestPGWireSecondaryPlan(t *testing.T) {
 			t.Fatalf("%s: %v", raw, err)
 		}
 	}
+	for _, q := range []string{"DROP INDEX ix_name", "CREATE INDEX ix_active ON sym(name) INCLUDE (id) WHERE name IS NOT NULL"} {
+		if _, err := client.ExecContext(t.Context(), q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var raw []byte
+	if err := client.QueryRowContext(t.Context(), "EXPLAIN ANALYZE SELECT id FROM sym WHERE name=$1", "Two").Scan(&raw); err != nil {
+		t.Fatal(err)
+	}
+	var plan libravdb.SQLExplainPlan
+	if err := json.Unmarshal(raw, &plan); err != nil || !plan.PartialIndex || !plan.CoveringIndex || plan.RowsReturned != 1 {
+		t.Fatalf("%s: %v", raw, err)
+	}
 }

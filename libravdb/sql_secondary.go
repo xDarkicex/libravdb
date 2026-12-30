@@ -19,9 +19,10 @@ type sqlSecondaryField struct {
 	domain optimizer.ScalarKind
 }
 type sqlSecondaryCache struct {
-	mu      sync.Mutex
-	id, lsn uint64
-	fields  map[sqlSecondaryField]*sqlPostings
+	compound map[string]*tupleIndex
+	mu       sync.Mutex
+	id, lsn  uint64
+	fields   map[sqlSecondaryField]*sqlPostings
 }
 type sqlPostings struct {
 	lists    map[string][]uint32
@@ -46,7 +47,7 @@ func secondaryName(cfg *CollectionConfig, column string) (string, string) {
 			continue
 		}
 		for _, idx := range cfg.SQLIndexes {
-			if idx.BM25 == nil && len(idx.Columns) == 1 && strings.EqualFold(idx.Columns[0], field) {
+			if idx.BM25 == nil && idx.WhereColumn == "" && len(idx.Columns) == 1 && strings.EqualFold(idx.Columns[0], field) {
 				return field, idx.Name
 			}
 		}
@@ -160,7 +161,7 @@ func (r *sqlIndexRead) postings(p sqlIndexProbe) (*sqlPostings, error) {
 		if !grams {
 			x.reverse = make(map[uint32]string, r.view.Len())
 		}
-		err = r.view.EachMetadata(r.ctx, func(ord uint32, m map[string]any) {
+		err = r.view.EachMetadata(r.ctx, func(ord uint32, _ string, m map[string]any) {
 			r.buildRows++
 			if grams {
 				v, found := recordMetadataValue(m, col)
@@ -380,6 +381,11 @@ func (c *Collection) secondaryRows(ctx context.Context, plan *optimizer.Physical
 	if !ok {
 		return nil, false, nil
 	}
+	if cp := c.planCompound(plan); cp != nil {
+		if rows, used, err := c.readIndexRows(ctx, plan, selector, native, nil, cp); used || err != nil {
+			return rows, used, err
+		}
+	}
 	clauses := c.secondaryClauses(plan)
 	if len(clauses) == 0 {
 		return nil, false, nil
@@ -387,6 +393,10 @@ func (c *Collection) secondaryRows(ctx context.Context, plan *optimizer.Physical
 	return c.readSecondary(ctx, plan, selector, native, clauses)
 }
 func (c *Collection) readSecondary(ctx context.Context, plan *optimizer.PhysicalPlan, selector *scanTopK, native *singlefile.Collection, clauses [][]sqlIndexProbe) ([]Record, bool, error) {
+	return c.readIndexRows(ctx, plan, selector, native, clauses, nil)
+}
+
+func (c *Collection) readIndexRows(ctx context.Context, plan *optimizer.PhysicalPlan, selector *scanTopK, native *singlefile.Collection, clauses [][]sqlIndexProbe, cp *compoundPlan) ([]Record, bool, error) {
 	cat := c.catalogSnapshot()
 	var table *catalog.TableDef
 	if cat != nil {
@@ -396,7 +406,26 @@ func (c *Collection) readSecondary(ctx context.Context, plan *optimizer.Physical
 	var used bool
 	err := native.WithSecondary(ctx, func(view singlefile.SecondaryView) error {
 		r := sqlIndexRead{ctx: ctx, view: view, cache: &c.secondarySQL, cat: cat, table: table}
-		ords, ok, err := r.candidates(clauses)
+		var ords []uint32
+		var ok bool
+		var err error
+		var covered map[uint32]Record
+		if cp != nil {
+			x, built, buildErr := r.cache.tuples(ctx, view, cp)
+			if buildErr != nil {
+				return buildErr
+			}
+			r.buildRows = built
+			ords, ok, err = x.lookup(ctx, cp, max(64, view.Len()/4))
+			r.indexes = []string{cp.def.Name}
+			r.hits = 1
+			r.ranged = cp.parts[len(cp.parts)-1][0].Op != lexer.KindEquals
+			if cp.cover {
+				covered = x.rows
+			}
+		} else {
+			ords, ok, err = r.candidates(clauses)
+		}
 		if err != nil {
 			return err
 		}
@@ -411,6 +440,11 @@ func (c *Collection) readSecondary(ctx context.Context, plan *optimizer.Physical
 		if details != nil {
 			details.Index = r.indexes[0]
 			details.Indexes = r.indexes
+			if cp != nil {
+				details.IndexKeyColumns = len(cp.parts)
+				details.CoveringIndex = cp.cover
+				details.PartialIndex = len(cp.guard) > 0
+			}
 			switch {
 			case len(clauses) > 1:
 				details.Strategy = "secondary_index_union"
@@ -448,7 +482,14 @@ func (c *Collection) readSecondary(ctx context.Context, plan *optimizer.Physical
 				if err := ctx.Err(); err != nil {
 					return err
 				}
-				if err := view.Visit(ord, visit); err != nil {
+				var err error
+				if covered != nil {
+					rec := covered[ord]
+					err = visit(rec.ID, ord, 0, nil, rec.Metadata)
+				} else {
+					err = view.Visit(ord, visit)
+				}
+				if err != nil {
 					if bounded && err == errScanTopKFallback {
 						trackSQLRowsExamined(ctx, pos+1)
 						matched = 0

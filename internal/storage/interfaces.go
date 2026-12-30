@@ -60,10 +60,12 @@ type CollectionConfig struct {
 
 // SQLIndexDefinition is the storage-neutral form of a named SQL index.
 type SQLIndexDefinition struct {
-	BM25    *bm25.Options
-	Name    string
-	Columns []string
-	Unique  bool
+	Include                []string
+	WhereColumn, WhereTest string
+	BM25                   *bm25.Options
+	Name                   string
+	Columns                []string
+	Unique                 bool
 }
 
 // EdgeKindStore is the optional database-level durable registry used by the

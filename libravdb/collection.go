@@ -261,10 +261,13 @@ type BM25Options = bm25.Options
 
 // SQLIndexDefinition describes a named index declared with CREATE INDEX.
 type SQLIndexDefinition struct {
-	BM25    *BM25Options `json:"bm25,omitempty"`
-	Name    string       `json:"name"`
-	Columns []string     `json:"columns"`
-	Unique  bool         `json:"unique,omitempty"`
+	Include     []string     `json:"include,omitempty"`
+	WhereColumn string       `json:"where_column,omitempty"`
+	WhereTest   string       `json:"where_test,omitempty"`
+	BM25        *BM25Options `json:"bm25,omitempty"`
+	Name        string       `json:"name"`
+	Columns     []string     `json:"columns"`
+	Unique      bool         `json:"unique,omitempty"`
 }
 
 // metadataSchemaToStorage converts the public field-type enum into the
@@ -300,6 +303,7 @@ func cloneSQLIndexDefinitions(indexes []SQLIndexDefinition) []SQLIndexDefinition
 	cloned := make([]SQLIndexDefinition, len(indexes))
 	for i, definition := range indexes {
 		cloned[i] = definition
+		cloned[i].Include = append([]string(nil), definition.Include...)
 		cloned[i].BM25 = definition.BM25.Clone()
 		cloned[i].Columns = append([]string(nil), definition.Columns...)
 	}
@@ -317,6 +321,7 @@ func sqlIndexesToStorage(indexes []SQLIndexDefinition) []storage.SQLIndexDefinit
 			Columns: append([]string(nil), definition.Columns...),
 			Unique:  definition.Unique,
 			BM25:    definition.BM25.Clone(),
+			Include: append([]string(nil), definition.Include...), WhereColumn: definition.WhereColumn, WhereTest: definition.WhereTest,
 		}
 	}
 	return converted
@@ -333,6 +338,7 @@ func sqlIndexesFromStorage(indexes []storage.SQLIndexDefinition) []SQLIndexDefin
 			Columns: append([]string(nil), definition.Columns...),
 			Unique:  definition.Unique,
 			BM25:    definition.BM25.Clone(),
+			Include: append([]string(nil), definition.Include...), WhereColumn: definition.WhereColumn, WhereTest: definition.WhereTest,
 		}
 	}
 	return converted

@@ -20,6 +20,9 @@ const SQLExplainColumn = sqlExplainColumn
 // Estimated rows are intentionally absent: the graph planner does not yet
 // have a cardinality estimator, so reporting an estimate would be misleading.
 type SQLExplainPlan struct {
+	IndexKeyColumns     int                `json:"index_key_columns,omitempty"`
+	CoveringIndex       bool               `json:"covering_index,omitempty"`
+	PartialIndex        bool               `json:"partial_index,omitempty"`
 	Strategy            string             `json:"strategy"`
 	Collection          string             `json:"collection,omitempty"`
 	Index               string             `json:"index,omitempty"`
@@ -140,6 +143,9 @@ func (db *Database) executeSQLExplain(ctx context.Context, src []byte, doc *pars
 		Strategy:            strategy,
 		Collection:          details.Collection,
 		Index:               details.Index,
+		IndexKeyColumns:     details.IndexKeyColumns,
+		CoveringIndex:       details.CoveringIndex,
+		PartialIndex:        details.PartialIndex,
 		Indexes:             details.Indexes,
 		IndexBuildRows:      details.IndexBuildRows,
 		Sort:                details.Sort,

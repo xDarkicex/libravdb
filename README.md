@@ -115,6 +115,7 @@ shows how to filter matches and combine text relevance with vector distance.
 | Combine terms and exclude matches | [Boolean BM25](docs/queries/sql.md#persistent-bm25-search) |
 | Find misspelled identifiers | [Trigram and fuzzy search](docs/queries/sql.md#trigram-and-fuzzy-search) |
 | Look up identifiers regardless of case | [Expression indexes](docs/queries/sql.md#expression-indexes) |
+| Filter on multiple keys and avoid row fetches | [Composite, covering and partial indexes](docs/queries/sql.md#composite-covering-and-partial-indexes) |
 | Speed up equality, IN and range filters | [Secondary index planning](docs/queries/sql.md#secondary-index-planning) |
 | Inspect scans, index lookups and ranking work | [EXPLAIN ANALYZE](docs/queries/sql.md#explain-analyze) |
 | Rank text or code identifiers across weighted columns | [Persistent BM25 search](docs/queries/sql.md#persistent-bm25-search) |

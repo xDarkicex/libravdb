@@ -412,9 +412,11 @@ const (
 // PhysicalPlan represents the executable operations derived from the AST.
 // It maps the abstract SQL constructs to LibraVDB's concrete capabilities.
 type PhysicalPlan struct {
-	BM25             *BM25Search
-	DDLIndexFunction string
-	DDLBM25          *bm25.Options
+	BM25                         *BM25Search
+	DDLInclude                   []string
+	DDLWhereColumn, DDLWhereTest string
+	DDLIndexFunction             string
+	DDLBM25                      *bm25.Options
 	// Collection identity
 	CollectionOID  uint32
 	CollectionName string // resolved from source bytes at plan time
@@ -3758,6 +3760,9 @@ func (o *Optimizer) optimizeCreateIndex(doc *parser.QueryDoc, src []byte) (*Phys
 		Kind:             QueryKindDDL,
 		DDLKind:          2,
 		DDLIndexFunction: o.StatementOptions.IndexFunction,
+		DDLInclude:       o.StatementOptions.Include,
+		DDLWhereColumn:   o.StatementOptions.WhereColumn,
+		DDLWhereTest:     o.StatementOptions.WhereTest,
 		DDLBM25:          o.StatementOptions.BM25,
 		DDLIfNotExists:   o.StatementOptions.IfNotExists,
 		DDLTableName:     string(src[stmt.TableStart:stmt.TableEnd]),

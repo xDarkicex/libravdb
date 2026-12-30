@@ -2,6 +2,14 @@
 
 All releases follow [Go module versioning](https://go.dev/doc/modules/version-numbers). The Go module path is `github.com/xDarkicex/libravdb` (major version 1). Human release numbers are mapped to Go module versions below.
 
+## 1.6.74 - 2026-12-30
+
+### Composite, covering and partial indexes
+
+- Plan selective live queries using equality and IN on consecutive leading keys with an optional final range. Cover filters, projections and sort keys from the in-memory index when possible.
+- Persist INCLUDE columns and partial WHERE conditions using equality to a literal, IS NULL or IS NOT NULL. Recheck eligibility after parameter binding. Report index_key_columns, covering_index and partial_index in EXPLAIN ANALYZE.
+- Compare results against scans and exercise concurrent prepared reads, updates, deletion, reopen, historical visibility, PostgreSQL and TypeScript. Run `go test ./libravdb -run '^$' -bench '^BenchmarkSQLCompound$' -benchmem` for the 10,000-row warm lookup comparison. See [SQL index planning](docs/queries/sql.md#composite-covering-and-partial-indexes) for cold build costs and compatibility.
+
 ## 1.6.73 - 2026-12-30
 
 ### Weighted reciprocal rank fusion

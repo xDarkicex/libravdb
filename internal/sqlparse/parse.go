@@ -13,10 +13,12 @@ import (
 )
 
 type Options struct {
-	IndexFunction string
-	BM25          *bm25.Options
-	IfNotExists   bool
-	EdgeTables    [][2]parser.NodeRef
+	Include                []string
+	WhereColumn, WhereTest string
+	IndexFunction          string
+	BM25                   *bm25.Options
+	IfNotExists            bool
+	EdgeTables             [][2]parser.NodeRef
 }
 
 func Parse(src []byte, doc *parser.QueryDoc) error {
@@ -28,6 +30,9 @@ func ParseExtended(src []byte, doc *parser.QueryDoc) (Options, error) {
 	var opts Options
 	err := parser.Parse(src, doc)
 	if err != nil || len(doc.CreateIndexStmts) > 0 {
+		if opts, matched, err := parseIndexOptions(src, doc); matched {
+			return opts, err
+		}
 		if opts, matched, err := parseExpressionIndex(src, doc); matched {
 			return opts, err
 		}

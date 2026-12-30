@@ -298,3 +298,24 @@ test('secondary indexes follow prepared bindings and live DDL', t => {
         stmt.finalize();
     }
 });
+
+test('partial covering index follows prepared parameters', t => {
+    const { db } = fixture(t);
+    db.query('CREATE TABLE sym (id TEXT PRIMARY KEY, name TEXT, kind TEXT, line INT)');
+    db.query("INSERT INTO sym (id,name,kind,line) VALUES ('a','One','x',1),('b','Two','y',1)");
+    db.query("CREATE INDEX active_names ON sym(line,name) INCLUDE (kind) WHERE kind='x'");
+    const stmt = db.prepare('EXPLAIN ANALYZE SELECT id,kind FROM sym WHERE line=1 AND name=$name AND kind=$kind');
+    try {
+        const plan = (name: string, kind: string) =>
+            stmt.execute({ name, kind }).results?.[0].metadata?.libravdb_explain as Record<string, unknown>;
+        const indexed = plan('One','x');
+        assert.equal(indexed.index_key_columns, 2);
+        assert.equal(indexed.partial_index, true);
+        assert.equal(indexed.covering_index, true);
+        const other = plan('Two','y');
+        assert.equal(other.strategy, 'table_scan');
+        assert.equal(other.rows_returned, 1);
+    } finally {
+        stmt.finalize();
+    }
+});
