@@ -330,6 +330,15 @@ func TestTemporalRetention_DurablePrune(t *testing.T) {
 	if err = c.Update(ctx, "r", []float32{2, 0, 0}, nil); err != nil {
 		t.Fatal(err)
 	}
+	// A nanosecond of retention can be shorter than one wall-clock tick.
+	// Wait for the update to become eligible before testing durable pruning.
+	deadline := time.Now().Add(time.Second)
+	for db.computeRetentionBoundary() <= old {
+		if time.Now().After(deadline) {
+			t.Fatalf("retention cutoff never advanced beyond LSN %d", old)
+		}
+		time.Sleep(time.Millisecond)
+	}
 	boundary, err := db.CompactHistory(ctx)
 	if err != nil || boundary <= old {
 		t.Fatalf("boundary %d: %v", boundary, err)
