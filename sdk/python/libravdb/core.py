@@ -180,6 +180,15 @@ _lib.LoadIndex.restype = ctypes.POINTER(ctypes.c_char)
 _lib.DatabaseQuery.argtypes = [c_int, c_char_p]
 _lib.DatabaseQuery.restype = ctypes.POINTER(ctypes.c_char)
 
+if hasattr(_lib, "DatabaseOpenCursor"):
+    _lib.DatabaseOpenCursor.argtypes = [c_int, c_char_p, c_char_p, c_int]
+    _lib.DatabaseOpenCursor.restype = ctypes.POINTER(ctypes.c_char)
+    _lib.DatabaseCursorNext.argtypes = [c_int]
+    _lib.DatabaseCursorNext.restype = ctypes.POINTER(ctypes.c_char)
+    for _control in (_lib.DatabaseCancelCursor, _lib.DatabaseCloseCursor):
+        _control.argtypes = [c_int]
+        _control.restype = None
+
 # char* DatabaseQueryWithParams(int dbID, char* sql, char* paramsJSON)
 _lib.DatabaseQueryWithParams.argtypes = [c_int, c_char_p, c_char_p]
 _lib.DatabaseQueryWithParams.restype = ctypes.POINTER(ctypes.c_char)

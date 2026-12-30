@@ -336,3 +336,34 @@ test('BM25 binds phrases and proximity without crossing fields', t => {
         stmt.finalize();
     }
 });
+
+test('cursor batches, early return, cancellation and owner close', async t => {
+    const { db } = fixture(t);
+    db.query('CREATE TABLE docs (id TEXT PRIMARY KEY, name TEXT)');
+    db.query("INSERT INTO docs (id,name) VALUES ('a','λ'),('b','λ'),('c','λ')");
+    const sql = 'SELECT id,name FROM docs WHERE name=$q';
+    const params = { q: 'λ' };
+    const sizes: number[] = [];
+    for await (const page of db.cursor(sql, params, 2)) sizes.push(page.total);
+    assert.deepEqual(sizes, [2, 1]);
+    const early = db.cursor(sql, params, 1);
+    for await (const page of early) {
+        assert.equal(page.total, 1);
+        break;
+    }
+    assert.equal(await early.fetch(), null);
+    const canceled = db.cursor(sql, params);
+    canceled.cancel();
+    await assert.rejects(canceled.fetch(), SQLError);
+    const control = new AbortController();
+    const reader = db.cursor(sql, params, 1, control.signal);
+    const pending = reader.fetch();
+    control.abort();
+    await assert.rejects(pending, { name: 'AbortError' });
+    assert.throws(() => db.cursor(sql, params, 0), RangeError);
+    assert.throws(() => db.cursor('DELETE FROM docs'), SQLError);
+    const orphan = db.cursor(sql, params);
+    db.close();
+    await assert.rejects(orphan.fetch(), SQLError);
+    orphan.close();
+});

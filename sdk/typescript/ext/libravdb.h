@@ -100,6 +100,10 @@ typedef struct { void *data; GoInt len; GoInt cap; } GoSlice;
 extern "C" {
 #endif
 
+extern char* DatabaseOpenCursor(int dbID, char* sql, char* paramsJSON, int batch);
+extern char* DatabaseCursorNext(int id);
+extern void DatabaseCancelCursor(int id);
+extern void DatabaseCloseCursor(int id);
 extern char* DatabaseSessionAddGraphEdges(int sessionID, LibraEdgeColumn sourceTables, LibraEdgeColumn sources, LibraEdgeColumn kinds, LibraEdgeColumn targetTables, LibraEdgeColumn targets, LibraEdgeColumn properties);
 extern int OpenDB(char* path);
 extern int CloseDB(int dbID);

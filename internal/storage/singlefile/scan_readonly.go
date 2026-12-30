@@ -2,6 +2,7 @@ package singlefile
 
 import (
 	"context"
+	"errors"
 	"fmt"
 )
 
@@ -81,3 +82,46 @@ func visitReadOnlyOrdinal(persisted *persistedCollection, ordinal uint32, fn fun
 	}
 	return fn(id, ordinal, record.Version, record.readVector(), record.readMetadata())
 }
+
+// ReadScan resumes a live ordinal scan without keeping a lock between calls.
+// As with ScanReadOnly the callback borrows its inputs only during the call.
+type ReadScan struct {
+	col       *Collection
+	next, end uint32
+}
+
+func (c *Collection) OpenReadScan() (*ReadScan, error) {
+	if err := c.engine.materialize(); err != nil {
+		return nil, err
+	}
+	end, err := c.readOnlyScanFrontier()
+	if err != nil {
+		return nil, err
+	}
+	return &ReadScan{col: c, end: end}, nil
+}
+
+func (s *ReadScan) Done() bool { return s.next >= s.end }
+
+func (s *ReadScan) Read(ctx context.Context, visit func(string, uint32, uint64, []float32, map[string]interface{}) bool) error {
+	for !s.Done() {
+		end := s.next + min(16, s.end-s.next)
+		err := s.col.scanReadOnlyWindow(ctx, s.next, end, func(id string, ord uint32, version uint64, v []float32, m map[string]interface{}) error {
+			s.next = ord + 1
+			if !visit(id, ord, version, v, m) {
+				return errScanPaused
+			}
+			return nil
+		})
+		if err == errScanPaused {
+			return ctx.Err()
+		}
+		if err != nil {
+			return err
+		}
+		s.next = end
+	}
+	return ctx.Err()
+}
+
+var errScanPaused = errors.New("scan paused")

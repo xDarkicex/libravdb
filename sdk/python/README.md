@@ -2,6 +2,8 @@
 
 The LibraVDB Python SDK provides a native, high-performance interface to the LibraVDB engine. It offers 100% API parity with the Go library, allowing you to build blazingly fast local agentic workflows, RAG pipelines, and vector applications entirely in Python.
 
+Use [SQL cursors](../../docs/queries/cursors.md#python) to read batches with `with db.cursor(...) as pages` and interrupt reads with `pages.cancel()`.
+
 ## Unified SQL Engine
 
 This SDK natively integrates with the LibraVDB Unified SQL Engine. You can execute expressive queries seamlessly across multiple paradigms:
@@ -13,7 +15,7 @@ This SDK natively integrates with the LibraVDB Unified SQL Engine. You can execu
 ## Installation
 
 ```sh
-python -m pip install libravdb==1.6.76
+python -m pip install libravdb==1.6.77
 ```
 
 From the repository root, rebuild the native library and test the Python wrapper together.

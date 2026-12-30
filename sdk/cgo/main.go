@@ -106,6 +106,13 @@ func CloseDB(dbID C.int) C.int {
 			delete(sessions, sessionID)
 		}
 	}
+	var readers []*libravdb.SQLCursor
+	for key, h := range cursors {
+		if h.dbID == id {
+			readers = append(readers, h.cursor)
+			delete(cursors, key)
+		}
+	}
 	var pending []*libravdb.PreparedStatement
 	for key, h := range statements {
 		if h.dbID == id {
@@ -116,6 +123,12 @@ func CloseDB(dbID C.int) C.int {
 	delete(dbs, id)
 	mu.Unlock()
 
+	for _, r := range readers {
+		r.Cancel()
+	}
+	for _, r := range readers {
+		_ = r.Close()
+	}
 	for _, stmt := range pending {
 		_ = stmt.Close()
 	}

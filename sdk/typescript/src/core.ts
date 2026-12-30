@@ -70,6 +70,10 @@ export const _lib = {
 
     DatabaseQuery: lib.func('DatabaseQuery', CString, ['int', 'str']),
     DatabaseQueryWithParams: lib.func('DatabaseQueryWithParams', CString, ['int', 'str', 'str']),
+    DatabaseOpenCursor: lib.func('DatabaseOpenCursor', CString, ['int', 'str', 'str', 'int']),
+    DatabaseCursorNext: lib.func('DatabaseCursorNext', CString, ['int']),
+    DatabaseCancelCursor: lib.func('DatabaseCancelCursor', 'void', ['int']),
+    DatabaseCloseCursor: lib.func('DatabaseCloseCursor', 'void', ['int']),
     DatabasePrepare: lib.func('DatabasePrepare', CString, ['int', 'str']),
     DatabaseExecutePrepared: lib.func('DatabaseExecutePrepared', CString, ['int', 'str']),
     DatabaseFinalize: lib.func('DatabaseFinalize', CString, ['int']),

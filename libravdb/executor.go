@@ -2404,6 +2404,16 @@ func (e *Executor) executeRelational(ctx context.Context, plan *optimizer.Physic
 		return e.executeBM25(ctx, col, plan)
 	}
 
+	if c, ok := ctx.Value(sqlCursorKey{}).(*SQLCursor); ok && plan.Kind == optimizer.QueryKindRelational &&
+		liveRelationalScan(ctx, plan) && !plan.Distinct && plan.OrderBy == "" && len(plan.OrderKeys) == 0 {
+		if used, err := c.startScan(col, plan); used || err != nil {
+			if err != nil {
+				return nil, err
+			}
+			return c.readScan()
+		}
+	}
+
 	// A compound order has no matching primary-key cursor order. Keep
 	// only the requested page window during a live scan.
 	if len(plan.OrderKeys) > 0 && !planHasPredicates(plan) && liveRelationalScan(ctx, plan) {

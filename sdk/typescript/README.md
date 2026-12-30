@@ -1,6 +1,6 @@
 # LibraVDB TypeScript SDK
 
-The Node.js SDK uses Koffi to call the LibraVDB C ABI synchronously. It covers the database, collection, SQL session and batch operations exported by `sdk/cgo`. The native library and TypeScript bindings must come from the same release.
+The Node.js SDK uses Koffi to call the LibraVDB C ABI. Cursor fetches are asynchronous. Other calls are synchronous. It covers the database, collection, SQL session and batch operations exported by `sdk/cgo`. The native library and TypeScript bindings must come from the same release.
 
 ## Build and test from source
 
@@ -13,6 +13,8 @@ npm run bench
 ```
 
 `npm test` builds the host library in `ext/`, compiles TypeScript and runs the native integration tests against temporary databases. To build without testing, run `npm run build:native` followed by `npm run build`. A local `npm pack` includes the binaries currently in `ext/`.
+
+Use [SQL cursors](../../docs/queries/cursors.md#typescript) to read batches with `for await` and cancel with `AbortSignal`.
 
 ## SQL and transactions
 

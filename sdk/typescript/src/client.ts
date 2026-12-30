@@ -1,5 +1,5 @@
 import { _lib, _from_c_string } from './core';
-import { PreparedStatement, SQLSession, SQLResult, QueryParams, cString, sqlResponse } from './session';
+import { SQLCursor, PreparedStatement, SQLSession, SQLResult, QueryParams, cString, sqlResponse } from './session';
 import { Filter } from './filters';
 
 function version(value: number | bigint): number | bigint {
@@ -354,6 +354,15 @@ export class LibraVDB {
 
     queryWithParams(sql: string, params: QueryParams): SQLResult {
         return sqlResponse(_lib.DatabaseQueryWithParams(this.handle, cString(sql), JSON.stringify(params)), 'QueryWithParams');
+    }
+
+    cursor(sql: string, params: QueryParams = {}, batchSize = 256, signal?: AbortSignal): SQLCursor {
+        signal?.throwIfAborted();
+        if (!Number.isInteger(batchSize) || batchSize < 1 || batchSize > 65536)
+            throw new RangeError('Cursor batch size must be between 1 and 65536');
+        const { cursor_id } = sqlResponse<{ cursor_id: number }>(
+            _lib.DatabaseOpenCursor(this.handle, cString(sql), JSON.stringify(params), batchSize), 'Open cursor');
+        return new SQLCursor(cursor_id, signal);
     }
 
     prepare(sql: string): PreparedStatement {

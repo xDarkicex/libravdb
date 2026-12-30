@@ -64,6 +64,47 @@ def _edge_property(value):
     return value
 
 
+class SQLCursor:
+    """Iterator of SQL result batches. Use a with block for early exit."""
+
+    def __init__(self, cursor_id: int):
+        self._id = cursor_id
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if not self._id:
+            raise StopIteration
+        try:
+            text = _from_c_string(_lib.DatabaseCursorNext(self._id))
+            page = json.loads(text)
+            if "error" in page:
+                _raise_query_error(text, "CursorNext")
+            if page["results"]:
+                return page
+        except BaseException:
+            self.close()
+            raise
+        self.close()
+        raise StopIteration
+
+    def cancel(self):
+        if self._id:
+            _lib.DatabaseCancelCursor(self._id)
+
+    def close(self):
+        if self._id:
+            _lib.DatabaseCloseCursor(self._id)
+            self._id = 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
+
+
 class SQLSession:
     """Connection-local SQL session, including epoch transactions."""
 
@@ -534,6 +575,20 @@ class LibraVDB:
             return {}
         _raise_query_error(res_json, "QueryWithParams")
         return json.loads(res_json)
+
+    def cursor(self, sql: str, params: Optional[Dict[str, Any]] = None,
+               batch_size: int = 256) -> SQLCursor:
+        if not hasattr(_lib, "DatabaseOpenCursor"):
+            raise RuntimeError("Native library lacks cursor support")
+        if type(batch_size) is not int or not 1 <= batch_size <= 65536:
+            raise ValueError("Cursor batch size must be between 1 and 65536")
+        if "\x00" in sql:
+            raise ValueError("Invalid SQL string")
+        text = _from_c_string(_lib.DatabaseOpenCursor(
+            self._handle, _to_c_string(sql),
+            _to_c_string(json.dumps(params or {}, allow_nan=False)), batch_size))
+        _raise_query_error(text, "OpenCursor")
+        return SQLCursor(json.loads(text)["cursor_id"])
 
     def open_session(self) -> SQLSession:
         res_ptr = _lib.DatabaseOpenSQLSession(self._handle)

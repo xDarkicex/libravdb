@@ -143,3 +143,62 @@ export class PreparedStatement {
         this.closed = true;
     }
 }
+
+/** Pull one SQL batch at a time. Breaking a for-await loop closes the handle. */
+export class SQLCursor implements AsyncIterable<SQLResult> {
+    private closed = false;
+    private fetching = false;
+    private readonly abort = () => this.cancel();
+
+    /** @internal Use LibraVDB.cursor(). */
+    constructor(private readonly id: number, private readonly signal?: AbortSignal) {
+        signal?.addEventListener('abort', this.abort, { once: true });
+    }
+
+    async fetch(): Promise<SQLResult | null> {
+        if (this.closed) return null;
+        if (this.fetching) throw new Error('Cursor fetch already in progress');
+        this.fetching = true;
+        try {
+            this.signal?.throwIfAborted();
+            const ptr = await new Promise<unknown>((resolve, reject) => {
+                _lib.DatabaseCursorNext.async(this.id, (err: Error | null, value: unknown) =>
+                    err ? reject(err) : resolve(value));
+            });
+            const page = sqlResponse<SQLResult>(ptr, 'Cursor fetch');
+            this.signal?.throwIfAborted();
+            if (page.results?.length) return page;
+            this.close();
+            return null;
+        } catch (err) {
+            this.close();
+            this.signal?.throwIfAborted();
+            throw err;
+        } finally {
+            this.fetching = false;
+        }
+    }
+
+    async *[Symbol.asyncIterator](): AsyncGenerator<SQLResult> {
+        try {
+            for (;;) {
+                const page = await this.fetch();
+                if (!page) return;
+                yield page;
+            }
+        } finally {
+            this.close();
+        }
+    }
+
+    cancel(): void {
+        if (!this.closed) _lib.DatabaseCancelCursor(this.id);
+    }
+
+    close(): void {
+        if (this.closed) return;
+        this.closed = true;
+        this.signal?.removeEventListener('abort', this.abort);
+        _lib.DatabaseCloseCursor(this.id);
+    }
+}

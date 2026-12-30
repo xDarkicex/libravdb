@@ -2,6 +2,13 @@
 
 All releases follow [Go module versioning](https://go.dev/doc/modules/version-numbers). The Go module path is `github.com/xDarkicex/libravdb` (major version 1). Human release numbers are mapped to Go module versions below.
 
+## 1.6.77 - 2026-12-30
+
+### Streaming SDK cursors and cancellation
+
+- Fetch a single SELECT in batches with Go `QueryCursor`, Python `db.cursor` or TypeScript `db.cursor`. Eligible live scans resume by ordinal and release storage locks between batches. Sorts and other blocking queries buffer the native result once.
+- Cancel reads with Go contexts, cursor cancellation or a TypeScript `AbortSignal`. The C ABI now exposes open, fetch, cancel and close operations and drains outstanding readers when closing their database.
+
 ## 1.6.76 - 2026-12-30
 
 ### Optional indexed hybrid retrieval
