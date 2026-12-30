@@ -44,9 +44,9 @@ func parseExpressionIndex(src []byte, doc *parser.QueryDoc) (Options, bool, erro
 		return o, false, nil
 	}
 	invalid := func() (Options, bool, error) {
-		return Options{}, true, fmt.Errorf("expected a non-unique index on LOWER(column), UPPER(column) or TRIM(column)")
+		return Options{}, true, fmt.Errorf("expected a non-unique index on LOWER(column), UPPER(column) TRIM(column) or TRIGRAM(column)")
 	}
-	if unique || (!word(fn, "lower") && !word(fn, "upper") && !word(fn, "trim")) {
+	if unique || (!word(fn, "lower") && !word(fn, "upper") && !word(fn, "trim") && !word(fn, "trigram")) {
 		return invalid()
 	}
 	col := next()

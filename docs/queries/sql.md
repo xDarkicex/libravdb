@@ -303,6 +303,29 @@ including an AND filter. The complete predicate is checked before pagination.
 The declaration survives reopen and the first lookup builds in-memory keys.
 Drop the index before dropping its column.
 
+### Trigram and fuzzy search
+
+```sql
+CREATE INDEX symbol_grams ON symbols (TRIGRAM(name));
+SELECT id, name, TRIGRAM_SIMILARITY(name, $q) AS score
+FROM symbols WHERE TRIGRAM_SIMILARITY(name, $q) >= 0.3
+ORDER BY score DESC, id LIMIT 20;
+```
+
+The score is the number of shared distinct trigrams divided by the number
+in either string. Text is lowercased and padded with two leading spaces
+and one trailing space. Punctuation and internal spaces count. An empty
+input scores zero. A positive threshold (`>` or `>=`) can use the index
+on live reads. Dense postings and zero thresholds use scans. The first
+probe after reopen or writes rebuilds the in-memory postings.
+
+`FUZZY_MATCH(name, $q, 0.3)` checks the same score inclusively. The
+threshold defaults to 0.3 and must be in [0, 1]. For edit counts use
+`LEVENSHTEIN(name, $q) <= 2`. It counts case-sensitive Unicode character
+insertions, deletions and substitutions and rejects more than 16 million
+comparison cells after trimming common ends. Both predicates scan.
+All three functions propagate NULL.
+
 ## Data manipulation language
 
 ### INSERT

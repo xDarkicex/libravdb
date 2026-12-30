@@ -155,9 +155,24 @@ func (r *sqlIndexRead) postings(p sqlIndexProbe) (*sqlPostings, error) {
 		if used {
 			return &sqlPostings{lists: lists}, nil
 		}
-		x = &sqlPostings{lists: make(map[string][]uint32), reverse: make(map[uint32]string, r.view.Len())}
+		x = &sqlPostings{lists: make(map[string][]uint32)}
+		col, grams := trigramColumn(p.field)
+		if !grams {
+			x.reverse = make(map[uint32]string, r.view.Len())
+		}
 		err = r.view.EachMetadata(r.ctx, func(ord uint32, m map[string]any) {
 			r.buildRows++
+			if grams {
+				v, found := recordMetadataValue(m, col)
+				if text, valid := v.(string); valid {
+					for g := range trigrams(text) {
+						x.lists[g] = append(x.lists[g], ord)
+					}
+				} else if found && v != nil {
+					x.residual = append(x.residual, ord)
+				}
+				return
+			}
 			v, ok := secondaryValue(m, p.field)
 			if !ok || v == nil {
 				return
@@ -187,6 +202,11 @@ func (r *sqlIndexRead) postings(p sqlIndexProbe) (*sqlPostings, error) {
 
 func (c *sqlSecondaryCache) refresh(ord uint32, m map[string]any) {
 	for field, x := range c.fields {
+		// Trigram postings have multiple keys per ordinal. Rebuild on next use.
+		if _, ok := trigramColumn(field.name); ok {
+			delete(c.fields, field)
+			continue
+		}
 		v, exists := secondaryValue(m, field.name)
 		key, valid := optimizer.SecondaryKey(v, field.domain)
 		old, had := x.reverse[ord]
@@ -296,7 +316,7 @@ func (r *sqlIndexRead) probe(clause []sqlIndexProbe, i, budget int) ([]uint32, b
 		ords = append(ords, x.lists[key]...)
 	}
 	slices.Sort(ords)
-	return ords, true, nil
+	return slices.Compact(ords), true, nil
 }
 
 func intersectOrdinals(left, right []uint32) []uint32 {

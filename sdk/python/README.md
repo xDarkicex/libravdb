@@ -13,7 +13,7 @@ This SDK natively integrates with the LibraVDB Unified SQL Engine. You can execu
 ## Installation
 
 ```sh
-python -m pip install libravdb==1.6.70
+python -m pip install libravdb==1.6.71
 ```
 
 From the repository root, rebuild the native library and test the Python wrapper together.

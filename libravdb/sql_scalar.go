@@ -21,8 +21,11 @@ type scalarSpec struct {
 }
 
 var relationalFunctions = map[string]scalarSpec{
-	"random": {0, 0, catalog.TypeFloat},
-	"lower":  {1, 1, catalog.TypeString}, "upper": {1, 1, catalog.TypeString}, "trim": {1, 2, catalog.TypeString},
+	"trigram_similarity": {2, 2, catalog.TypeFloat},
+	"levenshtein":        {2, 2, catalog.TypeBigInt},
+	"fuzzy_match":        {2, 3, catalog.TypeBool},
+	"random":             {0, 0, catalog.TypeFloat},
+	"lower":              {1, 1, catalog.TypeString}, "upper": {1, 1, catalog.TypeString}, "trim": {1, 2, catalog.TypeString},
 	"length": {1, 1, catalog.TypeBigInt}, "substr": {2, 3, catalog.TypeString}, "substring": {2, 3, catalog.TypeString},
 	"replace": {3, 3, catalog.TypeString}, "coalesce": {1, math.MaxInt, 0}, "nullif": {2, 2, 0},
 	"abs": {1, 1, 0}, "round": {1, 2, catalog.TypeFloat}, "ceil": {1, 1, catalog.TypeFloat}, "floor": {1, 1, catalog.TypeFloat},
@@ -214,6 +217,8 @@ func applyScalar(name string, args []any) (any, error) {
 		return nil, fmt.Errorf("%s expects text", name)
 	}
 	switch name {
+	case "trigram_similarity", "levenshtein", "fuzzy_match":
+		return fuzzyScalar(name, text, args)
 	case "lower":
 		return strings.ToLower(text), nil
 	case "upper":

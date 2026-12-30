@@ -3960,6 +3960,26 @@ func sqlValueEqual(left, right interface{}) bool {
 	if left == nil || right == nil {
 		return false
 	}
+	// Compare floating scores numerically, without rounding them to six
+	// decimal places or treating a score of 1.0 as different from integer 1.
+	switch left.(type) {
+	case float32, float64:
+		switch right.(type) {
+		case float32, float64:
+			a, _ := toFloat(left)
+			b, _ := toFloat(right)
+			return a == b
+		case int, int64:
+			a, _ := toFloat(left)
+			b, _ := toInt64(right)
+			return a == float64(b) && int64(a) == b
+		}
+	case int, int64:
+		switch right.(type) {
+		case float32, float64:
+			return sqlValueEqual(right, left)
+		}
+	}
 	return recordMetaToString(left) == recordMetaToString(right)
 }
 

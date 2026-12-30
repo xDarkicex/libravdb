@@ -2,6 +2,13 @@
 
 All releases follow [Go module versioning](https://go.dev/doc/modules/version-numbers). The Go module path is `github.com/xDarkicex/libravdb` (major version 1). Human release numbers are mapped to Go module versions below.
 
+## 1.6.71 - 2026-12-30
+
+### Trigram and fuzzy search
+
+- Add TRIGRAM_SIMILARITY, FUZZY_MATCH and LEVENSHTEIN. Selective positive similarity thresholds use TRIGRAM(column) indexes with exact rechecks and a scan fallback.
+- Compare numeric SQL scores without six-decimal formatting. Cover misspellings, Unicode, NULL, duplicate candidates, updates, zero thresholds and integer comparisons.
+
 ## 1.6.70 - 2026-12-30
 
 ### Expression indexes
