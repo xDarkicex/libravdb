@@ -40,6 +40,11 @@ func (e *Executor) executeRRF(ctx context.Context, plan *optimizer.PhysicalPlan,
 	if plan.Limit == 0 {
 		return &SearchResults{Columns: plan.Projections}, nil
 	}
+	if snapshotLSN == 0 && len(plan.RRFComponents) == 2 {
+		if out, used, err := executeHybridRRF(ctx, col, plan); used {
+			return out, err
+		}
+	}
 	records, err := e.rrfRecords(ctx, col, plan, snapshotLSN)
 	if err != nil {
 		return nil, err
@@ -101,10 +106,7 @@ func (e *Executor) executeRRF(ctx context.Context, plan *optimizer.PhysicalPlan,
 	if len(candidates) == 0 {
 		return &SearchResults{Columns: plan.Projections}, nil
 	}
-	k := plan.RRFK
-	if k <= 0 || math.IsNaN(k) || math.IsInf(k, 0) {
-		k = defaultRRFK
-	}
+	k := rrfConstant(plan.RRFK)
 	for componentIndex, component := range plan.RRFComponents {
 		addRankSignal(candidates, componentIndex, component.Ascending, k, func(i int) string { return candidates[i].record.ID })
 	}
@@ -115,38 +117,49 @@ func (e *Executor) executeRRF(ctx context.Context, plan *optimizer.PhysicalPlan,
 	out := &SearchResults{Columns: plan.Projections, Results: make([]*SearchResult, 0, len(order))}
 	for _, i := range order {
 		candidate := &candidates[i]
-		metadata := make(map[string]interface{}, len(plan.Projections)+1)
-		if len(plan.Projections) == 0 {
-			metadata = cloneMetadata(candidate.metadata)
-			if metadata == nil {
-				metadata = make(map[string]interface{})
-			}
-		}
-		for _, ref := range plan.ProjectionRefs {
-			if value, ok := recordMetadataValue(candidate.metadata, ref.SourceName); ok {
-				metadata[ref.OutputName] = value
-			}
-		}
-		for _, column := range plan.Projections {
-			if strings.EqualFold(column, "id") {
-				metadata[column] = candidate.record.ID
-				continue
-			}
-			if strings.EqualFold(column, plan.RRFAlias) {
-				metadata[column] = candidate.score
-				continue
-			}
-			if value, ok := recordMetadataValue(candidate.metadata, column); ok {
-				metadata[column] = value
-			}
-		}
-		if plan.RRFAlias != "" {
-			metadata[plan.RRFAlias] = candidate.score
-		}
-		out.Results = append(out.Results, &SearchResult{ID: candidate.record.ID, Score: float32(candidate.score), Metadata: metadata})
+		out.Results = append(out.Results, projectRRF(plan, candidate.record.ID, candidate.score, candidate.metadata))
 	}
 	out.Total = len(out.Results)
 	return out, nil
+}
+
+func rrfConstant(k float64) float64 {
+	if k <= 0 || math.IsNaN(k) || math.IsInf(k, 0) {
+		return defaultRRFK
+	}
+	return k
+}
+
+func projectRRF(plan *optimizer.PhysicalPlan, id string, score float64, source map[string]any) *SearchResult {
+	metadata := make(map[string]interface{}, len(plan.Projections)+1)
+	if len(plan.Projections) == 0 {
+		metadata = cloneMetadata(source)
+		if metadata == nil {
+			metadata = make(map[string]interface{})
+		}
+	}
+	for _, ref := range plan.ProjectionRefs {
+		if value, ok := recordMetadataValue(source, ref.SourceName); ok {
+			metadata[ref.OutputName] = value
+		}
+	}
+	for _, column := range plan.Projections {
+		if strings.EqualFold(column, "id") {
+			metadata[column] = id
+			continue
+		}
+		if strings.EqualFold(column, plan.RRFAlias) {
+			metadata[column] = score
+			continue
+		}
+		if value, ok := recordMetadataValue(source, column); ok {
+			metadata[column] = value
+		}
+	}
+	if plan.RRFAlias != "" {
+		metadata[plan.RRFAlias] = score
+	}
+	return &SearchResult{ID: id, Score: float32(score), Metadata: metadata}
 }
 
 func rrfWindow(candidates []rrfCandidate, offset, limit int) []int {
@@ -312,7 +325,9 @@ func (e *Executor) rrfRecords(ctx context.Context, col *Collection, plan *optimi
 			}
 		}
 	}
-	if (!joined || snapshotLSN != 0) && len(predicates) == 0 {
+	// Unjoined ranks must also apply disjunctions and text predicates
+	// before assigning positions in any signal.
+	if !joined && !planHasPredicates(plan) && len(plan.FTSPredicates) == 0 || joined && snapshotLSN != 0 && len(predicates) == 0 {
 		return records, nil
 	}
 	filtered := make([]Record, 0, len(records))
@@ -326,9 +341,14 @@ func (e *Executor) rrfRecords(ctx context.Context, col *Collection, plan *optimi
 				continue
 			}
 		}
-		if recordMatchesPredicates(*rec, predicates) {
-			filtered = append(filtered, *rec)
+		if !joined {
+			if !planMatchesRecord(plan, *rec) || !recordMatchesFTSPredicates(*rec, plan.FTSPredicates) {
+				continue
+			}
+		} else if !recordMatchesPredicates(*rec, predicates) {
+			continue
 		}
+		filtered = append(filtered, *rec)
 	}
 	return filtered, nil
 }

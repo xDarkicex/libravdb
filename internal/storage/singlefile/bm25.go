@@ -100,12 +100,47 @@ type BM25Fields uint8
 const (
 	BM25ID BM25Fields = iota
 	BM25Metadata
-	BM25Full
+	BM25Vector
+	BM25Full = BM25Metadata | BM25Vector
 )
 
 type BM25Reader func(uint32, BM25Fields) BM25Row
 
-func (c *Collection) WithBM25(ctx context.Context, name string, visit func(*bm25.Index, BM25Reader) error) error {
+// BM25View borrows the rows corresponding to the posting lists.
+type BM25View struct {
+	col *persistedCollection
+}
+
+func (v BM25View) Len() int { return int(v.col.LiveCount) }
+
+func (v BM25View) Ordinals(yield func(uint32) bool) {
+	for ord, id := range v.col.ordinalToID {
+		if id != "" && !yield(uint32(ord)) {
+			return
+		}
+	}
+}
+
+func (v BM25View) Read(ord uint32, fields BM25Fields) BM25Row {
+	id := v.col.ordinalToID[ord]
+	row := BM25Row{ID: id, Ordinal: ord}
+	if fields != BM25ID {
+		r := v.col.Records[id]
+		row.Version = r.Version
+		if fields&BM25Metadata != 0 {
+			row.Metadata = r.readMetadata()
+		}
+		if fields&BM25Vector != 0 {
+			row.Vector = r.readVector()
+		}
+	}
+	return row
+}
+
+// WithBM25 holds a single read view across posting lookup, vector ranking
+// and winner projection. Both the reader and live ordinal iterator expire
+// when visit returns.
+func (c *Collection) WithBM25(ctx context.Context, name string, visit func(*bm25.Index, BM25View) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -120,18 +155,7 @@ func (c *Collection) WithBM25(ctx context.Context, name string, visit func(*bm25
 	}
 	for key, x := range col.textIndexes {
 		if strings.EqualFold(name, key) {
-			return visit(x, func(ord uint32, fields BM25Fields) BM25Row {
-				id := col.ordinalToID[ord]
-				row := BM25Row{ID: id, Ordinal: ord}
-				if fields >= BM25Metadata {
-					r := col.Records[id]
-					row.Version, row.Metadata = r.Version, r.readMetadata()
-					if fields == BM25Full {
-						row.Vector = r.readVector()
-					}
-				}
-				return row
-			})
+			return visit(x, BM25View{col: col})
 		}
 	}
 	return fmt.Errorf("BM25 index %q not found on %q", name, c.name)

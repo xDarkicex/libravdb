@@ -59,6 +59,40 @@ LIMIT 10;
 `GRAPH_CENTRALITY` may be included as a third ranking signal for graph-backed
 collections.
 
+### Exact BM25 and vector fusion
+
+Use a [persistent BM25 index](sql.md#persistent-bm25-search) to combine
+weighted text matches and a vector ranking on the same table.
+
+```sql
+CREATE INDEX words ON articles USING BM25 (title, body)
+    WITH (weights = '[5,1]', tokenizer = 'identifier');
+
+SELECT id, title,
+       RRF(VECTOR_DISTANCE(embedding, $v), BM25('words', $q)) AS score
+FROM articles
+WHERE kind = 'doc'
+ORDER BY score DESC
+LIMIT 10 OFFSET 0;
+```
+
+Bind `$v` to a query vector and `$q` to text such as `auth* OR login*`.
+The BM25 score uses whole-corpus statistics. SQL filters determine which
+rows enter each ranking. Each signal contributes `1 / (60 + rank)`, starting
+at rank one. A missing signal contributes zero. Ties use ascending row ID.
+
+For live single-table queries with BM25 and one vector signal, the engine
+reads both signals in the same storage view. It retains every eligible text
+match and at most `OFFSET + LIMIT` other candidates for a bounded page.
+It counts where the remaining vectors fall relative to the text matches
+so a row outside both individual top tens can still win. The engine scores
+all eligible vectors. This is an exact scan and can hold a read lock while
+ranking. Broad text matches and deep pages require more memory.
+
+Joins, historical queries, transaction overlays and additional signals use
+the general ranker. Run `go test ./libravdb -run '^$' -bench '^BenchmarkHybridRRF$' -benchmem`
+to compare sparse, broad, filtered and unmatched text queries.
+
 ## Ranking graph bindings
 
 Qualify the vector with its binding and give repeated column names distinct

@@ -62,7 +62,7 @@ func (e *Executor) executeBM25(ctx context.Context, col *Collection, plan *optim
 		if plan.Limit >= 0 && plan.Limit <= math.MaxInt-plan.Offset {
 			size = plan.Offset + plan.Limit
 		}
-		w := rankedWindow{asc: plan.OrderBy != "" && !plan.IsDesc}
+		w := rankedWindow{asc: plan.OrderBy != "" && !plan.IsDesc, hits: make([]rankedHit, 0, min(size, len(scores), 128))}
 		fields := singlefile.BM25ID
 		if planHasPredicates(plan) || len(plan.FTSPredicates) > 0 {
 			fields = singlefile.BM25Metadata
@@ -72,9 +72,11 @@ func (e *Executor) executeBM25(ctx context.Context, col *Collection, plan *optim
 				return err
 			}
 			item := read(ord, fields)
-			r := Record{ID: item.ID, Metadata: item.Metadata, Ordinal: item.Ordinal, Version: item.Version}
-			if !planMatchesRecord(plan, r) || !recordMatchesFTSPredicates(r, plan.FTSPredicates) {
-				continue
+			if fields == singlefile.BM25Metadata {
+				r := Record{ID: item.ID, Metadata: item.Metadata, Ordinal: item.Ordinal, Version: item.Version}
+				if !planMatchesRecord(plan, r) || !recordMatchesFTSPredicates(r, plan.FTSPredicates) {
+					continue
+				}
 			}
 			hit := rankedHit{item.ID, ord, score}
 			if w.Len() < size {
@@ -124,9 +126,9 @@ func withBM25(ctx context.Context, col *Collection, plan *optimizer.PhysicalPlan
 		if !ok {
 			return fmt.Errorf("BM25 requires single-file storage")
 		}
-		err := native.WithBM25(ctx, name, func(x *bm25.Index, read singlefile.BM25Reader) error {
+		err := native.WithBM25(ctx, name, func(x *bm25.Index, view singlefile.BM25View) error {
 			trackSQLIndexHit(ctx, 1)
-			return selectRows(x, read)
+			return selectRows(x, view.Read)
 		})
 		if err != nil {
 			return err

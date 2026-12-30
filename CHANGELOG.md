@@ -2,6 +2,15 @@
 
 All releases follow [Go module versioning](https://go.dev/doc/modules/version-numbers). The Go module path is `github.com/xDarkicex/libravdb` (major version 1). Human release numbers are mapped to Go module versions below.
 
+## 1.6.64 - 2026-12-30
+
+### Exact BM25 and vector retrieval
+
+- Optimize [reciprocal rank fusion](docs/queries/vector.md#exact-bm25-and-vector-fusion) for live single-table queries with BM25 and one vector signal. Rank both signals in one storage view, retain every eligible text match and reconstruct exact vector ranks from counts. Copy only the winning rows.
+- Apply disjunctions and full-text filters before ranking in the general single-table RRF path. Preserve the exhaustive path for joins, transaction overlays, historical reads and additional signals.
+- Add regression tests for exact scores, ties, pagination, updates, concurrent reads and a winner outside both individual top tens. Reduce standalone BM25 allocations and skip predicate evaluation on unfiltered searches.
+- Run `go test ./libravdb -run '^$' -bench '^BenchmarkHybridRRF$' -benchmem` to reproduce the 10,000-row, 128-dimensional benchmark. Across five top-ten workloads on an Apple M2, median latency fell 43–71% and allocated bytes per query fell 91–99.9% compared with v1.6.63.
+
 ## 1.6.63 - 2026-12-30
 
 ### Shared relational scalar evaluator

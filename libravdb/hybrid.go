@@ -1,0 +1,185 @@
+package libravdb
+
+import (
+	"cmp"
+	"context"
+	"slices"
+	"strings"
+
+	"github.com/xDarkicex/libravdb/internal/bm25"
+	"github.com/xDarkicex/libravdb/internal/optimizer"
+	"github.com/xDarkicex/libravdb/internal/storage/singlefile"
+)
+
+// ahead is a count of vector-only rows in the gap before this lexical
+// hit, or the number of lexical hits preceding a vector-only row.
+type hybridHit struct {
+	rankedHit
+	vector float32
+	valid  bool
+	ahead  int
+}
+
+func byRelevance(a, b rankedHit) int {
+	if c := cmp.Compare(b.score, a.score); c != 0 {
+		return c
+	}
+	return strings.Compare(a.id, b.id)
+}
+
+func byVector(a, b hybridHit) int {
+	if a.valid != b.valid {
+		if a.valid {
+			return -1
+		}
+		return 1
+	}
+	if c := cmp.Compare(a.vector, b.vector); c != 0 {
+		return c
+	}
+	return strings.Compare(a.id, b.id)
+}
+
+// Live, single-table queries can borrow both signals from one storage view.
+// Joins, snapshots and overlays retain the general candidate-set evaluator.
+func executeHybridRRF(ctx context.Context, col *Collection, plan *optimizer.PhysicalPlan) (*SearchResults, bool, error) {
+	vector, text := plan.RRFComponents[0], plan.RRFComponents[1]
+	if vector.Kind == optimizer.RRFComponentBM25 {
+		vector, text = text, vector
+	}
+	if vector.Kind != optimizer.RRFComponentVectorDistance || text.Kind != optimizer.RRFComponentBM25 ||
+		len(plan.Joins)+len(plan.GraphJoins) != 0 || plan.SnapshotLSN != 0 || epochFromContext(ctx) != nil || transactionFromContext(ctx) != nil {
+		return nil, false, nil
+	}
+	native, ok := col.storage.(*singlefile.Collection)
+	if !ok {
+		return nil, false, nil
+	}
+	out := &SearchResults{Columns: plan.Projections}
+	err := native.WithBM25(ctx, text.TextColumn, func(x *bm25.Index, view singlefile.BM25View) error {
+		scores, err := x.Scores(ctx, text.TextQuery)
+		if err != nil {
+			return err
+		}
+		trackSQLIndexHit(ctx, 1)
+		offset := max(plan.Offset, 0)
+		if offset >= view.Len() {
+			return nil
+		}
+		window := view.Len()
+		if plan.Limit >= 0 && plan.Limit < window-offset {
+			window = offset + plan.Limit
+		}
+		trackSQLRowsExamined(ctx, view.Len())
+		fields := singlefile.BM25Vector
+		if planHasPredicates(plan) || len(plan.FTSPredicates) > 0 {
+			fields = singlefile.BM25Full
+		}
+		projection := optimizer.VectorFuncProjection{IsDistance: vector.Ascending, QueryVector: vector.Vector}
+		candidate := func(ord uint32) (hybridHit, bool) {
+			row := view.Read(ord, fields)
+			if fields == singlefile.BM25Full {
+				r := Record{ID: row.ID, Ordinal: ord, Metadata: row.Metadata, Vector: row.Vector, Version: row.Version}
+				if !planMatchesRecord(plan, r) || !recordMatchesFTSPredicates(r, plan.FTSPredicates) {
+					return hybridHit{}, false
+				}
+			}
+			hit := hybridHit{rankedHit: rankedHit{id: row.ID, ord: ord}}
+			if len(row.Vector) > 0 && len(row.Vector) == len(vector.Vector) {
+				hit.valid = true
+				hit.vector = computeVectorScore(col, projection, row.Vector)
+				if !vector.Ascending {
+					hit.vector = -hit.vector
+				}
+			}
+			return hit, true
+		}
+		page, err := hybridWindow(ctx, view, scores, candidate, rrfConstant(plan.RRFK), offset, window)
+		if err != nil {
+			return err
+		}
+		out.Results = make([]*SearchResult, 0, len(page))
+		for _, h := range page {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			row := view.Read(h.ord, singlefile.BM25Metadata)
+			out.Results = append(out.Results, projectRRF(plan, h.id, h.score, cloneMetadata(row.Metadata)))
+		}
+		out.Total = len(page)
+		return nil
+	})
+	return out, true, err
+}
+
+// hybridWindow ranks every lexical match and retains the best window
+// non-matches. The live view caps window before any allocations.
+func hybridWindow(ctx context.Context, view singlefile.BM25View, scores map[uint32]float64, candidate func(uint32) (hybridHit, bool), k float64, offset, window int) ([]rankedHit, error) {
+	lexical := make([]hybridHit, 0, len(scores))
+	for ord, score := range scores {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if h, ok := candidate(ord); ok {
+			h.score = score
+			lexical = append(lexical, h)
+		}
+	}
+
+	slices.SortFunc(lexical, func(a, b hybridHit) int { return byRelevance(a.rankedHit, b.rankedHit) })
+	for i := range lexical {
+		lexical[i].score = 1 / (k + float64(i+1))
+	}
+	slices.SortFunc(lexical, byVector)
+
+	// A vector-only row below the page window has at least window
+	// better vector-only rows. It cannot win, but still affects the
+	// exact vector rank of every lexical hit below its insertion point.
+	others := bestK[hybridHit]{k: window, items: make([]hybridHit, 0, min(window, view.Len()-len(scores), 1024)), compare: byVector}
+	if len(scores) < view.Len() {
+		for ord := range view.Ordinals {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if _, exists := scores[ord]; exists {
+				continue
+			}
+			h, ok := candidate(ord)
+			if !ok {
+				continue
+			}
+			if h.valid {
+				pos, _ := slices.BinarySearchFunc(lexical, h, byVector)
+				h.ahead = pos
+				if pos < len(lexical) {
+					lexical[pos].ahead++
+				}
+			}
+			others.offer(h)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if offset >= len(others.items)+len(lexical) {
+		return nil, nil
+	}
+	winners := bestK[rankedHit]{k: window, items: make([]rankedHit, 0, min(window, len(others.items)+len(lexical))), compare: byRelevance}
+	for i, h := range others.sorted() {
+		if h.valid {
+			h.score = 1 / (k + float64(i+1+h.ahead))
+		}
+		winners.offer(h.rankedHit)
+	}
+	// The prefix sum reconstructs ranks in the full merged vector list,
+	// including rows discarded by the bounded heap.
+	ahead := 0
+	for i, h := range lexical {
+		ahead += h.ahead
+		if h.valid {
+			h.score += 1 / (k + float64(i+1+ahead))
+		}
+		winners.offer(h.rankedHit)
+	}
+	return winners.sorted()[offset:], nil
+}
