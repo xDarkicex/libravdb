@@ -540,7 +540,7 @@ The relational predicate surface includes:
 | Ranges | Inclusive `BETWEEN` and `NOT BETWEEN` forms used by the SQL executor |
 | Null tests | `IS NULL`, `IS NOT NULL` |
 | Text matching | `LIKE`, `ILIKE` |
-| Expressions | Arithmetic, concatenation `||`, bit shifts `<<` and `>>`, casts, `CASE`, `NULLIF`, `NOW()` |
+| Expressions | Arithmetic, concatenation `||`, bit shifts `<<` and `>>`, casts, `CASE`, `COALESCE`, `NULLIF`, `NOW()` |
 
 ```sql
 SELECT id
@@ -551,6 +551,47 @@ WHERE category IN ('graph', 'vector')
   AND payload IS NOT NULL
 ORDER BY id;
 ```
+
+Use scalar expressions in projections, filters, join conditions, grouping
+filters (`HAVING`), and sort keys. Sort keys can use columns omitted from the
+result. Supply `$query` as a bound text parameter.
+
+```sql
+SELECT id, name, COALESCE(docstring, '') AS description
+FROM nodes
+WHERE LOWER(name) = LOWER($query)
+ORDER BY LENGTH(name), id
+LIMIT 20;
+```
+
+| Function | Behavior |
+| --- | --- |
+| `LOWER(text)`, `UPPER(text)` | Unicode case conversion |
+| `LENGTH(text)` | Number of Unicode code points |
+| `TRIM(text [, characters])` | Remove spaces or any of the supplied characters from both ends |
+| `SUBSTR(text, start [, count])`, `SUBSTRING(...)` | One-based character positions, with a nonnegative count |
+| `REPLACE(text, old, new)` | Replace all occurrences of a nonempty string |
+| `ABS(n)`, `FLOOR(n)`, `CEIL(n)` | Absolute value and rounding down or up |
+| `ROUND(n [, digits])` | Round to decimal places, with ties away from zero |
+| `COALESCE(a, ...)`, `NULLIF(a, b)` | First non-null argument, or null when two arguments compare equal, respectively |
+
+`CASE` and `COALESCE` skip unused branches. Text and numeric functions
+propagate SQL `NULL`. Only a true predicate selects a row. For example,
+`NOT (LOWER(name) = 'login')` excludes rows where `name` is null.
+
+```sql
+UPDATE nodes
+SET name = TRIM(name), docstring = COALESCE(docstring, '')
+WHERE id = $id AND LOWER(kind) = 'class';
+
+DELETE FROM nodes
+WHERE id = $id AND LOWER(kind) = 'obsolete';
+```
+
+Each assignment reads the original row. The engine evaluates all matching
+rows and assignments before staging changes. An exact `id` equality can
+restrict a live single-table lookup. Filtering by `LOWER(name)` alone
+scans the input, so use an ID condition when one is available.
 
 The same predicates and pagination clauses accept typed parameters:
 
@@ -1631,7 +1672,9 @@ The supported scalar function families include:
 
 | Family | Functions |
 | --- | --- |
-| Time and null handling | `NOW`, `NULLIF` |
+| Time and null handling | `NOW`, `NULLIF`, `COALESCE` |
+| Text | `LOWER`, `UPPER`, `LENGTH`, `TRIM`, `SUBSTR`, `SUBSTRING`, `REPLACE` |
+| Numeric | `ABS`, `ROUND`, `FLOOR`, `CEIL` |
 | Vector | `VECTOR_DISTANCE`, `SIMILARITY`, `VECTOR_AVG` |
 | Graph | `GRAPH_CENTRALITY` |
 | Full text | `BM25`, `to_tsvector`, `to_tsquery`, `plainto_tsquery`, `phraseto_tsquery`, `websearch_to_tsquery`, `ts_rank`, `FTS_RANK` |

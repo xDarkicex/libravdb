@@ -2,6 +2,15 @@
 
 All releases follow [Go module versioning](https://go.dev/doc/modules/version-numbers). The Go module path is `github.com/xDarkicex/libravdb` (major version 1). Human release numbers are mapped to Go module versions below.
 
+## 1.6.63 - 2026-12-30
+
+### Shared relational scalar evaluator
+
+- Use [scalar expressions](docs/queries/sql.md#predicates-and-scalar-expressions) in projections, filters, join conditions, `HAVING`, sort keys, update assignments and delete predicates. Combine `CASE`, arithmetic, `COALESCE` and `NULLIF` with Unicode text functions and `ABS`, `ROUND`, `FLOOR` and `CEIL`.
+- Evaluate eligible constant calls such as `LOWER($query)` once per statement. Recheck the full predicate after an exact ID lookup. Support multiple sort keys and expressions on columns omitted from the result.
+- Check assignments against the original rows before staging writes. Cover NULL logic, rollback, historical reads, bound parameters, PostgreSQL result types and TypeScript execution with regression tests.
+- Run `go test ./libravdb -run '^$' -bench '^BenchmarkRelationalScalar' -benchmem` to measure point queries, scans, projections, ordering and updates that match no rows.
+
 ## 1.6.62 - 2026-12-30
 
 ### Persistent BM25 search

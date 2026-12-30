@@ -80,10 +80,10 @@ test('transaction callback commits only on synchronous success and preserves str
     }), /synchronous/);
     assert.throws(() => db.transaction(s => {
         s.upsertRows('docs', [{ id: 'd', name: 'discard' }]);
-        s.query("DELETE FROM docs WHERE id='a' AND lower(name)=$needle", { needle: 'missing' });
+        s.query("DELETE FROM docs WHERE id='a' AND unsupported_scalar(name)=$needle", { needle: 'missing' });
     }), (e: unknown) => e instanceof SQLError && e.code === 'sql.unsupported_feature' && e.sqlState === '0A000');
     assert.throws(() => db.query('SELECT * FROM docs\0 ignored'), /NUL/);
-    assert.throws(() => db.queryWithParams("SELECT * FROM docs WHERE lower(name)=$name", {name:'ok'}), SQLError);
+    assert.equal(db.queryWithParams("SELECT upper(name) AS label FROM docs WHERE lower(name)=lower($name)", {name:'OK'}).results?.[0].metadata?.label, 'OK');
     assert.equal(db.query('SELECT * FROM docs').total, 1);
 });
 

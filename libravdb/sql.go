@@ -314,13 +314,9 @@ func (db *Database) queryWithBoundParamsAndConfigInternal(ctx context.Context, s
 	if len(doc.SubqueryExprs) > 0 && len(doc.SelectStmts) > 0 {
 		return db.executeSubquerySelect(ctx, src, doc, boundParams, legacyParams)
 	}
-	// JSON predicates in UPDATE WHERE clauses need the same row-aware
-	// evaluator used by JSON SELECTs. The physical UPDATE plan still owns the
-	// assignment lowering and transaction, but row selection must evaluate the
-	// expression against the decoded document rather than discard it as an
-	// unsupported catalog-column predicate.
-	if len(doc.UpdateStmts) > 0 && updateHasVirtualJSONPredicate(src, doc) {
-		return db.executeVirtualJSONUpdate(ctx, src, doc, boundParams, legacyParams)
+	// Evaluate complete expression predicates before entering the write phase.
+	if len(doc.UpdateStmts)+len(doc.DeleteStmts) == 1 && (usesRelationalScalars(src, doc) || len(doc.CaseExprs) > 0 || updateHasVirtualJSONPredicate(src, doc)) {
+		return db.executeVirtualMutation(ctx, src, doc, boundParams, legacyParams)
 	}
 
 	// Empty statement list is a valid no-op.
@@ -490,72 +486,115 @@ func updateHasVirtualJSONPredicate(src []byte, doc *parser.QueryDoc) bool {
 	return false
 }
 
-// executeVirtualJSONUpdate resolves the target rows with the query-local
-// expression evaluator, then delegates all assignments and writes to the
-// normal Executor transaction path. No update is staged until every matching
-// row has been selected and the assignment expressions can be evaluated.
-func (db *Database) executeVirtualJSONUpdate(ctx context.Context, src []byte, doc *parser.QueryDoc, boundParams *optimizer.ParameterSet, legacyParams QueryParams) (*SearchResults, error) {
-	db.mu.RLock()
-	cat := db.catalog
-	db.mu.RUnlock()
-	if cat == nil {
-		return nil, fmt.Errorf("catalog not initialized")
-	}
-	binder := catalog.NewBinder(cat, src)
-	if err := binder.Bind(doc); err != nil {
+// executeVirtualMutation reuses the physical mutation planner for targets
+// and RETURNING. Scalar expressions are evaluated against the original row.
+func (db *Database) executeVirtualMutation(ctx context.Context, src []byte, doc *parser.QueryDoc, boundParams *optimizer.ParameterSet, legacyParams QueryParams) (*SearchResults, error) {
+	cat := db.Catalog()
+	if err := catalog.NewBinder(cat, src).Bind(doc); err != nil {
 		return nil, fmt.Errorf("bind error: %w", err)
 	}
-	// This path resolves rows below using the complete virtual predicate.
-	// Only lower assignments and RETURNING through the scalar planner.
-	where := doc.UpdateStmts[0].WhereExpr
-	doc.UpdateStmts[0].WhereExpr = parser.NodeRef{}
+	ctx, runtime := withSQLJSONRuntime(ctx)
+	defer runtime.Free()
+	ctx, err := prepareScalars(ctx, src, doc, boundParams, true)
+	if err != nil {
+		return nil, err
+	}
+	var where parser.NodeRef
+	var assignments []parser.NodeRef
+	scalarSet := false
+	update := len(doc.UpdateStmts) == 1
+	if update {
+		stmt := &doc.UpdateStmts[0]
+		where, assignments = stmt.WhereExpr, stmt.SetValues
+		stmt.WhereExpr = parser.NodeRef{}
+		for _, v := range assignments {
+			switch v.Kind {
+			case parser.NodeKindFunctionExpr, parser.NodeKindBinaryExpr, parser.NodeKindCaseExpr, parser.NodeKindUnaryExpr:
+				if !nodeHasJSON(src, doc, v) || usesRelationalScalars(src, doc) {
+					scalarSet = true
+				}
+			}
+		}
+		if scalarSet {
+			stmt.SetValues = nil
+		}
+	} else {
+		where = doc.DeleteStmts[0].WhereExpr
+		doc.DeleteStmts[0].WhereExpr = parser.NodeRef{}
+	}
+	if where.Kind == parser.NodeKindUnknown {
+		return nil, fmt.Errorf("mutation requires a WHERE clause")
+	}
 	opt := optimizer.NewOptimizer(cat)
-	var (
-		plan *optimizer.PhysicalPlan
-		err  error
-	)
+	var plan *optimizer.PhysicalPlan
 	if boundParams != nil {
 		plan, err = opt.OptimizeWithBoundParams(doc, src, boundParams)
 	} else {
 		plan, err = opt.OptimizeWithParams(doc, src, legacyParams)
 	}
-	doc.UpdateStmts[0].WhereExpr = where
+	if update {
+		doc.UpdateStmts[0].WhereExpr = where
+		doc.UpdateStmts[0].SetValues = assignments
+	} else {
+		doc.DeleteStmts[0].WhereExpr = where
+	}
 	if err != nil {
 		return nil, fmt.Errorf("optimize error: %w", err)
 	}
-	if plan == nil || plan.Kind != optimizer.QueryKindUpdate || len(doc.UpdateStmts) == 0 {
-		return nil, fmt.Errorf("UPDATE JSON predicate did not produce an UPDATE plan")
+	if plan == nil || update && plan.Kind != optimizer.QueryKindUpdate || !update && plan.Kind != optimizer.QueryKindDelete || plan.GraphEdgeDelete || isSystemTableName(plan.CollectionName) {
+		return nil, fmt.Errorf("unsupported scalar mutation target")
 	}
 	col, err := db.GetCollection(plan.CollectionName)
 	if err != nil {
 		return nil, err
 	}
-	records, err := recordsVisibleInContext(ctx, col)
+	records, used, err := scalarPoint(ctx, col, doc, src, where, boundParams)
+	if !used {
+		records, err = recordsVisibleInContext(ctx, col)
+	}
 	if err != nil {
 		return nil, err
 	}
-	stmt := &doc.UpdateStmts[0]
-	rows := &SearchResults{Results: make([]*SearchResult, 0, len(records))}
-	for _, record := range records {
-		values := cloneMetadata(record.Metadata)
-		if values == nil {
-			values = make(map[string]interface{})
+	e := newExecutor(db)
+	rows := &SearchResults{}
+	input := func(id string, meta map[string]any) virtualSQLRow {
+		return virtualSQLRow{ID: id, Scopes: []virtualSQLScope{{Alias: plan.CollectionName, Values: meta}, {Alias: plan.CollectionName, Values: map[string]any{"id": id}}}}
+	}
+	for _, r := range records {
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-		values["id"] = record.ID
-		matched, evalErr := db.evalVirtualExpr(ctx, src, doc, stmt.WhereExpr,
-			virtualSQLRow{ID: record.ID, Values: values}, boundParams, legacyParams)
-		if evalErr != nil {
-			return nil, fmt.Errorf("UPDATE WHERE row %q: %w", record.ID, evalErr)
+		matched, err := db.evalVirtualExpr(ctx, src, doc, where, input(r.ID, r.Metadata), boundParams, legacyParams)
+		if err != nil {
+			return nil, fmt.Errorf("WHERE row %q: %w", r.ID, err)
 		}
-		if !matched {
-			continue
+		if matched {
+			rows.Results = append(rows.Results, &SearchResult{ID: r.ID, Metadata: r.Metadata, Vector: r.Vector})
 		}
-		rows.Results = append(rows.Results, &SearchResult{
-			ID: record.ID, Vector: cloneVector(record.Vector), Metadata: cloneMetadata(record.Metadata),
-		})
 	}
 	rows.Total = len(rows.Results)
-	return newExecutor(db).executeUpdateRows(ctx, plan, rows)
+	if !update {
+		return e.executeDeleteRows(ctx, plan, rows)
+	}
+	evaluate := e.evaluateUpdateMetadata
+	if scalarSet {
+		if len(plan.SetColumns) != len(assignments) {
+			return nil, fmt.Errorf("invalid UPDATE assignments")
+		}
+		evaluate = func(plan *optimizer.PhysicalPlan, r *SearchResult) (map[string]any, error) {
+			meta := make(map[string]any, len(assignments))
+			row := input(r.ID, r.Metadata)
+			for i, expr := range assignments {
+				value, _, err := db.virtualExprValue(ctx, src, doc, expr, row, boundParams, legacyParams)
+				if err != nil {
+					return nil, err
+				}
+				meta[plan.SetColumns[i]] = materializeSQLJSONValue(value)
+			}
+			return meta, nil
+		}
+	}
+	return e.executeUpdateRows(ctx, plan, rows, evaluate)
 }
 
 // executeComputeLeiden runs the full COMPUTE LEIDEN pipeline:

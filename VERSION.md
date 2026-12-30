@@ -1,7 +1,7 @@
-# LibraVDB 1.6.62
+# LibraVDB 1.6.63
 
-The Go module tag is `v1.6.62`. The TypeScript and Python SDKs use version `1.6.62` and the same native engine.
+The Go module tag is `v1.6.63`. The TypeScript and Python SDKs use version `1.6.63` and the same native engine.
 
-[Persistent BM25 search](docs/queries/sql.md#persistent-bm25-search) supports weighted text columns, code identifiers and vector rank fusion. Existing files need no migration. Upgrade all writers and rebuild native SDK libraries before creating BM25 indexes.
+[Relational scalar expressions](docs/queries/sql.md#predicates-and-scalar-expressions) now support text and numeric functions, nested calls, and null handling in reads and writes. Rebuild native SDK libraries when upgrading from source. Existing database files need no migration.
 
 See the [changelog](CHANGELOG.md) and [Python installation instructions](sdk/python/README.md).

@@ -13,19 +13,19 @@ func TestSQLRejectIncompletePredicates(t *testing.T) {
 	exec(t, db, "INSERT INTO nodes (id,name,kind) VALUES ('a','AuthService','x'),('b','Login','y')")
 	ctx := context.Background()
 	for _, sql := range []string{
-		"SELECT id FROM nodes WHERE lower(name) = 'login'",
-		"SELECT id FROM nodes WHERE kind='x' OR lower(name) = 'login'",
+		"SELECT id FROM nodes WHERE unsupported_scalar(name) = 'login'",
+		"SELECT id FROM nodes WHERE kind='x' OR unsupported_scalar(name) = 'login'",
 		"SELECT id FROM nodes WHERE json_extract(name, '$.x') = 'none'",
-		"SELECT a.id FROM nodes a JOIN nodes b ON a.id=b.id AND lower(b.name)='login'",
-		"SELECT id FROM nodes ORDER BY length(name)",
-		"SELECT id FROM nodes ORDER BY kind, length(name)",
+		"SELECT a.id FROM nodes a JOIN nodes b ON a.id=b.id AND unsupported_scalar(b.name)='login'",
+		"SELECT id FROM nodes ORDER BY unsupported_scalar(name)",
+		"SELECT id FROM nodes ORDER BY kind, unsupported_scalar(name)",
 		"SELECT id FROM nodes ORDER BY random() LIMIT 1",
-		"UPDATE nodes SET name='changed' WHERE kind='x' AND lower(name)='login'",
-		"DELETE FROM nodes WHERE kind='x' AND lower(name)=$needle",
-		"DELETE FROM nodes WHERE kind='x' AND name=lower('LOGIN')",
-		"DELETE FROM nodes WHERE kind='x' AND lower(name) IN ('login')",
-		"DELETE FROM nodes WHERE kind='x' AND lower(name) BETWEEN 'a' AND 'b'",
-		"DELETE FROM nodes WHERE kind='x' AND (lower(name)='login' OR id='b')",
+		"UPDATE nodes SET name='changed' WHERE kind='x' AND unsupported_scalar(name)='login'",
+		"DELETE FROM nodes WHERE kind='x' AND unsupported_scalar(name)=$needle",
+		"DELETE FROM nodes WHERE kind='x' AND name=unsupported_scalar('LOGIN')",
+		"DELETE FROM nodes WHERE kind='x' AND unsupported_scalar(name) IN ('login')",
+		"DELETE FROM nodes WHERE kind='x' AND unsupported_scalar(name) BETWEEN 'a' AND 'b'",
+		"DELETE FROM nodes WHERE kind='x' AND (unsupported_scalar(name)='login' OR id='b')",
 		"DELETE FROM nodes WHERE kind='x' AND to_tsvector(name) @@ to_tsquery('login')",
 	} {
 		if _, err := db.QueryWithParams(ctx, sql, QueryParams{"needle": "missing"}); err == nil {

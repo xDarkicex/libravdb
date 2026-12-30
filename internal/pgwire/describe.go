@@ -493,8 +493,8 @@ func describeSelect(doc *parser.QueryDoc, src []byte, cat *catalog.Catalog, stmt
 			var oid uint32 = OIDText
 			if strings.EqualFold(functionName, "NOW") {
 				oid = OIDTimestamptz
-			} else if strings.EqualFold(functionName, "NULLIF") && fn.ArgsCount > 0 && fn.ArgsStart >= 0 && fn.ArgsStart < int32(len(doc.FunctionArgs)) {
-				oid = scalarExprOID(doc, src, cat, byOID, doc.FunctionArgs[fn.ArgsStart])
+			} else if scalar := scalarExprOID(doc, src, cat, byOID, proj.Expr); scalar != OIDText {
+				oid = scalar
 			} else if jsonOID := jsonFunctionOID(functionName); jsonOID != 0 {
 				oid = jsonOID
 			} else if strings.EqualFold(functionName, "array_agg") {
@@ -673,6 +673,18 @@ func scalarExprOID(doc *parser.QueryDoc, src []byte, cat *catalog.Catalog, byOID
 		return OIDText
 	}
 	switch ref.Kind {
+	case parser.NodeKindFunctionExpr:
+		fn := doc.FunctionExprs[ref.ID]
+		switch strings.ToLower(string(src[fn.NameStart:fn.NameEnd])) {
+		case "length":
+			return OIDInt8
+		case "round", "floor", "ceil":
+			return OIDFloat8
+		case "abs", "nullif", "coalesce":
+			if fn.ArgsCount > 0 {
+				return scalarExprOID(doc, src, cat, byOID, doc.FunctionArgs[fn.ArgsStart])
+			}
+		}
 	case parser.NodeKindCastExpr:
 		if ref.ID < 0 || int(ref.ID) >= len(doc.CastExprs) {
 			return OIDText

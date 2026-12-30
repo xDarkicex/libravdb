@@ -5405,14 +5405,14 @@ func (e *Executor) executeUpdate(ctx context.Context, plan *optimizer.PhysicalPl
 	if err != nil {
 		return nil, fmt.Errorf("UPDATE resolve phase: %w", err)
 	}
-	return e.executeUpdateRows(ctx, plan, results)
+	return e.executeUpdateRows(ctx, plan, results, e.evaluateUpdateMetadata)
 }
 
 // executeUpdateRows applies an UPDATE to an already-resolved row set. The
 // virtual SQL path uses this entry point for predicates such as
 // jsonb_typeof(payload->'career') = 'string' that require expression-aware
 // row evaluation instead of the column-predicate fast path.
-func (e *Executor) executeUpdateRows(ctx context.Context, plan *optimizer.PhysicalPlan, results *SearchResults) (*SearchResults, error) {
+func (e *Executor) executeUpdateRows(ctx context.Context, plan *optimizer.PhysicalPlan, results *SearchResults, evaluate func(*optimizer.PhysicalPlan, *SearchResult) (map[string]any, error)) (*SearchResults, error) {
 	if len(results.Results) == 0 {
 		if hasReturning(plan) {
 			return materializeReturning(plan, nil), nil
@@ -5433,7 +5433,7 @@ func (e *Executor) executeUpdateRows(ctx context.Context, plan *optimizer.Physic
 	}
 	prepared := make([]preparedUpdate, len(results.Results))
 	for i, r := range results.Results {
-		meta, err := e.evaluateUpdateMetadata(plan, r)
+		meta, err := evaluate(plan, r)
 		if err != nil {
 			return nil, fmt.Errorf("UPDATE row %q: %w", r.ID, err)
 		}
@@ -5631,6 +5631,10 @@ func (e *Executor) executeDelete(ctx context.Context, plan *optimizer.PhysicalPl
 	if err != nil {
 		return nil, fmt.Errorf("DELETE resolve phase: %w", err)
 	}
+	return e.executeDeleteRows(ctx, plan, results)
+}
+
+func (e *Executor) executeDeleteRows(ctx context.Context, plan *optimizer.PhysicalPlan, results *SearchResults) (*SearchResults, error) {
 	if len(results.Results) == 0 {
 		if hasReturning(plan) {
 			return materializeReturning(plan, nil), nil
