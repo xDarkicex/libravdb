@@ -259,6 +259,14 @@ type FTSPredicate struct {
 	QueryMode   string
 }
 
+// OrderKey is a resolved component of a compound ORDER BY. Source is
+// the pre-projection column used by the bounded scan.
+type OrderKey struct {
+	Name, Source string
+	Type         uint16
+	Desc         bool
+}
+
 // ProjectionRef maps a projected output name (including an SQL alias) back
 // to the source column used to materialize it.
 type ProjectionRef struct {
@@ -473,11 +481,13 @@ type PhysicalPlan struct {
 	FTSError           string
 	PredicateError     string
 
-	RandomOrder bool   // ORDER BY RANDOM() samples without replacement
-	OrderBy     string // column name for ORDER BY (empty = none)
-	IsDesc      bool   // ORDER BY DESC
-	Distinct    bool   // SELECT DISTINCT projection deduplication
-	Offset      int    // rows to skip after projection/order, before LIMIT
+	OrderKeys   []OrderKey // immutable, populated only for compound column sorts
+	HasLimit    bool       // distinguish explicit zero from internal zero-value plans
+	RandomOrder bool       // ORDER BY RANDOM() samples without replacement
+	OrderBy     string     // column name for ORDER BY (empty = none)
+	IsDesc      bool       // ORDER BY DESC
+	Distinct    bool       // SELECT DISTINCT projection deduplication
+	Offset      int        // rows to skip after projection/order, before LIMIT
 
 	// Vector function projections — populated when a SELECT list contains
 	// SIMILARITY(...) or VECTOR_DISTANCE(...). Each entry pairs the projected
@@ -1404,6 +1414,34 @@ func (o *Optimizer) optimize(doc *parser.QueryDoc, src []byte, legacyParams map[
 			}
 		}
 	}
+	if len(stmt.OrderTerms) > 1 && stmt.OrderBy.Kind == parser.NodeKindIdentifier {
+		var table *catalog.TableDef
+		if o.catalog != nil {
+			table, _ = o.catalog.GetTable(catalog.HashIdentifier(plan.CollectionName))
+		}
+		plan.OrderKeys = make([]OrderKey, len(stmt.OrderTerms))
+		for i, t := range stmt.OrderTerms {
+			id := doc.Identifiers[t.Expr.ID]
+			name := string(src[id.Start:id.End])
+			source := name
+			if id.QualEnd == id.QualStart {
+				for _, ref := range plan.ProjectionRefs {
+					if strings.EqualFold(name, ref.OutputName) {
+						source = ref.SourceName
+						break
+					}
+				}
+			}
+			key := OrderKey{Name: name, Source: source, Desc: t.IsDesc}
+			if table != nil {
+				if col, err := o.catalog.GetColumn(table, catalog.HashIdentifier(source)); err == nil {
+					key.Type = col.Type
+				}
+			}
+			plan.OrderKeys[i] = key
+		}
+	}
+	plan.HasLimit = stmt.LimitExpr.Kind != parser.NodeKindUnknown || stmt.Limit >= 0
 	// 5. Map LIMIT/OFFSET. Literal clauses use the parser's Number arena;
 	// parameterized clauses resolve through the native typed parameter set.
 	if stmt.LimitExpr.Kind != parser.NodeKindUnknown {

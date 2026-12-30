@@ -272,15 +272,18 @@ func (db *Database) virtualUnionRows(ctx context.Context, src []byte, doc *parse
 	var rows []virtualSQLRow
 	var columns []string
 	stmt := root
-	all := true
+	previous := root
 	for {
-		if stmt.FromTable.Kind == parser.NodeKindMatchPattern || stmt.SetOp != parser.SetOpNone && stmt.SetOp != parser.SetOpUnion {
+		if stmt.FromTable.Kind == parser.NodeKindMatchPattern {
 			return nil, nil, fmt.Errorf("mixed set operations require SQL SELECT branches connected by UNION or UNION ALL")
 		}
 		if stmt.SetOp != parser.SetOpNone && (len(stmt.OrderTerms) > 0 || stmt.Limit >= 0 || stmt.Offset >= 0 || stmt.LimitExpr.Kind != parser.NodeKindUnknown || stmt.OffsetExpr.Kind != parser.NodeKindUnknown) {
 			return nil, nil, fmt.Errorf("mixed UNION requires ordering and pagination after the final branch")
 		}
-		part, names, err := db.evaluateVirtualSelectRows(ctx, src, doc, stmt, outer, params, legacy)
+		// The final ordering references the combined output, not this arm.
+		arm := *stmt
+		arm.OrderTerms, arm.OrderBy = nil, parser.NodeRef{}
+		part, names, err := db.evaluateVirtualSelectRows(ctx, src, doc, &arm, outer, params, legacy)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -305,12 +308,19 @@ func (db *Database) virtualUnionRows(ctx context.Context, src []byte, doc *parse
 				part[i].Values = values
 			}
 		}
-		rows = append(rows, part...)
-		if !all {
-			rows, err = distinctGraphBlockRows(rows, columns)
-			if err != nil {
-				return nil, nil, err
+		switch {
+		case stmt == root:
+			rows = part
+		case previous.SetOp == parser.SetOpUnion:
+			rows = append(rows, part...)
+			if !previous.SetOpAll {
+				rows, err = distinctGraphBlockRows(rows, columns)
 			}
+		default:
+			rows, err = filterSetRows(rows, part, columns, previous.SetOp == parser.SetOpIntersect, previous.SetOpAll)
+		}
+		if err != nil {
+			return nil, nil, err
 		}
 		if stmt.SetOp == parser.SetOpNone {
 			break
@@ -318,7 +328,7 @@ func (db *Database) virtualUnionRows(ctx context.Context, src []byte, doc *parse
 		if stmt.UnionNext.Kind != parser.NodeKindSelectStmt {
 			return nil, nil, fmt.Errorf("missing mixed UNION branch")
 		}
-		all = stmt.SetOpAll
+		previous = stmt
 		stmt = &doc.SelectStmts[stmt.UnionNext.ID]
 	}
 	out := *root
@@ -907,21 +917,59 @@ func (db *Database) graphBlockRows(ctx context.Context, src []byte, doc *parser.
 	return rows, columns, nil
 }
 
-func distinctGraphBlockRows(rows []virtualSQLRow, columns []string) ([]virtualSQLRow, error) {
-	values := make([]interface{}, len(columns))
-	seen := make(map[string]struct{}, len(rows))
-	out := rows[:0]
-	for _, row := range rows {
-		for i, column := range columns {
-			// Lazy JSON wrappers have no exported fields. Compare their SQL values.
-			values[i], _ = publicCypherValue(materializeSQLJSONValue(row.Values[column]))
-		}
-		bytes, err := json.Marshal(values)
+func virtualSetKey(row virtualSQLRow, columns []string, values []any) (string, error) {
+	for i, column := range columns {
+		// Lazy JSON wrappers have no exported fields. Compare their SQL values.
+		values[i], _ = publicCypherValue(materializeSQLJSONValue(row.Values[column]))
+	}
+	data, err := json.Marshal(values)
+	return string(data), err
+}
+
+// INTERSECT and EXCEPT consume right-hand matches before global pagination.
+func filterSetRows(left, right []virtualSQLRow, columns []string, intersect, all bool) ([]virtualSQLRow, error) {
+	values := make([]any, len(columns))
+	counts := make(map[string]int, len(right))
+	for _, row := range right {
+		key, err := virtualSetKey(row, columns, values)
 		if err != nil {
 			return nil, err
 		}
-		if _, duplicate := seen[string(bytes)]; !duplicate {
-			seen[string(bytes)] = struct{}{}
+		counts[key]++
+	}
+	out := left[:0]
+	for _, row := range left {
+		key, err := virtualSetKey(row, columns, values)
+		if err != nil {
+			return nil, err
+		}
+		n := counts[key]
+		if n < 0 {
+			continue
+		}
+		if (n > 0) == intersect {
+			out = append(out, row)
+		}
+		if !all {
+			counts[key] = -1 // already visited this distinct left value
+		} else if n > 0 {
+			counts[key]--
+		}
+	}
+	return out, nil
+}
+
+func distinctGraphBlockRows(rows []virtualSQLRow, columns []string) ([]virtualSQLRow, error) {
+	values := make([]any, len(columns))
+	seen := make(map[string]struct{}, len(rows))
+	out := rows[:0]
+	for _, row := range rows {
+		key, err := virtualSetKey(row, columns, values)
+		if err != nil {
+			return nil, err
+		}
+		if _, duplicate := seen[key]; !duplicate {
+			seen[key] = struct{}{}
 			out = append(out, row)
 		}
 	}

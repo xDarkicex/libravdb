@@ -2,6 +2,15 @@
 
 All releases follow [Go module versioning](https://go.dev/doc/modules/version-numbers). The Go module path is `github.com/xDarkicex/libravdb` (major version 1). Human release numbers are mapped to Go module versions below.
 
+## 1.6.67 - 2026-12-30
+
+### SQL ordering and pagination
+
+- Fix [`LIMIT 0` and compound `ORDER BY`](docs/queries/sql.md#projection-aliases-ordering-and-pagination). Literal and bound zero limits now return an empty page, including when a prepared statement reuses a previous positive limit. Ordinary table reads preserve the selected columns without scanning rows.
+- Compare each sort key in its own direction before applying offsets and limits. Cover aliases, hidden keys, joins, nested queries, historical reads, global set-operation pages and vector-distance ties. Compound distance ordering evaluates eligible rows before truncation, which can cost more than a single-key nearest-neighbor search.
+- Add 36 differential comparisons against SQLite, portable Go regressions and a TypeScript prepared-statement test. SQLite comparisons run when the `sqlite3` CLI is available.
+- Keep a bounded heap for eligible ordered scans. On an Apple M2, ten alternating runs of `BenchmarkSQLOrderLimit` over 10,000 rows gave median single-key top-10 times of 14.63 ms in 1.6.66 and 1.86 ms in 1.6.67. Compound top-10 took 16.04 ms and 2.21 ms respectively. The previous release ignored secondary keys. The corrected zero-limit query took 0.95 µs.
+
 ## 1.6.66 - 2026-12-30
 
 ### Random sampling

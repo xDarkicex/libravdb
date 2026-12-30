@@ -23,6 +23,8 @@ type scanTopK struct {
 	heap                               []int
 	columns                            []string
 	rank                               *preparedFTSPredicate
+	textColumn                         string
+	keys                               []optimizer.OrderKey
 	limit                              int
 	descending, allColumns, needVector bool
 }
@@ -33,9 +35,30 @@ func (e *Executor) newScanTopK(plan *optimizer.PhysicalPlan) *scanTopK {
 		return nil
 	}
 	selector := &scanTopK{limit: k, descending: plan.IsDesc, allColumns: len(plan.Projections) == 0, needVector: e.scanNeedsVector(plan)}
+	if len(plan.OrderKeys) > 0 {
+		// A heap on just the first column can discard the winning row on ties.
+		// Compare source columns before projecting aliases and hiding sort keys.
+		if len(plan.FTSProjections)+len(plan.FTSRankProjections) > 0 {
+			return nil
+		}
+		selector.keys = plan.OrderKeys
+		selector.columns = scanProjectionColumns(plan)
+		for _, key := range selector.keys {
+			selector.columns = append(selector.columns, key.Source)
+		}
+		return selector
+	}
 	if strings.EqualFold(plan.OrderBy, "id") && hasExactProjection(plan, plan.OrderBy) {
 		selector.columns = scanProjectionColumns(plan)
 		return selector
+	}
+	if plan.OrderBy != "" && len(plan.FTSProjections)+len(plan.FTSRankProjections) == 0 && !strings.EqualFold(plan.OrderBy, "id") {
+		source := projectionSourceName(plan, plan.OrderBy)
+		if !strings.EqualFold(source, "id") && !e.isVectorColumn(plan.CollectionName, source) {
+			selector.textColumn = source
+			selector.columns = append(scanProjectionColumns(plan), source)
+			return selector
+		}
 	}
 	rank, ok := scanOrderRank(plan)
 	if !ok {
@@ -130,9 +153,21 @@ func (selector *scanTopK) score(rec Record) (float64, error) {
 	return predicate.rankConjunction(text), nil
 }
 func (selector *scanTopK) add(rec Record) error {
-	score, err := selector.score(rec)
-	if err != nil {
-		return err
+	var score float64
+	if selector.textColumn != "" {
+		// The single-key sorter coerces numeric strings. Only use lexical
+		// ordering when every qualifying value is unambiguously text.
+		value, _ := recordMetadataValue(rec.Metadata, selector.textColumn)
+		text, ok := value.(string)
+		if !ok || numericStringCandidate(strings.TrimSpace(text)) {
+			return errScanTopKFallback
+		}
+	} else if len(selector.keys) == 0 {
+		var err error
+		score, err = selector.score(rec)
+		if err != nil {
+			return err
+		}
 	}
 	if len(selector.heap) < selector.limit {
 		slot := selector.newSlot()
@@ -142,7 +177,13 @@ func (selector *scanTopK) add(rec Record) error {
 		return nil
 	}
 	slot := selector.heap[0]
-	if selector.better(rec.ID, score, selector.ids[slot], selector.scores[slot]) {
+	var better bool
+	if len(selector.keys) > 0 || selector.textColumn != "" {
+		better = selector.rowBetter(rec.ID, rec.Metadata, slot)
+	} else {
+		better = selector.better(rec.ID, score, selector.ids[slot], selector.scores[slot])
+	}
+	if better {
 		selector.replace(slot, rec, score)
 		selector.down(0)
 	}
@@ -200,7 +241,24 @@ func (selector *scanTopK) better(left string, leftScore float64, right string, r
 	}
 	return left < right
 }
+func (selector *scanTopK) rowBetter(id string, metadata map[string]any, slot int) bool {
+	if selector.textColumn == "" {
+		return compareOrderKeys(selector.keys, id, metadata, selector.ids[slot], selector.metadata[slot], true) < 0
+	}
+	a, _ := recordMetadataValue(metadata, selector.textColumn)
+	b := selector.metadata[slot][selector.textColumn]
+	if a == b {
+		return selector.better(id, 0, selector.ids[slot], 0)
+	}
+	if selector.descending {
+		return a.(string) > b.(string)
+	}
+	return a.(string) < b.(string)
+}
 func (selector *scanTopK) worse(left, right int) bool {
+	if len(selector.keys) > 0 || selector.textColumn != "" {
+		return selector.rowBetter(selector.ids[right], selector.metadata[right], left)
+	}
 	return selector.better(selector.ids[right], selector.scores[right], selector.ids[left], selector.scores[left])
 }
 func (selector *scanTopK) up(index int) {

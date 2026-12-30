@@ -1,8 +1,12 @@
 package libravdb
 
 import (
+	"cmp"
 	"fmt"
 	"strings"
+
+	"github.com/xDarkicex/libravdb/internal/catalog"
+	"github.com/xDarkicex/libravdb/internal/optimizer"
 )
 
 func orderTextValue(value interface{}) string {
@@ -66,4 +70,55 @@ func presentOrderValuesLess(leftID string, a interface{}, rightID string, b inte
 		return as < bs
 	}
 	return leftID < rightID
+}
+
+// Compare every explicit key before applying the deterministic row-ID tie
+// break. As in the scalar evaluator, NULL sorts last ascending, first DESC.
+func compareOrderKeys(keys []optimizer.OrderKey, aid string, a map[string]any, bid string, b map[string]any, source bool) int {
+	for _, key := range keys {
+		name := key.Name
+		if source {
+			name = key.Source
+		}
+		var av, bv any
+		if strings.EqualFold(key.Source, "id") {
+			av, bv = aid, bid
+		} else {
+			av, _ = recordMetadataValue(a, name)
+			bv, _ = recordMetadataValue(b, name)
+		}
+		c := compareOrderValue(av, bv, key.Type)
+		if c != 0 {
+			if key.Desc {
+				return -c
+			}
+			return c
+		}
+	}
+	return strings.Compare(aid, bid)
+}
+
+func compareOrderValue(a, b any, typ uint16) int {
+	if a == nil {
+		if b == nil {
+			return 0
+		}
+		return 1
+	}
+	if b == nil {
+		return -1
+	}
+	// SQL literals may be stored as strings. Compare according to the
+	// declared type, without rounding BIGINTs through float64.
+	switch typ {
+	case catalog.TypeInt, catalog.TypeBigInt, catalog.TypeSmallInt:
+		x, xok := toInt64(a)
+		y, yok := toInt64(b)
+		if xok && yok {
+			return cmp.Compare(x, y)
+		}
+	case catalog.TypeString, catalog.TypeName, catalog.TypeUUID:
+		return strings.Compare(orderTextValue(a), orderTextValue(b))
+	}
+	return compareVirtualValues(a, b)
 }

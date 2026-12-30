@@ -24,7 +24,15 @@ func (e *Executor) attachRecordMetadata(col *Collection, sr *SearchResult, plan 
 	// ORDER BY may reference a non-projected table column on non-DISTINCT
 	// queries. Carry its value through projection so applyOrderBy can sort,
 	// then stripCarriedOrderByColumn removes it immediately after sorting.
-	if shouldCarryOrderByColumn(plan) {
+	if len(plan.OrderKeys) > 0 {
+		for _, key := range plan.OrderKeys {
+			if !planProjectsColumn(plan.Projections, key.Name) {
+				if value, ok := e.projectRecordValue(sr, rec, plan, key.Name); ok {
+					projected[key.Name] = value
+				}
+			}
+		}
+	} else if shouldCarryOrderByColumn(plan) {
 		if value, ok := e.projectRecordValue(sr, rec, plan, plan.OrderBy); ok {
 			projected[plan.OrderBy] = value
 		}
@@ -50,6 +58,16 @@ func shouldCarryOrderByColumn(plan *optimizer.PhysicalPlan) bool {
 }
 
 func stripCarriedOrderByColumn(out *SearchResults, plan *optimizer.PhysicalPlan) {
+	if out != nil && len(plan.OrderKeys) > 0 && len(plan.Projections) > 0 {
+		for _, key := range plan.OrderKeys {
+			if !planProjectsColumn(plan.Projections, key.Name) {
+				for _, row := range out.Results {
+					delete(row.Metadata, key.Name)
+				}
+			}
+		}
+		return
+	}
 	if out == nil || !shouldCarryOrderByColumn(plan) {
 		return
 	}
@@ -128,11 +146,11 @@ func projectionSourceName(plan *optimizer.PhysicalPlan, name string) string {
 	return name
 }
 func (e *Executor) projectRecordValue(sr *SearchResult, rec Record, plan *optimizer.PhysicalPlan, name string) (interface{}, bool) {
-	if strings.EqualFold(name, "id") {
+	source := projectionSourceName(plan, name)
+	if strings.EqualFold(source, "id") {
 		return sr.ID, true
 	}
-	source := projectionSourceName(plan, name)
-	if e.isVectorColumn(plan.CollectionName, source) && len(rec.Vector) > 0 {
+	if len(rec.Vector) > 0 && e.isVectorColumn(plan.CollectionName, source) {
 		return formatConflictVector(rec.Vector), true
 	}
 	if value, ok := recordMetadataValue(sr.Metadata, source); ok {

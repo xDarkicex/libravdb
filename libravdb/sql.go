@@ -255,6 +255,22 @@ func (db *Database) queryWithBoundParamsAndConfigInternal(ctx context.Context, s
 		}
 		return db.executeGenericCTE(ctx, src, doc, boundParams, legacyParams, sessionConfig)
 	}
+	// A trailing page belongs to the whole set operation. Executing its two SQL
+	// fragments separately would apply the page only to the right branch.
+	if len(doc.SelectStmts) > 1 {
+		if root := rootSelectIndex(doc); root >= 0 && root < len(doc.SelectStmts) {
+			stmt := &doc.SelectStmts[root]
+			if stmt.SetOp != parser.SetOpNone {
+				last := stmt
+				for last.UnionNext.Kind == parser.NodeKindSelectStmt {
+					last = &doc.SelectStmts[last.UnionNext.ID]
+				}
+				if len(last.OrderTerms) > 0 || last.Limit >= 0 || last.Offset >= 0 || last.LimitExpr.Kind != parser.NodeKindUnknown || last.OffsetExpr.Kind != parser.NodeKindUnknown {
+					return db.executeSubquerySelect(ctx, src, doc, boundParams, legacyParams)
+				}
+			}
+		}
+	}
 	// VERSIONS OF ... BETWEEN TIMESTAMP ... is a virtual temporal relation;
 	// evaluate it with the query-local row engine so its historical tuples can
 	// participate in normal WHERE/ORDER/OFFSET/LIMIT projection semantics.

@@ -551,7 +551,7 @@ func (db *Database) executeGenericCTE(ctx context.Context, src []byte, doc *pars
 	if err != nil {
 		return nil, err
 	}
-	return finishVirtualRows(db, doc, src, outer, rows, columns, params), nil
+	return db.finishOrderedVirtualSelect(cteCtx, src, doc, outer, rows, columns, params, legacy)
 }
 
 func (db *Database) evaluateQueryCTEs(ctx context.Context, src []byte, doc *parser.QueryDoc, outer *parser.SelectStmt, params *optimizer.ParameterSet, legacy QueryParams, config *SessionConfig) (context.Context, error) {
@@ -718,7 +718,12 @@ func (db *Database) executeSubquerySelect(ctx context.Context, src []byte, doc *
 	if err != nil {
 		return nil, err
 	}
-	if scalarPlan(ctx, doc) != nil && len(stmt.OrderTerms) > 0 {
+	return db.finishOrderedVirtualSelect(ctx, src, doc, stmt, rows, columns, params, legacy)
+}
+
+func (db *Database) finishOrderedVirtualSelect(ctx context.Context, src []byte, doc *parser.QueryDoc, stmt *parser.SelectStmt, rows []virtualSQLRow, columns []string, params *optimizer.ParameterSet, legacy QueryParams) (*SearchResults, error) {
+	var err error
+	if len(stmt.OrderTerms) > 1 || (scalarPlan(ctx, doc) != nil && len(stmt.OrderTerms) > 0) {
 		// Plain SELECT sorts with access to the source row in projectVirtualRows.
 		if len(stmt.GroupBy) > 0 || virtualSelectHasAggregate(doc, stmt) || virtualSelectHasWindow(doc, stmt) {
 			rows, err = applyGroupedCypherOrderTerms(ctx, src, doc, stmt.OrderTerms, rows, params, legacy, db)
@@ -1783,7 +1788,8 @@ func (db *Database) projectVirtualRows(ctx context.Context, src []byte, doc *par
 		}
 		out = append(out, virtualSQLRow{ID: row.ID, Values: values})
 	}
-	if p := scalarPlan(ctx, doc); p != nil && len(stmt.OrderTerms) > 0 && stmt == &doc.SelectStmts[rootSelectIndex(doc)] {
+	scalarRoot := len(stmt.OrderTerms) > 0 && scalarPlan(ctx, doc) != nil && stmt == &doc.SelectStmts[rootSelectIndex(doc)]
+	if (len(stmt.OrderTerms) > 1 || scalarRoot) && !orderByBoundScore(doc, stmt) {
 		// Resolve bare ORDER BY aliases against the projection and other keys
 		// against source columns, including columns omitted from SELECT.
 		aliases := make([]string, len(stmt.OrderTerms))
@@ -1984,6 +1990,34 @@ func virtualSelectHasJSON(src []byte, doc *parser.QueryDoc, stmt *parser.SelectS
 func virtualSelectHasScalarExpressions(src []byte, doc *parser.QueryDoc, stmt *parser.SelectStmt) bool {
 	if doc == nil || stmt == nil {
 		return false
+	}
+	// An index returning only K distances cannot decide ties on the Kth
+	// distance. Order the whole eligible population while bindings exist.
+	if len(stmt.OrderTerms) > 1 && orderByBoundScore(doc, stmt) {
+		return true
+	}
+	// Keep the source row when a join or an output alias can shadow a
+	// qualified sort key. A single projected map cannot hold both values.
+	if len(stmt.OrderTerms) > 1 && len(doc.VectorFuncs) == 0 {
+		for _, join := range stmt.Joins {
+			if join.MatchPath.Kind != parser.NodeKindMatchPath {
+				return true
+			}
+		}
+		for _, term := range stmt.OrderTerms {
+			if term.Expr.Kind != parser.NodeKindIdentifier {
+				continue
+			}
+			id := doc.Identifiers[term.Expr.ID]
+			if id.QualEnd == id.QualStart {
+				continue
+			}
+			for _, p := range doc.Projections[stmt.ProjectionsStart : stmt.ProjectionsStart+stmt.ProjectionsCount] {
+				if p.AliasEnd > p.Alias && strings.EqualFold(sourceSpan(src, p.Alias, p.AliasEnd), sourceSpan(src, id.Start, id.End)) {
+					return true
+				}
+			}
+		}
 	}
 	if len(doc.VectorFuncs) == 0 && usesRelationalScalars(src, doc) && !physicalRandomOrder(src, doc, stmt) {
 		return true
@@ -3599,7 +3633,7 @@ func (db *Database) virtualExprValue(ctx context.Context, src []byte, doc *parse
 		if len(stored) == 0 || len(query) == 0 || len(stored) != len(query) {
 			return nil, false, fmt.Errorf("vector dimension mismatch")
 		}
-		if (groupedCypherQuery(ctx) != nil || mixedGraphReadFrom(ctx) != nil) && vf.VectorA.Kind == parser.NodeKindIdentifier {
+		if vf.VectorA.Kind == parser.NodeKindIdentifier {
 			keyword := lexer.KindError
 			if dialect, ok := any(doc).(interface{ VectorFunctionKeyword(int32) uint8 }); ok {
 				keyword = lexer.Kind(dialect.VectorFunctionKeyword(ref.ID))
@@ -3608,7 +3642,7 @@ func (db *Database) virtualExprValue(ctx context.Context, src []byte, doc *parse
 				id := doc.Identifiers[vf.VectorA.ID]
 				alias := sourceSpan(src, id.QualStart, id.QualEnd)
 				for _, scope := range virtualRowScopes(row) {
-					if scope.Collection == "" || !strings.EqualFold(scope.Alias, alias) {
+					if scope.Collection == "" || (alias != "" && !strings.EqualFold(scope.Alias, alias)) {
 						continue
 					}
 					collection, err := db.GetCollection(scope.Collection)
@@ -3997,7 +4031,10 @@ func (db *Database) applyVirtualSelectClauses(ctx context.Context, src []byte, d
 	if len(terms) == 0 && stmt.OrderBy.Kind != parser.NodeKindUnknown {
 		terms = []parser.OrderTerm{{Expr: stmt.OrderBy, IsDesc: stmt.IsDesc}}
 	}
-	if len(terms) > 0 && !orderByBoundScore(doc, stmt) {
+	// Plain compound keys were evaluated against the source row in
+	// projectVirtualRows, before hidden columns were discarded.
+	projectedOrder := len(terms) > 1 && len(stmt.GroupBy) == 0 && !virtualSelectHasAggregate(doc, stmt) && !virtualSelectHasWindow(doc, stmt) && !virtualSelectHasCollectionAggregate(src, doc, stmt)
+	if len(terms) > 0 && !projectedOrder && !orderByBoundScore(doc, stmt) {
 		// A secondary key can decide which binding survives LIMIT. Use the
 		// same null placement and tie rules as the outer mixed query.
 		var err error

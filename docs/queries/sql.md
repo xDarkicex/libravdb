@@ -526,7 +526,21 @@ LIMIT 20;
 
 Supported query features include qualified identifiers, aliases, `SELECT *`,
 scalar expressions, deterministic ordering, `OFFSET`, and `LIMIT`. `ORDER BY`
-may refer to a projected alias.
+may refer to a projected alias. With multiple keys, each key breaks ties from
+the preceding keys and has its own direction. Compound sorts place NULLs last
+for ascending keys and first for descending keys. For stable pages, include a
+unique final key such as `id`.
+
+```sql
+SELECT id, title AS label
+FROM documents
+ORDER BY category ASC, label DESC, id ASC
+LIMIT 20 OFFSET 10;
+```
+
+Here `category` is a sort key only. The result contains `id` and `label`.
+A literal or bound `LIMIT 0` returns the selected columns with no rows.
+Omitting `LIMIT` returns all qualifying rows after the offset.
 
 ### Random sampling
 

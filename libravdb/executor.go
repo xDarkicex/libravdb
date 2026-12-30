@@ -390,6 +390,21 @@ func (e *Executor) executeGraphAtLSN(ctx context.Context, plan *optimizer.Physic
 // unknown and retention-expired snapshots use the same storage classification
 // as native SnapshotAtLSN callers.
 func (e *Executor) Execute(ctx context.Context, plan *optimizer.PhysicalPlan) (*SearchResults, error) {
+	// Some specialized executors use zero as an internal default. Preserve
+	// their validation, schema and graph work budgets, but never expose rows
+	// for a SELECT with an explicit zero (including a rebound parameter).
+	if plan.HasLimit && plan.Limit == 0 {
+		out, err := e.executePlan(ctx, plan)
+		if err == nil && out != nil {
+			out.Results = nil
+			out.Total = 0
+		}
+		return out, err
+	}
+	return e.executePlan(ctx, plan)
+}
+
+func (e *Executor) executePlan(ctx context.Context, plan *optimizer.PhysicalPlan) (*SearchResults, error) {
 	if snapshotLSN, ok := querySnapshotLSN(ctx); ok {
 		copy := *plan
 		copy.SnapshotLSN = snapshotLSN
@@ -1236,10 +1251,26 @@ func (e *Executor) executeVectorProjectionAtLSN(ctx context.Context, plan *optim
 	return out, nil
 }
 
+// Preserve the row description without visiting the table. The collection
+// and any requested historical snapshot have already been validated.
+func emptyRelationalPage(ctx context.Context, col *Collection, plan *optimizer.PhysicalPlan) (*SearchResults, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	columns := plan.Projections
+	if len(columns) == 0 {
+		columns = collectionColumns(col)
+	}
+	return &SearchResults{Columns: columns, ColumnTypes: collectionColumnTypes(col, columns)}, nil
+}
+
 func (e *Executor) executeRelationalAtLSN(ctx context.Context, plan *optimizer.PhysicalPlan) (*SearchResults, error) {
 	col, err := e.db.GetCollection(plan.CollectionName)
 	if err != nil {
 		return nil, err
+	}
+	if plan.HasLimit && plan.Limit == 0 && plan.BM25 == nil {
+		return emptyRelationalPage(ctx, col, plan)
 	}
 	if plan.RandomOrder {
 		return e.executeRandomSample(ctx, col, plan)
@@ -1255,7 +1286,11 @@ func (e *Executor) executeRelationalAtLSN(ctx context.Context, plan *optimizer.P
 		if !recordMatchesFTSPredicates(*r, plan.FTSPredicates) {
 			return true
 		}
-		results = append(results, &SearchResult{ID: r.ID, Score: 1.0, Metadata: r.Metadata})
+		row := &SearchResult{ID: r.ID, Score: 1.0, Metadata: r.Metadata}
+		if len(plan.OrderKeys) > 0 {
+			e.attachRecordMetadata(col, row, plan, *r)
+		}
+		results = append(results, row)
 		// Historical rows must be fully materialized before SQL ORDER BY,
 		// OFFSET, and LIMIT are applied. Storage iteration order is not SQL
 		// result order, so stopping during the snapshot scan can return the
@@ -1276,6 +1311,9 @@ func (e *Executor) executeRelationalAtLSN(ctx context.Context, plan *optimizer.P
 		}
 	} else if err := col.ListVisibleAtLSN(ctx, plan.SnapshotLSN, visit); err != nil {
 		return nil, err
+	}
+	if len(plan.OrderKeys) > 0 {
+		return e.finishSelectResults(col, results, plan), nil
 	}
 	columns := plan.Projections
 	if len(columns) == 0 {
@@ -1676,7 +1714,9 @@ func (e *Executor) executeVectorProjection(ctx context.Context, plan *optimizer.
 				sr.Metadata[vfp.Name] = computeVectorScore(col, vfp, rec.Vector)
 			}
 		}
-		if shouldCarryOrderByColumn(plan) {
+		if len(plan.OrderKeys) > 0 {
+			e.attachRecordMetadata(col, sr, plan, rec)
+		} else if shouldCarryOrderByColumn(plan) {
 			if value, ok := e.projectRecordValue(sr, rec, plan, plan.OrderBy); ok {
 				setProjectedValue(sr, plan.OrderBy, value)
 			}
@@ -1688,6 +1728,10 @@ func (e *Executor) executeVectorProjection(ctx context.Context, plan *optimizer.
 	if plan.OrderBy != "" {
 		e.applyOrderBy(out, plan)
 		stripCarriedOrderByColumn(out, plan)
+	}
+	if plan.Offset > 0 {
+		out.Results = out.Results[min(plan.Offset, len(out.Results)):]
+		out.Total = len(out.Results)
 	}
 	if plan.Limit > 0 && len(out.Results) > plan.Limit {
 		out.Results = out.Results[:plan.Limit]
@@ -2329,6 +2373,9 @@ func (e *Executor) executeRelational(ctx context.Context, plan *optimizer.Physic
 	if err != nil {
 		return nil, err
 	}
+	if plan.HasLimit && plan.Limit == 0 && plan.BM25 == nil {
+		return emptyRelationalPage(ctx, col, plan)
+	}
 	if plan.RandomOrder {
 		return e.executeRandomSample(ctx, col, plan)
 	}
@@ -2336,6 +2383,11 @@ func (e *Executor) executeRelational(ctx context.Context, plan *optimizer.Physic
 		return e.executeBM25(ctx, col, plan)
 	}
 
+	// A compound order has no matching primary-key cursor order. Keep
+	// only the requested page window during a live scan.
+	if len(plan.OrderKeys) > 0 && !planHasPredicates(plan) && liveRelationalScan(ctx, plan) {
+		return e.executeLiveRelationalScan(ctx, col, plan)
+	}
 	// Inside an epoch, use the merged record overlay (committed + staged).
 	if epoch := epochFromContext(ctx); epoch != nil {
 		return e.executeRelationalFullScan(ctx, col, plan)
@@ -2385,16 +2437,21 @@ func (e *Executor) executeRelational(ctx context.Context, plan *optimizer.Physic
 			return e.executeRelationalFullScan(ctx, col, plan)
 		}
 		results := make([]*SearchResult, 0, len(values))
-		seen := make(map[string]struct{}, len(values))
+		var seen map[string]struct{}
+		if len(values) > 1 {
+			seen = make(map[string]struct{}, len(values))
+		}
 		for _, value := range values {
 			if value.IsNull() {
 				continue
 			}
 			key := value.Bytes()
-			if _, exists := seen[string(key)]; exists {
-				continue
+			if seen != nil {
+				if _, exists := seen[string(key)]; exists {
+					continue
+				}
+				seen[string(key)] = struct{}{}
 			}
-			seen[string(key)] = struct{}{}
 			trackSQLIndexHit(ctx, 1)
 			trackSQLRowsExamined(ctx, 1)
 			if paged, ok := idx.(*pagedPrimary); ok && !paged.ready.Load() {
@@ -2543,7 +2600,10 @@ func (e *Executor) executeIDCandidate(ctx context.Context, col *Collection, plan
 		return e.buildSelectResults(ctx, col, nil, plan), nil
 	}
 	result := &SearchResult{ID: record.ID, Score: 1, Metadata: record.Metadata, Ordinal: record.Ordinal}
-	return e.buildSelectResults(ctx, col, []*SearchResult{result}, plan), nil
+	// Project from the record that satisfied the predicates. A second Get
+	// costs another lookup and can observe a concurrent replacement.
+	e.attachRecordMetadata(col, result, plan, record)
+	return e.finishSelectResults(col, []*SearchResult{result}, plan), nil
 }
 
 // vectorOperatorMetric maps PostgreSQL/pgvector operator semantics to the
@@ -2757,6 +2817,12 @@ func distinctSearchResults(rows []*SearchResult, columns []string) []*SearchResu
 // metadata. Numeric-looking values sort numerically; everything else sorts
 // lexically. IsDesc reverses the order.
 func (e *Executor) applyOrderBy(out *SearchResults, plan *optimizer.PhysicalPlan) {
+	if len(plan.OrderKeys) > 0 {
+		slices.SortStableFunc(out.Results, func(a, b *SearchResult) int {
+			return compareOrderKeys(plan.OrderKeys, a.ID, a.Metadata, b.ID, b.Metadata, false)
+		})
+		return
+	}
 	sort.Slice(out.Results, func(i, j int) bool {
 		if plan.IsDesc {
 			return orderedRowsLess(out.Results[j], out.Results[i], plan.OrderBy)
@@ -4207,6 +4273,9 @@ func (e *Executor) executeAggregate(ctx context.Context, plan *optimizer.Physica
 			e.applyOrderBy(out, plan)
 		} else {
 			sort.SliceStable(out.Results, func(i, j int) bool { return out.Results[i].ID < out.Results[j].ID })
+		}
+		if plan.Offset > 0 {
+			out.Results = out.Results[min(plan.Offset, len(out.Results)):]
 		}
 		if plan.Limit > 0 && len(out.Results) > plan.Limit {
 			out.Results = out.Results[:plan.Limit]
@@ -9133,6 +9202,9 @@ func (e *Executor) executeSystemTable(ctx context.Context, plan *optimizer.Physi
 	case optimizer.QueryKindAggregate:
 		return e.computeSystemAggregate(rows, plan), nil
 	case optimizer.QueryKindRelational:
+		if len(plan.OrderKeys) > 0 {
+			e.applyOrderBy(&SearchResults{Results: rows}, plan)
+		}
 		if len(plan.Projections) > 0 {
 			for _, r := range rows {
 				proj := make(map[string]interface{}, len(plan.Projections))
@@ -9143,6 +9215,9 @@ func (e *Executor) executeSystemTable(ctx context.Context, plan *optimizer.Physi
 				}
 				r.Metadata = proj
 			}
+		}
+		if plan.Offset > 0 {
+			rows = rows[min(plan.Offset, len(rows)):]
 		}
 		if plan.Limit > 0 && plan.Limit < len(rows) {
 			rows = rows[:plan.Limit]

@@ -239,3 +239,19 @@ test('prepared random samples return the requested number of distinct files', t 
         sample.finalize();
     }
 });
+
+test('prepared compound ordering survives rebinding a zero limit', t => {
+    const { db } = fixture(t);
+    db.query('CREATE TABLE sym (id TEXT PRIMARY KEY, kind TEXT, name TEXT)');
+    db.query("INSERT INTO sym (id,kind,name) VALUES ('a','func','Z'),('b','func','A'),('c','var','B')");
+    const page = db.prepare('SELECT id FROM sym ORDER BY kind, name LIMIT $n');
+    try {
+        for (const n of [1, 0, 2]) {
+            const rows = page.execute({ n });
+            assert.equal(rows.total, n);
+            assert.deepEqual(rows.results?.map(row => row.id) ?? [], ['b', 'a'].slice(0, n));
+        }
+    } finally {
+        page.finalize();
+    }
+});
