@@ -47,6 +47,8 @@ func BenchmarkBM25Search(b *testing.B) {
 	for _, tc := range []struct{ name, query, sql string }{
 		{"Scan", "auth:*", "SELECT id FROM nodes WHERE to_tsvector(name) @@ to_tsquery('auth:*') LIMIT 10"},
 		{"Indexed", "auth:*", bmSearch + bmOrder + " LIMIT 10"},
+		{"Phrase", `"incoming request"`, bmSearch + bmOrder + " LIMIT 10"},
+		{"Proximity", "response NEAR/4 incoming", bmSearch + bmOrder + " LIMIT 10"},
 		{"Broad", "response", bmSearch + bmOrder + " LIMIT 10"},
 		{"Filtered", "auth:*", bmSearch + " WHERE kind IN ('func') AND language IN ('go')" + bmOrder + " LIMIT 10"},
 	} {

@@ -2,6 +2,14 @@
 
 All releases follow [Go module versioning](https://go.dev/doc/modules/version-numbers). The Go module path is `github.com/xDarkicex/libravdb` (major version 1). Human release numbers are mapped to Go module versions below.
 
+## 1.6.75 - 2026-12-30
+
+### Positional BM25, phrases and proximity
+
+- Store delta-encoded positions per indexed column. Rebuild older frequency-only images from rows and preserve existing BM25 declarations, tokenization and weights.
+- Match adjacent words with `"token cache"`, ordered gaps with `"token cache"~2`, or either order with `token NEAR/2 cache`. Combine these with Boolean operators and weighted RRF. Quoted multiword queries now match phrases. Use explicit OR for alternatives.
+- Test repeated tokens, Unicode, field boundaries, weighted scores, historical and staged reads, prepared parameters, checkpoint recovery and client bindings. Compare positional matches with exhaustive scans. See [phrases and proximity](docs/queries/sql.md#phrases-and-proximity) for scoring and compatibility.
+
 ## 1.6.74 - 2026-12-30
 
 ### Composite, covering and partial indexes

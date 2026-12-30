@@ -1,7 +1,7 @@
-# LibraVDB 1.6.74
+# LibraVDB 1.6.75
 
-The Go module tag is `v1.6.74`. The TypeScript and Python SDKs use version `1.6.74` and the same native engine.
+The Go module tag is `v1.6.75`. The TypeScript and Python SDKs use version `1.6.75` and the same native engine.
 
-[Composite, covering and partial indexes](docs/queries/sql.md#composite-covering-and-partial-indexes) support leading-key lookups and ranges, INCLUDE payloads and a single WHERE equality or null test. EXPLAIN ANALYZE reports the usable prefix and coverage. Readers need 1.6.74 or later for databases with INCLUDE or partial declarations. Rebuild native SDK libraries when upgrading from source.
+[Positional BM25, phrases and proximity](docs/queries/sql.md#phrases-and-proximity) support quoted phrases, ordered gaps such as `"token cache"~2` and either-order `token NEAR/2 cache`. Existing indexes rebuild from stored rows when loading a frequency-only checkpoint. Quoted multiword queries now require a phrase match. Rebuild native SDK libraries when upgrading from source.
 
 See the [changelog](CHANGELOG.md) and [Python installation instructions](sdk/python/README.md).

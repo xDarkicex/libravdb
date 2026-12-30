@@ -45,7 +45,13 @@ func (o Options) Validate(columns int) error {
 	return nil
 }
 
-type posting map[uint32]float64
+// The high 32 bits identify the indexed column. Token offsets in the
+// low 32 bits restart at zero per column. Identifier aliases share a slot.
+type occurrence struct {
+	tf        float64
+	positions []uint64
+}
+type posting map[uint32]occurrence
 type Index struct {
 	columns []string
 	options Options
@@ -64,11 +70,11 @@ func wordBreak(r rune) bool { return r != '_' && !unicode.IsLetter(r) && !unicod
 
 // Keep the whole identifier searchable as well as its parts. Components
 // are aliases and do not inflate document length.
-func tokens(text string, identifier bool, emit func(string)) uint32 {
+func tokens(text string, identifier bool, emit func(string, uint32)) uint32 {
 	var length uint32
 	for _, word := range strings.FieldsFunc(text, wordBreak) {
 		length++
-		emit(strings.ToLower(word))
+		emit(strings.ToLower(word), length-1)
 		if !identifier {
 			continue
 		}
@@ -77,7 +83,7 @@ func tokens(text string, identifier bool, emit func(string)) uint32 {
 		for i, r := range runes {
 			if r == '_' {
 				if i > start {
-					emit(strings.ToLower(string(runes[start:i])))
+					emit(strings.ToLower(string(runes[start:i])), length-1)
 				}
 				start = i + 1
 				continue
@@ -88,12 +94,12 @@ func tokens(text string, identifier bool, emit func(string)) uint32 {
 			prev := runes[i-1]
 			acronym := unicode.IsUpper(prev) && unicode.IsUpper(r) && i+1 < len(runes) && unicode.IsLower(runes[i+1])
 			if unicode.IsDigit(prev) != unicode.IsDigit(r) || unicode.IsLower(prev) && unicode.IsUpper(r) || acronym {
-				emit(strings.ToLower(string(runes[start:i])))
+				emit(strings.ToLower(string(runes[start:i])), length-1)
 				start = i
 			}
 		}
 		if start > 0 && start < len(runes) {
-			emit(strings.ToLower(string(runes[start:])))
+			emit(strings.ToLower(string(runes[start:])), length-1)
 		}
 	}
 	return length
@@ -110,7 +116,7 @@ func (x *Index) change(ord uint32, id string, meta map[string]any, remove bool) 
 		if strings.EqualFold(col, "id") {
 			text = id
 		}
-		length += tokens(text, x.options.Tokenizer == "identifier", func(term string) {
+		length += tokens(text, x.options.Tokenizer == "identifier", func(term string, offset uint32) {
 			p := x.terms[term]
 			if remove {
 				if p == nil {
@@ -128,7 +134,13 @@ func (x *Index) change(ord uint32, id string, meta map[string]any, remove bool) 
 				x.terms[strings.Clone(term)] = p
 				x.once = sync.Once{}
 			}
-			p[ord] += w
+			hit := p[ord]
+			hit.tf += w
+			pos := uint64(i)<<32 | uint64(offset)
+			if len(hit.positions) == 0 || hit.positions[len(hit.positions)-1] != pos {
+				hit.positions = append(hit.positions, pos)
+			}
+			p[ord] = hit
 		})
 	}
 	if remove {
@@ -144,8 +156,10 @@ func (x *Index) Add(ord uint32, id string, meta map[string]any)    { x.change(or
 func (x *Index) Remove(ord uint32, id string, meta map[string]any) { x.change(ord, id, meta, true) }
 
 type term struct {
-	text   string
-	prefix bool
+	text      string
+	prefix    bool
+	gap       uint32
+	unordered bool
 }
 
 // Query terms are alternatives. Accept both "auth"* OR "login"* and
@@ -159,7 +173,7 @@ func parse(query string) []term {
 		}
 		prefix := strings.HasSuffix(part, "*")
 		for _, w := range strings.FieldsFunc(part, wordBreak) {
-			t := term{strings.ToLower(w), prefix}
+			t := term{text: strings.ToLower(w), prefix: prefix}
 			if !seen[t] {
 				seen[t] = true
 				out = append(out, t)
@@ -175,6 +189,9 @@ func (x *Index) dictionary() []string {
 }
 
 func (x *Index) lookup(ctx context.Context, t term, visits *uint64) (posting, error) {
+	if strings.Contains(t.text, " ") {
+		return x.positional(ctx, t, visits)
+	}
 	if !t.prefix {
 		if visits != nil {
 			*visits += uint64(len(x.terms[t.text]))
@@ -206,8 +223,10 @@ func (x *Index) lookup(ctx context.Context, t term, visits *uint64) (posting, er
 		}
 		// A whole identifier and one of its aliases may share a prefix.
 		// Count the strongest matching spelling once per document.
-		for ord, tf := range p {
-			matches[ord] = max(matches[ord], tf)
+		for ord, hit := range p {
+			if hit.tf > matches[ord].tf {
+				matches[ord] = hit
+			}
 		}
 	}
 	return matches, nil
@@ -230,11 +249,11 @@ func (x *Index) ScoresWithVisits(ctx context.Context, query string, visits *uint
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if strings.ContainsAny(query, "()|&!") {
+	if strings.ContainsAny(query, "()|&!\"") {
 		return x.booleanScores(ctx, query, visits)
 	}
 	for _, word := range strings.Fields(query) {
-		if strings.EqualFold(word, "and") || strings.EqualFold(word, "not") || strings.EqualFold(word, "or") {
+		if isNear(word) || strings.EqualFold(word, "and") || strings.EqualFold(word, "not") || strings.EqualFold(word, "or") {
 			return x.booleanScores(ctx, query, visits)
 		}
 	}
@@ -251,11 +270,11 @@ func (x *Index) ScoresWithVisits(ctx context.Context, query string, visits *uint
 		}
 		df := float64(len(p))
 		idf := math.Log1p((n - df + 0.5) / (df + 0.5))
-		for ord, tf := range p {
+		for ord, hit := range p {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			scores[ord] += x.contribution(ord, tf, idf, avg)
+			scores[ord] += x.contribution(ord, hit.tf, idf, avg)
 		}
 	}
 	return scores, nil

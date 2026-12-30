@@ -1113,8 +1113,8 @@ Boolean operators are case-insensitive. Bind the whole expression as one
 query string, for example `(auth* OR login) AND service NOT deprecated`.
 `NOT` (`!`) binds first, then `AND` (`&`), then `OR` (`|`). A term followed
 by NOT implies AND NOT. Parentheses override precedence. Quote a single
-operator word such as `"and"` to search for it literally. Quotes do not
-enable positional phrase matching.
+operator word such as `"and"` to search for it literally. Quoting several
+words requires a [phrase match](#phrases-and-proximity).
 
 Each distinct positive term in a satisfied branch scores once. Exclusions
 never add points. A pure exclusion such as `NOT deprecated` considers
@@ -1137,6 +1137,46 @@ Unbalanced groups and missing operands return errors.
 - A single BM25 projection selects matching rows. Results default to highest
   score first with ties broken by ascending ID. Use the score alias for
   explicit ordering. Filters apply before pagination.
+
+### Phrases and proximity
+
+Use the same BM25 index and bind a query string to `$q`.
+
+```sql
+SELECT id, name, BM25('symbols', $q) AS score
+FROM nodes ORDER BY score DESC LIMIT 10;
+```
+
+| Value of `$q` | Matching text |
+| --- | --- |
+| `"token cache"` | Adjacent tokens in order, including `Token, cache` |
+| `"token cache"~1` | Also `token local cache`, in order |
+| `token NEAR/1 cache` | Also `cache local token`, in either order |
+| `("token cache" OR session NEAR/2 store) NOT deprecated` | Either match with a Boolean exclusion |
+
+The gap counts intervening tokens within a single indexed column. For
+an ordered phrase it is the total across the whole phrase. A gap of zero
+requires adjacency. NEAR/N takes two exact words and binds before NOT,
+AND and OR. Use nonnegative integers up to 4294967295. A quoted phrase
+can contain up to 64 words. Boolean words inside quotes are literal.
+Single-word prefix searches such as `"auth"*` still work.
+
+Identifiers and their components occupy the same position. For example,
+`"auth token"` matches `HTTPAuth token` but `"http auth"` does not match
+`HTTPAuth` alone. Repeated words require distinct token positions.
+
+BM25 scores a phrase or proximity expression as one unit. Document
+frequency counts matching rows. Each qualifying start contributes its
+column weight once, even if multiple endings fit. Overlapping starts
+count separately. The same rules apply to BM25 inside RRF.
+
+Positions take additional memory and checkpoint space. Older frequency-only
+checkpoints rebuild from stored rows when loaded. The next checkpoint
+persists the positions. No DDL changes are required. If an application
+previously quoted multiple words to find alternatives, remove the quotes
+or use explicit OR to preserve that behavior.
+
+### Hybrid retrieval with BM25
 
 For hybrid retrieval, use BM25 as a signal in reciprocal rank fusion.
 Rows without a lexical match can still rank through other signals.

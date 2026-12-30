@@ -24,7 +24,7 @@ func checkHybridParity(t *testing.T, db *Database, v []float32) {
 		t.Fatal(err)
 	}
 	for _, signals := range []string{hybridSelect, "SELECT id,title,RRF(BM25('words',$q),SIMILARITY(embedding,$v)) AS score FROM articles"} {
-		for _, q := range []string{"absent", "auth*", "login", "common", "auth:* | login:*"} {
+		for _, q := range []string{"absent", "auth*", "login", "common", "auth:* | login:*", `"common request"`, `login NEAR/1 handler`} {
 			for _, filter := range []string{"", " WHERE kind='doc'", " WHERE kind IN ('code')", " WHERE kind='absent'", " WHERE kind='doc' OR id='row00256'", " WHERE to_tsvector(body) @@ to_tsquery('login')"} {
 				params := QueryParams{"v": v, "q": q}
 				sql := signals + filter + hybridOrder

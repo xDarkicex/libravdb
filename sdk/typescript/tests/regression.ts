@@ -319,3 +319,20 @@ test('partial covering index follows prepared parameters', t => {
         stmt.finalize();
     }
 });
+
+test('BM25 binds phrases and proximity without crossing fields', t => {
+    const { db } = fixture(t);
+    db.query('CREATE TABLE docs (id TEXT PRIMARY KEY, title TEXT, body TEXT)');
+    db.query("INSERT INTO docs (id,title,body) VALUES ('a','red fox',NULL),('b','fox quick red',NULL),('c','red','fox')");
+    db.query('CREATE INDEX words ON docs USING BM25 (title,body)');
+    const stmt = db.prepare("SELECT id,BM25('words',$q) AS score FROM docs ORDER BY score DESC");
+    try {
+        const ids = (q: string) => stmt.execute({ q }).results?.map(r => r.id);
+        assert.deepEqual(ids('"red fox"'), ['a']);
+        assert.deepEqual(ids('"fox red"~1'), ['b']);
+        assert.deepEqual(ids('red NEAR/1 fox'), ['a', 'b']);
+        assert.throws(() => stmt.execute({ q: '"red fox"~-1' }), SQLError);
+    } finally {
+        stmt.finalize();
+    }
+});

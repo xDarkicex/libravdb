@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"maps"
 	"math"
+	"reflect"
 	"slices"
 	"testing"
 
@@ -12,7 +13,7 @@ import (
 
 func TestBM25Identifiers(t *testing.T) {
 	var got []string
-	n := tokens("HTTPAuth2_token.ÉcoleBleue", true, func(s string) { got = append(got, s) })
+	n := tokens("HTTPAuth2_token.ÉcoleBleue", true, func(s string, _ uint32) { got = append(got, s) })
 	if n != 2 || !slices.Equal(got, []string{"httpauth2_token", "http", "auth", "2", "token", "écolebleue", "école", "bleue"}) {
 		t.Fatal(n, got)
 	}
@@ -54,7 +55,7 @@ func TestBM25Codec(t *testing.T) {
 		}
 	}
 	y := decode(e.Buf)
-	if y == nil || !maps.Equal(x.lengths, y.lengths) || !maps.Equal(x.terms["beta"], y.terms["beta"]) {
+	if y == nil || !maps.Equal(x.lengths, y.lengths) || !reflect.DeepEqual(x.terms["beta"], y.terms["beta"]) {
 		t.Fatal("round trip")
 	}
 	var other util.BinaryEncoder

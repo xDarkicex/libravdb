@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"math"
 	"strings"
-	"unicode"
 )
 
 type booleanNode struct {
@@ -23,29 +22,26 @@ type booleanParser struct {
 // Whitespace is an implicit OR, except before NOT, where it means AND NOT.
 func parseBoolean(query string) (*booleanNode, error) {
 	var p booleanParser
-	for _, part := range strings.FieldsFunc(query, unicode.IsSpace) {
-		for len(part) > 0 {
-			i := strings.IndexAny(part, "()|&!")
-			if i < 0 {
-				i = len(part)
-			}
-			if i == 0 {
-				i = 1
-			}
-			s := part[:i]
-			part = part[i:]
-			switch strings.ToUpper(s) {
-			case "AND", "&":
-				s = "AND"
-			case "OR", "|":
-				s = "OR"
-			case "NOT", "!":
-				s = "NOT"
-			}
-			p.tokens = append(p.tokens, s)
-			if len(p.tokens) > 512 {
-				return nil, fmt.Errorf("BM25 query exceeds 512 tokens")
-			}
+	for len(query) > 0 {
+		s, rest, err := queryToken(query)
+		if err != nil {
+			return nil, err
+		}
+		query = rest
+		if s == "" {
+			break
+		}
+		switch strings.ToUpper(s) {
+		case "AND", "&":
+			s = "AND"
+		case "OR", "|":
+			s = "OR"
+		case "NOT", "!":
+			s = "NOT"
+		}
+		p.tokens = append(p.tokens, s)
+		if len(p.tokens) > 512 {
+			return nil, fmt.Errorf("BM25 query exceeds 512 tokens")
 		}
 	}
 	root, err := p.expr(1, 0)
@@ -88,7 +84,30 @@ func (p *booleanParser) expr(minPrec, depth int) (*booleanNode, error) {
 		}
 		left = &booleanNode{op: "NOT", left: child}
 	default:
-		for _, t := range parse(s) {
+		atoms, err := queryAtoms(s)
+		if err != nil {
+			return nil, err
+		}
+		if p.pos < len(p.tokens) && isNear(p.tokens[p.pos]) {
+			if p.pos+1 >= len(p.tokens) || len(atoms) != 1 {
+				return nil, fmt.Errorf("NEAR requires two words")
+			}
+			right, err := queryAtoms(p.tokens[p.pos+1])
+			if err != nil || len(right) != 1 || atoms[0].prefix || right[0].prefix || strings.Contains(atoms[0].text, " ") || strings.Contains(right[0].text, " ") {
+				return nil, fmt.Errorf("NEAR requires two exact words")
+			}
+			gap, err := parseGap(p.tokens[p.pos][5:])
+			if err != nil {
+				return nil, err
+			}
+			a, b := atoms[0].text, right[0].text
+			if a > b {
+				a, b = b, a
+			}
+			atoms = []term{{text: a + " " + b, gap: gap, unordered: true}}
+			p.pos += 2
+		}
+		for _, t := range atoms {
 			p.leaves++
 			if p.leaves > 512 {
 				return nil, fmt.Errorf("BM25 expression exceeds 512 terms")
@@ -169,9 +188,9 @@ func (n *booleanNode) match(ord uint32, terms map[term]posting, hits *[]term) bo
 		a := n.left.match(ord, terms, hits)
 		return n.right.match(ord, terms, hits) || a
 	case "exclude":
-		return terms[n.word][ord] == 0
+		return terms[n.word][ord].tf == 0
 	default:
-		if terms[n.word][ord] == 0 {
+		if terms[n.word][ord].tf == 0 {
 			return false
 		}
 		*hits = append(*hits, n.word)
@@ -183,6 +202,9 @@ func (x *Index) booleanScores(ctx context.Context, q string, visits *uint64) (ma
 	root, err := parseBoolean(q)
 	if err != nil {
 		return nil, err
+	}
+	if root.op == "" && strings.Contains(root.word.text, " ") {
+		return x.positionScores(ctx, root.word, visits)
 	}
 	terms := make(map[term]posting)
 	var order, hits []term
@@ -229,7 +251,7 @@ func (x *Index) booleanScores(ctx context.Context, q string, visits *uint64) (ma
 				continue
 			}
 			seen[t] = true
-			scores[ord] += x.contribution(ord, terms[t][ord], idf[t], float64(x.total)/n)
+			scores[ord] += x.contribution(ord, terms[t][ord].tf, idf[t], float64(x.total)/n)
 		}
 	}
 	return scores, nil

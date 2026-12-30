@@ -103,6 +103,9 @@ ORDER BY score DESC LIMIT 10;
 
 Bind `$text` to `auth` to find identifiers such as `HTTPAuth2_token`.
 The identifier tokenizer indexes both the full name and its parts.
+For [phrases and proximity](docs/queries/sql.md#phrases-and-proximity),
+bind `"token cache"` for adjacent words or `token NEAR/2 cache` for either
+order with up to two intervening tokens.
 The [BM25 cookbook recipe](docs/unified-query-cookbook.md#search-documents-with-bm25)
 shows how to filter matches and combine text relevance with vector distance.
 

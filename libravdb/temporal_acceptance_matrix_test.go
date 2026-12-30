@@ -24,6 +24,19 @@ func snapshotAtLatest(t *testing.T, db *Database) *TemporalSnapshot {
 	return snap
 }
 
+// AS OF TIMESTAMP selects the last commit at a tied timestamp. Ensure
+// subsequent writes are distinguishable on clocks with coarse resolution.
+func waitPastSnapshotTime(t *testing.T, ts time.Time) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for !time.Now().After(ts) {
+		if time.Now().After(deadline) {
+			t.Fatal("clock did not advance past base snapshot")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 func resultIDs(results *SearchResults) map[string]bool {
 	ids := make(map[string]bool)
 	if results == nil {
@@ -89,6 +102,7 @@ func TestTemporalAcceptanceMatrix_HistoricalRecordsAndVectorRanking(t *testing.T
 	snap1 := snapshotAtLatest(t, db)
 	defer snap1.Close()
 
+	waitPastSnapshotTime(t, snap1.Timestamp)
 	// Both mutations occur after snap1: one changes an existing version and
 	// one creates a record that must be absent from the historical view.
 	if err := col.Update(ctx, "old", []float32{10, 0, 0}, map[string]interface{}{"version": "v2"}); err != nil {
@@ -288,15 +302,7 @@ func TestTemporalAcceptanceMatrix_HistoricalEpochOverlay(t *testing.T) {
 	baseLSN := baseSnap.LSN
 	baseSnap.Close()
 
-	// Timestamp reads select the latest commit at a tied timestamp.
-	// Ensure the next write actually belongs to a later clock tick.
-	deadline := time.Now().Add(2 * time.Second)
-	for !time.Now().After(baseTime) {
-		if time.Now().After(deadline) {
-			t.Fatal("clock did not advance past base snapshot")
-		}
-		time.Sleep(time.Millisecond)
-	}
+	waitPastSnapshotTime(t, baseTime)
 
 	if err := col.Insert(ctx, "post-snapshot", []float32{0, 0, 1}, nil); err != nil {
 		t.Fatalf("insert post-snapshot: %v", err)
