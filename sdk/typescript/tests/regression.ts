@@ -23,7 +23,7 @@ test('every cgo export is present in the header and native binding', () => {
     const names = readdirSync(dir).filter(f => f.endsWith('.go')).flatMap(f =>
         [...readFileSync(join(dir, f), 'utf8').matchAll(/^\/\/export (\w+)/gm)].map(m => m[1]));
     const header = readFileSync(join(__dirname, '../ext/libravdb.h'), 'utf8');
-    const declared = [...header.matchAll(/^extern (?:char\*|int|void|long long) (\w+)\(/gm)].map(m => m[1]);
+    const declared = [...header.matchAll(/^extern (?:char\*|int|void|long long(?: int)?) (\w+)\(/gm)].map(m => m[1]);
     assert.deepEqual(Object.keys(_lib).sort(), names.sort());
     assert.deepEqual(declared.sort(), names);
 });

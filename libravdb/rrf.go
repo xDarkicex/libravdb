@@ -73,9 +73,10 @@ func (e *Executor) executeRRF(ctx context.Context, plan *optimizer.PhysicalPlan,
 	lexical := make([]preparedFTSPredicate, width)
 	var bmSignals []map[string]float64
 	for i, c := range plan.RRFComponents {
-		if c.Kind == optimizer.RRFComponentFTSRank {
+		switch c.Kind {
+		case optimizer.RRFComponentFTSRank:
 			lexical[i] = preparePlainRank(c.TextQuery)
-		} else if c.Kind == optimizer.RRFComponentBM25 {
+		case optimizer.RRFComponentBM25:
 			if bmSignals == nil {
 				bmSignals = make([]map[string]float64, width)
 			}

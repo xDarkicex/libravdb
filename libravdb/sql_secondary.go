@@ -113,6 +113,9 @@ func (r *sqlIndexRead) checkpoint(p sqlIndexProbe) (map[string][]uint32, bool, e
 	if p.Domain != optimizer.ScalarString || p.Op != lexer.KindEquals || r.table == nil {
 		return nil, false, nil
 	}
+	if _, _, expr := expressionField(p.field); expr {
+		return nil, false, nil
+	}
 	column, err := r.cat.GetColumn(r.table, catalog.HashIdentifier(p.field))
 	if err != nil || column.Type != catalog.TypeString {
 		return nil, false, nil
@@ -155,7 +158,7 @@ func (r *sqlIndexRead) postings(p sqlIndexProbe) (*sqlPostings, error) {
 		x = &sqlPostings{lists: make(map[string][]uint32), reverse: make(map[uint32]string, r.view.Len())}
 		err = r.view.EachMetadata(r.ctx, func(ord uint32, m map[string]any) {
 			r.buildRows++
-			v, ok := recordMetadataValue(m, p.field)
+			v, ok := secondaryValue(m, p.field)
 			if !ok || v == nil {
 				return
 			}
@@ -184,7 +187,7 @@ func (r *sqlIndexRead) postings(p sqlIndexProbe) (*sqlPostings, error) {
 
 func (c *sqlSecondaryCache) refresh(ord uint32, m map[string]any) {
 	for field, x := range c.fields {
-		v, exists := recordMetadataValue(m, field.name)
+		v, exists := secondaryValue(m, field.name)
 		key, valid := optimizer.SecondaryKey(v, field.domain)
 		old, had := x.reverse[ord]
 		if had && valid && key == old {
@@ -237,7 +240,7 @@ func rangeBounds(keys []string, p sqlIndexProbe) (int, int) {
 // still drive this branch and the full WHERE rechecks every omitted condition.
 func (r *sqlIndexRead) probe(clause []sqlIndexProbe, i, budget int) ([]uint32, bool, error) {
 	p := clause[i]
-	if !r.view.Indexed(p.field) {
+	if _, _, expr := expressionField(p.field); !expr && !r.view.Indexed(p.field) {
 		return nil, false, nil
 	}
 	x, err := r.postings(p)
@@ -361,6 +364,9 @@ func (c *Collection) secondaryRows(ctx context.Context, plan *optimizer.Physical
 	if len(clauses) == 0 {
 		return nil, false, nil
 	}
+	return c.readSecondary(ctx, plan, selector, native, clauses)
+}
+func (c *Collection) readSecondary(ctx context.Context, plan *optimizer.PhysicalPlan, selector *scanTopK, native *singlefile.Collection, clauses [][]sqlIndexProbe) ([]Record, bool, error) {
 	cat := c.catalogSnapshot()
 	var table *catalog.TableDef
 	if cat != nil {

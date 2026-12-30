@@ -963,24 +963,31 @@ func (db *Database) virtualIndexedSourceRows(ctx context.Context, src []byte, do
 	}
 	required := virtualRequiredColumns(ctx, alias, table)
 	if scalarPlan(ctx, doc) != nil && len(stmt.Joins) == 0 {
-		if records, used, err := scalarPoint(ctx, col, doc, src, stmt.WhereExpr, params); used {
+		records, used, err := scalarPoint(ctx, col, doc, src, stmt.WhereExpr, params)
+		if !used {
+			records, used, err = db.expressionRows(ctx, col, doc, src, stmt.WhereExpr, params, legacy)
+		}
+		if used {
 			if err != nil || len(records) == 0 {
 				return nil, true, err
 			}
-			r := records[0]
-			values := cloneMetadataForVirtualColumns(r.Metadata, required)
-			if values == nil {
-				values = make(map[string]any)
-			}
-			values["id"] = r.ID
-			if len(r.Vector) > 0 {
-				if name := db.vectorColumnName(table); name != "" {
-					values[name] = r.Vector
+			rows := make([]virtualSQLRow, 0, len(records))
+			for _, r := range records {
+				values := cloneMetadataForVirtualColumns(r.Metadata, required)
+				if values == nil {
+					values = make(map[string]any)
 				}
+				values["id"] = r.ID
+				if len(r.Vector) > 0 {
+					if name := db.vectorColumnName(table); name != "" {
+						values[name] = r.Vector
+					}
+				}
+				row := virtualSQLRow{ID: r.ID, Values: values}
+				qualifyVirtualRow(&row, alias)
+				rows = append(rows, row)
 			}
-			row := virtualSQLRow{ID: r.ID, Values: values}
-			qualifyVirtualRow(&row, alias)
-			return []virtualSQLRow{row}, true, nil
+			return rows, true, nil
 		}
 	}
 	if column, operator, valueRef, ok := virtualJSONContainmentPredicate(src, doc, stmt.WhereExpr); ok {

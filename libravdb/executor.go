@@ -5044,7 +5044,7 @@ func (e *Executor) executeDDL(ctx context.Context, plan *optimizer.PhysicalPlan)
 			}
 			return nil, fmt.Errorf("CREATE INDEX: table %q not found", plan.DDLTableName)
 		}
-		if plan.DDLBM25 != nil && plan.DDLIfNotExists {
+		if (plan.DDLBM25 != nil || plan.DDLIndexFunction != "") && plan.DDLIfNotExists {
 			for _, index := range col.Config().SQLIndexes {
 				if strings.EqualFold(index.Name, plan.DDLIndexName) {
 					return &SearchResults{}, nil
@@ -5142,7 +5142,7 @@ func (e *Executor) executeDDL(ctx context.Context, plan *optimizer.PhysicalPlan)
 			if len(columns) == 0 || plan.DDLIndexName == "" {
 				return nil, fmt.Errorf("CREATE INDEX requires a name and at least one column")
 			}
-			if err := e.persistSQLIndexFields(ctx, col, plan.DDLIndexName, columns, plan.DDLBM25); err != nil {
+			if err := e.persistSQLIndexFields(ctx, col, plan.DDLIndexName, columns, plan.DDLBM25, plan.DDLIndexFunction); err != nil {
 				return nil, err
 			}
 		}
@@ -5334,7 +5334,7 @@ func (e *Executor) executeDDL(ctx context.Context, plan *optimizer.PhysicalPlan)
 // persistSQLIndexFields routes ordinary SQL secondary-index declarations to
 // the same durable metadata posting machinery used by WithIndexedFields. The
 // posting lists remain derived state; only the declaration is WAL-persisted.
-func (e *Executor) persistSQLIndexFields(ctx context.Context, col *Collection, indexName string, columns []string, options *BM25Options) error {
+func (e *Executor) persistSQLIndexFields(ctx context.Context, col *Collection, indexName string, columns []string, options *BM25Options, fn string) error {
 	if e == nil || e.db == nil || col == nil {
 		return fmt.Errorf("CREATE INDEX: invalid collection")
 	}
@@ -5351,6 +5351,22 @@ func (e *Executor) persistSQLIndexFields(ctx context.Context, col *Collection, i
 	}
 	if stored == nil {
 		return fmt.Errorf("CREATE INDEX: collection %q has no persisted configuration", col.name)
+	}
+	if fn != "" {
+		if len(columns) != 1 || strings.EqualFold(columns[0], "id") || strings.EqualFold(columns[0], "uuid") {
+			return fmt.Errorf("expression index requires one text metadata column")
+		}
+		cat := e.db.Catalog()
+		table, err := cat.GetTable(catalog.HashIdentifier(col.name))
+		if err != nil {
+			return err
+		}
+		field, err := cat.GetColumn(table, catalog.HashIdentifier(columns[0]))
+		if err != nil || field.Type != catalog.TypeString {
+			return fmt.Errorf("%s requires a text column", fn)
+		}
+		// Store the canonical expression as the index key, separate from raw metadata postings.
+		columns[0] = fn + "(" + cat.ColumnName(table, field) + ")"
 	}
 	if options != nil {
 		cat := e.db.Catalog()
@@ -5375,10 +5391,10 @@ func (e *Executor) persistSQLIndexFields(ctx context.Context, col *Collection, i
 		if column == "" {
 			return fmt.Errorf("CREATE INDEX: column name must not be empty")
 		}
-		if !e.sqlCollectionColumnExists(col.name, column) {
+		if fn == "" && !e.sqlCollectionColumnExists(col.name, column) {
 			return fmt.Errorf("CREATE INDEX: column %q does not exist on table %q", column, col.name)
 		}
-		if options != nil {
+		if options != nil || fn != "" {
 			continue
 		}
 		found := false
@@ -5406,7 +5422,7 @@ func (e *Executor) persistSQLIndexFields(ctx context.Context, col *Collection, i
 		Name: indexName, Columns: append([]string(nil), columns...), BM25: options.Clone(),
 	})
 	for _, column := range columns {
-		if options != nil {
+		if options != nil || fn != "" {
 			continue
 		}
 		found := false

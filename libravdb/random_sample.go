@@ -46,28 +46,27 @@ func (e *Executor) executeRandomSample(ctx context.Context, col *Collection, pla
 	}
 	predicates := prepareFTSPredicates(plan.FTSPredicates)
 	examined, seen := 0, 0
-	visit := func(rec Record) error {
+	visit := func(rec Record) {
 		examined++
 		if plan.SnapshotLSN != 0 {
 			if !planMatchesSnapshotRecord(plan, &rec) {
-				return nil
+				return
 			}
 		} else if !planMatchesRecord(plan, rec) {
-			return nil
+			return
 		}
 		if !matchesPreparedFTS(rec, predicates) {
-			return nil
+			return
 		}
 		seen++
 		i := reservoirSlot(seen, k, rand.IntN)
 		if k >= 0 && i >= k {
-			return nil
+			return
 		}
 		if i == len(slots.ids) {
 			slots.newSlot()
 		}
 		slots.replace(i, rec, 1)
-		return nil
 	}
 	var err error
 	switch {
@@ -79,7 +78,7 @@ func (e *Executor) executeRandomSample(ctx context.Context, col *Collection, pla
 			return ctx.Err() == nil
 		})
 	case liveRelationalScan(ctx, plan):
-		err = col.scanReadOnly(ctx, visit)
+		err = col.scanReadOnly(ctx, func(rec Record) error { visit(rec); return ctx.Err() })
 	default:
 		var rows []Record
 		rows, err = recordsVisibleInContext(ctx, col)

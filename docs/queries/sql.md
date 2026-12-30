@@ -285,6 +285,24 @@ incrementally. If the change history is insufficient, the next lookup
 rebuilds them. Compare cold and warm executions using `index_build_rows`
 alongside `rows_examined`.
 
+### Expression indexes
+
+Use the same function on the column and the search term for case-insensitive
+identifier lookup. LOWER and UPPER use the SQL evaluator's Unicode mappings.
+
+```sql
+CREATE INDEX by_title ON documents (LOWER(title));
+EXPLAIN ANALYZE SELECT id FROM documents WHERE LOWER(title) = LOWER($q);
+```
+
+A non-unique index can cover LOWER, UPPER or single-argument TRIM on a
+text metadata column. The function must match the declaration. For example,
+`LOWER(title) = 'API'` leaves the literal uppercase. A raw title lookup
+needs its own index. Selective equality can drive a single-table live read,
+including an AND filter. The complete predicate is checked before pagination.
+The declaration survives reopen and the first lookup builds in-memory keys.
+Drop the index before dropping its column.
+
 ## Data manipulation language
 
 ### INSERT

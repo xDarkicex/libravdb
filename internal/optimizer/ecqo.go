@@ -411,8 +411,9 @@ const (
 // PhysicalPlan represents the executable operations derived from the AST.
 // It maps the abstract SQL constructs to LibraVDB's concrete capabilities.
 type PhysicalPlan struct {
-	BM25    *BM25Search
-	DDLBM25 *bm25.Options
+	BM25             *BM25Search
+	DDLIndexFunction string
+	DDLBM25          *bm25.Options
 	// Collection identity
 	CollectionOID  uint32
 	CollectionName string // resolved from source bytes at plan time
@@ -3725,15 +3726,16 @@ func (o *Optimizer) optimizeDropTable(doc *parser.QueryDoc, src []byte) (*Physic
 func (o *Optimizer) optimizeCreateIndex(doc *parser.QueryDoc, src []byte) (*PhysicalPlan, error) {
 	stmt := &doc.CreateIndexStmts[0]
 	plan := &PhysicalPlan{
-		Kind:           QueryKindDDL,
-		DDLKind:        2,
-		DDLBM25:        o.StatementOptions.BM25,
-		DDLIfNotExists: o.StatementOptions.IfNotExists,
-		DDLTableName:   string(src[stmt.TableStart:stmt.TableEnd]),
-		DDLIndexName:   string(src[stmt.IndexStart:stmt.IndexEnd]),
-		DDLColName:     string(src[stmt.ColStart:stmt.ColEnd]),
-		DDLUnique:      stmt.Unique,
-		CollectionName: string(src[stmt.TableStart:stmt.TableEnd]),
+		Kind:             QueryKindDDL,
+		DDLKind:          2,
+		DDLIndexFunction: o.StatementOptions.IndexFunction,
+		DDLBM25:          o.StatementOptions.BM25,
+		DDLIfNotExists:   o.StatementOptions.IfNotExists,
+		DDLTableName:     string(src[stmt.TableStart:stmt.TableEnd]),
+		DDLIndexName:     string(src[stmt.IndexStart:stmt.IndexEnd]),
+		DDLColName:       string(src[stmt.ColStart:stmt.ColEnd]),
+		DDLUnique:        stmt.Unique,
+		CollectionName:   string(src[stmt.TableStart:stmt.TableEnd]),
 	}
 	for _, column := range stmt.Columns {
 		plan.DDLIndexColumns = append(plan.DDLIndexColumns, string(src[column.Start:column.End]))

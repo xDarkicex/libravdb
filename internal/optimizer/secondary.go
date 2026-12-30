@@ -31,9 +31,10 @@ func PlanSecondary(p RelationalPredicate) (SecondaryProbe, bool) {
 			return SecondaryProbe{}, false
 		}
 		if p.Inclusive {
-			if op == lexer.KindGreaterThan {
+			switch op {
+			case lexer.KindGreaterThan:
 				op = lexer.KindGreaterEqual
-			} else if op == lexer.KindLessThan {
+			case lexer.KindLessThan:
 				op = lexer.KindLessEqual
 			}
 		}

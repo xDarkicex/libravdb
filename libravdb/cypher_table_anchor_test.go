@@ -41,7 +41,11 @@ func TestTableAnchorSharedGraph(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ep.Rollback(ctx)
+	defer func() {
+		if err := ep.Rollback(ctx); err != nil {
+			t.Error(err)
+		}
+	}()
 	if err = ep.Update(ctx, "entities", "b", nil, map[string]any{"kind": "modified"}); err != nil {
 		t.Fatal(err)
 	}

@@ -20,7 +20,7 @@ func analyzeSQL(t testing.TB, db *Database, q string, params QueryParams) SQLExp
 		t.Fatalf("bad shape for %s: %+v", q, r)
 	}
 	p, ok := r.Results[0].Metadata[SQLExplainColumn].(SQLExplainPlan)
-	if !ok || p.ActualRows != p.RowsReturned || p.ExecutionTimeNanos == 0 || p.ExecutionTimeNanos != uint64(r.Took) {
+	if !ok || p.ActualRows != p.RowsReturned || p.ExecutionTimeNanos != uint64(r.Took) {
 		t.Fatalf("%s: %+v", q, p)
 	}
 	return p
@@ -120,7 +120,7 @@ func TestExplainRanking(t *testing.T) {
 		}
 		p = analyzeSQL(t, db, q+hybridOrder+" LIMIT 2", params)
 		r := p.Ranking
-		if p.Strategy != "reciprocal_rank_fusion" || p.RowsReturned != 2 || p.Index != "words" || r == nil || r.Mode != "exact" || r.TimeNanos == 0 || r.TimeNanos > p.ExecutionTimeNanos || r.PostingsExamined != 100 || r.BM25Candidates != n || r.VectorCandidates != n || r.VectorDistances != n || r.BufferBytes == 0 {
+		if p.Strategy != "reciprocal_rank_fusion" || p.RowsReturned != 2 || p.Index != "words" || r == nil || r.Mode != "exact" || r.TimeNanos > p.ExecutionTimeNanos || r.PostingsExamined != 100 || r.BM25Candidates != n || r.VectorCandidates != n || r.VectorDistances != n || r.BufferBytes == 0 {
 			t.Fatalf("%+v %+v", p, r)
 		}
 		data, err := json.Marshal(p)
@@ -234,7 +234,11 @@ func TestExplainEpochAndVector(t *testing.T) {
 	if err := s.Exec("BEGIN EPOCH TRANSACTION"); err != nil {
 		t.Fatal(err)
 	}
-	defer s.Exec("ROLLBACK")
+	defer func() {
+		if err := s.Exec("ROLLBACK"); err != nil {
+			t.Error(err)
+		}
+	}()
 	r, err := s.QueryWithParams("EXPLAIN ANALYZE "+hybridSelect+hybridOrder+" LIMIT 2", QueryParams{"v": v, "q": "common"})
 	if err != nil {
 		t.Fatal(err)

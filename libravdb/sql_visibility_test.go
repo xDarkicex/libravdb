@@ -93,7 +93,11 @@ func TestSQLPeerVisibility(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer epoch.Rollback(ctx)
+	defer func() {
+		if err := epoch.Rollback(ctx); err != nil {
+			t.Error(err)
+		}
+	}()
 	exec(t, a, "DELETE FROM nodes WHERE id='c'")
 	var readers sync.WaitGroup
 	for range 8 {

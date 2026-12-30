@@ -45,9 +45,11 @@ jobs:
       # Run functional tests in full. The benchmark package also contains
       # long throughput experiments that opt out in short mode.
       - run: |
-          $packages = go list ./... | Where-Object { $_ -notmatch '/benchmark(/|$)' }
+          $packages = go list ./... | Where-Object { $_ -notmatch '/(benchmark|tests)(/|$)' }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           go test -timeout=20m $packages
+      # Keep the durable insert timing check isolated from other disk-heavy packages.
+      - run: go test -timeout=20m ./tests/...
       - run: go test -short -timeout=10m ./benchmark/...
       - run: go -C compat/postgres test -timeout=10m ./...
 

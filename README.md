@@ -111,6 +111,7 @@ shows how to filter matches and combine text relevance with vector distance.
 | I want to… | Start here |
 | --- | --- |
 | Define tables, join rows, aggregate or use window functions | [Supported SQL](docs/queries/sql.md) |
+| Look up identifiers regardless of case | [Expression indexes](docs/queries/sql.md#expression-indexes) |
 | Speed up equality, IN and range filters | [Secondary index planning](docs/queries/sql.md#secondary-index-planning) |
 | Inspect scans, index lookups and ranking work | [EXPLAIN ANALYZE](docs/queries/sql.md#explain-analyze) |
 | Rank text or code identifiers across weighted columns | [Persistent BM25 search](docs/queries/sql.md#persistent-bm25-search) |
