@@ -213,6 +213,7 @@ type VectorOperatorProjection struct {
 // rank fusion expression. The executor evaluates all components over the
 // same candidate set and fuses their deterministic ranks.
 type RRFComponent struct {
+	Weight      float64
 	Kind        uint8
 	Ascending   bool // lower-is-better, e.g. VECTOR_DISTANCE
 	Vector      []float32
@@ -2055,7 +2056,7 @@ func (o *Optimizer) lowerEdgePredicateComparison(doc *parser.QueryDoc, src []byt
 	name := string(src[left.Start:left.End])
 	switch {
 	case strings.EqualFold(name, "weight"):
-		value, err := o.edgeWeightValue(doc, src, be.Right)
+		value, err := o.numericWeight(doc, src, be.Right, "edge weight predicate")
 		if err != nil {
 			return graph.EdgePredicateNode{}, err
 		}
@@ -2174,12 +2175,12 @@ func (o *Optimizer) edgeKindValue(doc *parser.QueryDoc, src []byte, ref parser.N
 	return "", fmt.Errorf("edge type predicate requires a string or identifier value")
 }
 
-func (o *Optimizer) edgeWeightValue(doc *parser.QueryDoc, src []byte, ref parser.NodeRef) (float64, error) {
+func (o *Optimizer) numericWeight(doc *parser.QueryDoc, src []byte, ref parser.NodeRef, label string) (float64, error) {
 	if ref.Kind == parser.NodeKindNumber && ref.ID >= 0 && int(ref.ID) < len(doc.Numbers) {
 		n := doc.Numbers[ref.ID]
 		value, err := strconv.ParseFloat(string(src[n.Start:n.End]), 64)
 		if err != nil || math.IsNaN(value) || math.IsInf(value, 0) {
-			return 0, fmt.Errorf("edge weight predicate requires a finite numeric value")
+			return 0, fmt.Errorf("%s requires a finite numeric value", label)
 		}
 		return value, nil
 	}
@@ -2196,7 +2197,7 @@ func (o *Optimizer) edgeWeightValue(doc *parser.QueryDoc, src []byte, ref parser
 			}
 		}
 	}
-	return 0, fmt.Errorf("edge weight predicate requires a numeric literal or bound parameter")
+	return 0, fmt.Errorf("%s requires a numeric literal or bound parameter", label)
 }
 
 func edgeWeightOperator(kind lexer.Kind) (graph.WeightOp, bool) {
@@ -2257,7 +2258,12 @@ func (o *Optimizer) lowerRRF(doc *parser.QueryDoc, src []byte, ref parser.NodeRe
 	plan.RRFComponents = make([]RRFComponent, 0, fn.ArgsCount)
 	for i := int32(0); i < fn.ArgsCount; i++ {
 		arg := doc.FunctionArgs[fn.ArgsStart+i]
-		component, err := o.lowerRRFComponent(doc, src, arg)
+		signal, weight, err := WeightedSignal(doc, src, arg, o.boundParams)
+		if err != nil {
+			return fmt.Errorf("RRF signal %d: %w", i+1, err)
+		}
+		component, err := o.lowerRRFComponent(doc, src, signal)
+		component.Weight = weight
 		if err != nil {
 			return fmt.Errorf("RRF signal %d: %w", i+1, err)
 		}
@@ -2271,6 +2277,29 @@ func (o *Optimizer) lowerRRF(doc *parser.QueryDoc, src []byte, ref parser.NodeRe
 		}
 	}
 	return nil
+}
+
+// WeightedSignal unwraps one optional WEIGHT(signal, multiplier) in RRF.
+func WeightedSignal(doc *parser.QueryDoc, src []byte, arg parser.NodeRef, params *ParameterSet) (parser.NodeRef, float64, error) {
+	if arg.Kind != parser.NodeKindFunctionExpr {
+		return arg, 1, nil
+	}
+	f := doc.FunctionExprs[arg.ID]
+	if !asciiEqualFold(src[f.NameStart:f.NameEnd], []byte("WEIGHT")) {
+		return arg, 1, nil
+	}
+	if f.HasWindow || f.ArgsCount != 2 {
+		return arg, 0, fmt.Errorf("expected WEIGHT(signal, multiplier)")
+	}
+	o := Optimizer{boundParams: params}
+	weight, err := o.numericWeight(doc, src, doc.FunctionArgs[f.ArgsStart+1], "RRF weight")
+	if err != nil {
+		return arg, 0, err
+	}
+	if weight <= 0 || weight > math.MaxFloat32 {
+		return arg, 0, fmt.Errorf("RRF weight must be positive and fit float32")
+	}
+	return doc.FunctionArgs[f.ArgsStart], weight, nil
 }
 
 func (o *Optimizer) lowerRRFComponent(doc *parser.QueryDoc, src []byte, ref parser.NodeRef) (RRFComponent, error) {

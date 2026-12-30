@@ -100,7 +100,7 @@ func executeHybridRRF(ctx context.Context, col *Collection, plan *optimizer.Phys
 			}
 			return hit, true
 		}
-		page, err := hybridWindow(ctx, view, scores, candidate, rrfConstant(plan.RRFK), offset, window, stats)
+		page, err := hybridWindow(ctx, view, scores, candidate, rrfConstant(plan.RRFK), vector.Weight, text.Weight, offset, window, stats)
 		if err != nil {
 			return err
 		}
@@ -120,7 +120,7 @@ func executeHybridRRF(ctx context.Context, col *Collection, plan *optimizer.Phys
 
 // hybridWindow ranks every lexical match and retains the best window
 // non-matches. The live view caps window before any allocations.
-func hybridWindow(ctx context.Context, view singlefile.BM25View, scores map[uint32]float64, candidate func(uint32) (hybridHit, bool), k float64, offset, window int, stats *SQLExplainRanking) ([]rankedHit, error) {
+func hybridWindow(ctx context.Context, view singlefile.BM25View, scores map[uint32]float64, candidate func(uint32) (hybridHit, bool), k, vectorWeight, textWeight float64, offset, window int, stats *SQLExplainRanking) ([]rankedHit, error) {
 	lexical := make([]hybridHit, 0, len(scores))
 	for ord, score := range scores {
 		if err := ctx.Err(); err != nil {
@@ -137,7 +137,7 @@ func hybridWindow(ctx context.Context, view singlefile.BM25View, scores map[uint
 	}
 	slices.SortFunc(lexical, func(a, b hybridHit) int { return byRelevance(a.rankedHit, b.rankedHit) })
 	for i := range lexical {
-		lexical[i].score = 1 / (k + float64(i+1))
+		lexical[i].score = textWeight / (k + float64(i+1))
 	}
 	slices.SortFunc(lexical, byVector)
 
@@ -179,7 +179,7 @@ func hybridWindow(ctx context.Context, view singlefile.BM25View, scores map[uint
 	winners := bestK[rankedHit]{k: window, items: make([]rankedHit, 0, min(window, len(others.items)+len(lexical))), compare: byRelevance}
 	for i, h := range others.sorted() {
 		if h.valid {
-			h.score = 1 / (k + float64(i+1+h.ahead))
+			h.score = vectorWeight / (k + float64(i+1+h.ahead))
 		}
 		winners.offer(h.rankedHit)
 	}
@@ -189,7 +189,7 @@ func hybridWindow(ctx context.Context, view singlefile.BM25View, scores map[uint
 	for i, h := range lexical {
 		ahead += h.ahead
 		if h.valid {
-			h.score += 1 / (k + float64(i+1+ahead))
+			h.score += vectorWeight / (k + float64(i+1+ahead))
 		}
 		winners.offer(h.rankedHit)
 	}

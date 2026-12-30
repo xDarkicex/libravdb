@@ -2,6 +2,13 @@
 
 All releases follow [Go module versioning](https://go.dev/doc/modules/version-numbers). The Go module path is `github.com/xDarkicex/libravdb` (major version 1). Human release numbers are mapped to Go module versions below.
 
+## 1.6.73 - 2026-12-30
+
+### Weighted reciprocal rank fusion
+
+- Accept positive literal and bound weights in RRF. Apply each multiplier to its reciprocal rank in the live hybrid, exhaustive and mixed query paths.
+- Compare paginated live results with exhaustive epoch rankings across prepared weight changes. Test uniform score scaling and reject invalid weights.
+
 ## 1.6.72 - 2026-12-30
 
 ### Boolean BM25 search

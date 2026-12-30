@@ -27,7 +27,7 @@ type rrfCandidate struct {
 // executeRRF evaluates true reciprocal-rank fusion over the candidate set
 // produced by relational and graph predicates. Each signal receives its own
 // deterministic ranking (distance ascending; lexical/centrality descending),
-// and the fused score is the sum of 1/(k+rank).
+// and the fused score is the sum of weight/(k+rank).
 func (e *Executor) executeRRF(ctx context.Context, plan *optimizer.PhysicalPlan, snapshotLSN uint64) (*SearchResults, error) {
 	if plan == nil || !plan.HasRRF || len(plan.RRFComponents) < 2 {
 		return nil, fmt.Errorf("invalid RRF plan")
@@ -136,7 +136,7 @@ func (e *Executor) executeRRF(ctx context.Context, plan *optimizer.PhysicalPlan,
 	}
 	k := rrfConstant(plan.RRFK)
 	for componentIndex, component := range plan.RRFComponents {
-		addRankSignal(candidates, componentIndex, component.Ascending, k, func(i int) string { return candidates[i].record.ID })
+		addRankSignal(candidates, componentIndex, component.Ascending, k, component.Weight, func(i int) string { return candidates[i].record.ID })
 	}
 
 	// Every signal must rank the entire candidate set. Only the final
@@ -445,7 +445,7 @@ func recordMetadataValue(metadata map[string]interface{}, name string) (interfac
 	return nil, false
 }
 
-func addRankSignal(candidates []rrfCandidate, componentIndex int, ascending bool, k float64, tieKey func(int) string) {
+func addRankSignal(candidates []rrfCandidate, componentIndex int, ascending bool, k, weight float64, tieKey func(int) string) {
 	indices := make([]int, 0, len(candidates))
 	for i := range candidates {
 		if candidates[i].valid[componentIndex] {
@@ -464,7 +464,7 @@ func addRankSignal(candidates []rrfCandidate, componentIndex int, ascending bool
 		return tieKey(indices[i]) < tieKey(indices[j])
 	})
 	for rank, candidateIndex := range indices {
-		candidates[candidateIndex].score += 1.0 / (k + float64(rank+1))
+		candidates[candidateIndex].score += weight / (k + float64(rank+1))
 	}
 }
 
@@ -484,7 +484,11 @@ func (db *Database) rankMixedRows(ctx context.Context, src []byte, doc *parser.Q
 		}
 		candidates[i] = rrfCandidate{values: values[i : i+1], valid: valid[i : i+1]}
 	}
-	for _, arg := range args {
+	for _, raw := range args {
+		arg, weight, err := optimizer.WeightedSignal(doc, src, raw, params)
+		if err != nil {
+			return nil, err
+		}
 		asc := arg.Kind == parser.NodeKindVectorFunc || nodeHasVectorDistanceExpression(doc, arg)
 		vector := arg.Kind == parser.NodeKindVectorFunc
 		if vector {
@@ -548,7 +552,7 @@ func (db *Database) rankMixedRows(ctx context.Context, src []byte, doc *parser.Q
 				c.values[0], c.valid[0] = score, true
 			}
 		}
-		addRankSignal(candidates, 0, asc, defaultRRFK, func(i int) string { return rows[i].ID })
+		addRankSignal(candidates, 0, asc, defaultRRFK, weight, func(i int) string { return rows[i].ID })
 	}
 	scores := make([]float64, len(rows))
 	for i := range candidates {

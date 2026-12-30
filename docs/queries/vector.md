@@ -59,6 +59,24 @@ LIMIT 10;
 `GRAPH_CENTRALITY` may be included as a third ranking signal for graph-backed
 collections.
 
+### Weighted reciprocal rank fusion
+
+Wrap a signal with `WEIGHT(signal, multiplier)` to change its contribution
+to RRF. Each signal defaults to weight 1. A weight must be a finite positive
+numeric literal or bound number no larger than the largest finite float32.
+
+```sql
+SELECT id, RRF(VECTOR_DISTANCE(embedding, $v),
+               WEIGHT(BM25('words', $q), 2)) AS score
+FROM articles ORDER BY score DESC LIMIT 10;
+```
+
+Here a text match at rank one contributes 2/61. A vector hit at rank one
+contributes 1/61. The multiplier affects the final sum and leaves the
+ordering within each signal intact. To tune prepared queries, bind a
+parameter in place of 2. The same wrapper applies to FTS_RANK and graph
+signals where supported by RRF.
+
 ### Exact BM25 and vector fusion
 
 Use a [persistent BM25 index](sql.md#persistent-bm25-search) to combine
@@ -78,7 +96,7 @@ LIMIT 10 OFFSET 0;
 
 Bind `$v` to a query vector and `$q` to text such as `auth* OR login*`.
 The BM25 score uses whole-corpus statistics. SQL filters determine which
-rows enter each ranking. Each signal contributes `1 / (60 + rank)`, starting
+rows enter each ranking. Each signal contributes `weight / (60 + rank)`, starting
 at rank one. A missing signal contributes zero. Ties use ascending row ID.
 
 For live single-table queries with BM25 and one vector signal, the engine

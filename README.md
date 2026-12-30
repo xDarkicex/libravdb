@@ -111,6 +111,7 @@ shows how to filter matches and combine text relevance with vector distance.
 | I want to… | Start here |
 | --- | --- |
 | Define tables, join rows, aggregate or use window functions | [Supported SQL](docs/queries/sql.md) |
+| Tune hybrid rankings | [Weighted RRF](docs/queries/vector.md#weighted-reciprocal-rank-fusion) |
 | Combine terms and exclude matches | [Boolean BM25](docs/queries/sql.md#persistent-bm25-search) |
 | Find misspelled identifiers | [Trigram and fuzzy search](docs/queries/sql.md#trigram-and-fuzzy-search) |
 | Look up identifiers regardless of case | [Expression indexes](docs/queries/sql.md#expression-indexes) |
