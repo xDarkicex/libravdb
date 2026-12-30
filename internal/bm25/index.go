@@ -213,6 +213,12 @@ func (x *Index) lookup(ctx context.Context, t term, visits *uint64) (posting, er
 	return matches, nil
 }
 
+func (x *Index) contribution(ord uint32, tf, idf, avg float64) float64 {
+	const k1, b = 1.2, 0.75
+	norm := k1 * (1 - b + b*float64(x.lengths[ord])/avg)
+	return idf * (tf * (k1 + 1)) / (tf + norm)
+}
+
 // Scores uses positive Robertson IDF and weighted term frequency before
 // saturation. Corpus statistics include all visible rows, before SQL filters.
 func (x *Index) Scores(ctx context.Context, query string) (map[uint32]float64, error) {
@@ -221,9 +227,16 @@ func (x *Index) Scores(ctx context.Context, query string) (map[uint32]float64, e
 
 // ScoresWithVisits counts posting entries before prefix matches are merged.
 func (x *Index) ScoresWithVisits(ctx context.Context, query string, visits *uint64) (map[uint32]float64, error) {
-	const k1, b = 1.2, 0.75
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if strings.ContainsAny(query, "()|&!") {
+		return x.booleanScores(ctx, query, visits)
+	}
+	for _, word := range strings.Fields(query) {
+		if strings.EqualFold(word, "and") || strings.EqualFold(word, "not") || strings.EqualFold(word, "or") {
+			return x.booleanScores(ctx, query, visits)
+		}
 	}
 	if x.total == 0 {
 		return nil, nil
@@ -242,8 +255,7 @@ func (x *Index) ScoresWithVisits(ctx context.Context, query string, visits *uint
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			norm := k1 * (1 - b + b*float64(x.lengths[ord])/avg)
-			scores[ord] += idf * (tf * (k1 + 1)) / (tf + norm)
+			scores[ord] += x.contribution(ord, tf, idf, avg)
 		}
 	}
 	return scores, nil

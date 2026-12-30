@@ -2,6 +2,13 @@
 
 All releases follow [Go module versioning](https://go.dev/doc/modules/version-numbers). The Go module path is `github.com/xDarkicex/libravdb` (major version 1). Human release numbers are mapped to Go module versions below.
 
+## 1.6.72 - 2026-12-30
+
+### Boolean BM25 search
+
+- Combine terms and prefixes with AND, OR, NOT and parentheses. Keep whitespace alternatives and support symbolic operators. Exclusions filter without adding rank and duplicate terms score once.
+- Exercise precedence, Unicode tokenization, malformed input, negation, nested groups and SQL bindings. Existing BM25 indexes need no rebuild.
+
 ## 1.6.71 - 2026-12-30
 
 ### Trigram and fuzzy search

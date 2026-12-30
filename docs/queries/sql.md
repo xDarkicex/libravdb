@@ -1066,7 +1066,18 @@ LIMIT 10 OFFSET 0;
 Bind `$q` to `auth` for an exact token or `"auth"* OR "login"*` for two
 prefixes. Whitespace, `OR` and `|` separate alternatives. Both `auth*` and
 `auth:*` match prefixes. Quotes around individual terms are optional.
-The query language has no phrase, negation or stemming operators.
+Boolean operators are case-insensitive. Bind the whole expression as one
+query string, for example `(auth* OR login) AND service NOT deprecated`.
+`NOT` (`!`) binds first, then `AND` (`&`), then `OR` (`|`). A term followed
+by NOT implies AND NOT. Parentheses override precedence. Quote a single
+operator word such as `"and"` to search for it literally. Quotes do not
+enable positional phrase matching.
+
+Each distinct positive term in a satisfied branch scores once. Exclusions
+never add points. A pure exclusion such as `NOT deprecated` considers
+the full visible corpus and returns matching rows with score zero.
+Boolean expressions allow up to 512 tokens and 64 nesting levels.
+Unbalanced groups and missing operands return errors.
 
 - The default `simple` tokenizer lowercases words made of Unicode letters,
   digits and underscores. The `identifier` tokenizer also indexes components

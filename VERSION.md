@@ -1,7 +1,7 @@
-# LibraVDB 1.6.71
+# LibraVDB 1.6.72
 
-The Go module tag is `v1.6.71`. The TypeScript and Python SDKs use version `1.6.71` and the same native engine.
+The Go module tag is `v1.6.72`. The TypeScript and Python SDKs use version `1.6.72` and the same native engine.
 
-[Trigram and fuzzy search](docs/queries/sql.md#trigram-and-fuzzy-search) combine indexed TRIGRAM_SIMILARITY thresholds with FUZZY_MATCH and Unicode LEVENSHTEIN for identifier search. Rebuild native SDK libraries when upgrading from source.
+[Boolean BM25 search](docs/queries/sql.md#persistent-bm25-search) supports AND, OR, NOT and grouped prefix queries through the existing BM25 query parameter. Rebuild native SDK libraries when upgrading from source.
 
 See the [changelog](CHANGELOG.md) and [Python installation instructions](sdk/python/README.md).
