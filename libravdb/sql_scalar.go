@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/rand/v2"
 	"strings"
 	"unicode/utf8"
 
@@ -20,7 +21,8 @@ type scalarSpec struct {
 }
 
 var relationalFunctions = map[string]scalarSpec{
-	"lower": {1, 1, catalog.TypeString}, "upper": {1, 1, catalog.TypeString}, "trim": {1, 2, catalog.TypeString},
+	"random": {0, 0, catalog.TypeFloat},
+	"lower":  {1, 1, catalog.TypeString}, "upper": {1, 1, catalog.TypeString}, "trim": {1, 2, catalog.TypeString},
 	"length": {1, 1, catalog.TypeBigInt}, "substr": {2, 3, catalog.TypeString}, "substring": {2, 3, catalog.TypeString},
 	"replace": {3, 3, catalog.TypeString}, "coalesce": {1, math.MaxInt, 0}, "nullif": {2, 2, 0},
 	"abs": {1, 1, 0}, "round": {1, 2, catalog.TypeFloat}, "ceil": {1, 1, catalog.TypeFloat}, "floor": {1, 1, catalog.TypeFloat},
@@ -62,6 +64,10 @@ func usesRelationalScalars(src []byte, doc *parser.QueryDoc) bool {
 			return true
 		}
 	}
+	return usesScalarArithmetic(doc)
+}
+
+func usesScalarArithmetic(doc *parser.QueryDoc) bool {
 	for _, b := range doc.BinaryExprs {
 		if scalarArithmetic(b.Operator) {
 			return true
@@ -153,6 +159,8 @@ func (db *Database) scalarCall(ctx context.Context, src []byte, doc *parser.Quer
 
 func applyScalar(name string, args []any) (any, error) {
 	switch name {
+	case "random":
+		return rand.Float64(), nil
 	case "coalesce":
 		return nil, nil
 	case "nullif":

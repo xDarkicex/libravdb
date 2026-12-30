@@ -1241,6 +1241,9 @@ func (e *Executor) executeRelationalAtLSN(ctx context.Context, plan *optimizer.P
 	if err != nil {
 		return nil, err
 	}
+	if plan.RandomOrder {
+		return e.executeRandomSample(ctx, col, plan)
+	}
 	if plan.BM25 != nil {
 		return e.executeBM25(ctx, col, plan)
 	}
@@ -2325,6 +2328,9 @@ func (e *Executor) executeRelational(ctx context.Context, plan *optimizer.Physic
 	col, err := e.db.GetCollection(plan.CollectionName)
 	if err != nil {
 		return nil, err
+	}
+	if plan.RandomOrder {
+		return e.executeRandomSample(ctx, col, plan)
 	}
 	if plan.BM25 != nil {
 		return e.executeBM25(ctx, col, plan)

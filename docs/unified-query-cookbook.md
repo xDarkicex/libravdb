@@ -15,6 +15,7 @@ earlier states.
 | [Which evidence qualified at a past commit?](#rank-historical-evidence-by-causal-lineage) | SQL, vector ranking, graph traversal, causal lineage and snapshots, with a separate fixture |
 | [Which neighbors are eligible?](#rank-eligible-neighbors) | SQL filters, graph bindings, vector distance, optional matches |
 | [How do I get the best result for each seed?](#rank-per-seed) | Correlated CALL, native MATCH in a CTE, window functions |
+| [How do I spot-check local documents?](#sample-documents) | Tenant filters, random sampling, bound limits |
 | [How do I combine keyword and vector search?](#search-documents-with-bm25) | Persistent BM25, prefix search, tenant filters, reciprocal rank fusion |
 | [Which results have several kinds of support?](#combine-ranking-signals) | Graph counts, lexical relevance, vector distance, reciprocal rank fusion |
 | [How do I merge two candidate sources?](#merge-candidate-sources) | Graph blocks, relational results, UNION |
@@ -182,6 +183,23 @@ FROM paths ORDER BY seed, rn
 
 Expect `c` at position 1 for each seed. Window functions let the caller
 inspect the runners-up as well as the winner.
+
+## Sample documents
+
+Bind `$k` to `2` to pick two local documents for review.
+
+```sql
+SELECT id, kind
+FROM docs
+WHERE tenant = 'local'
+ORDER BY RANDOM()
+LIMIT $k;
+```
+
+Expect two different IDs drawn from `a`, `b` and `d`. The foreign invoice
+`c` is excluded before sampling. Running the query again may return the
+same pair. See [random sampling](queries/sql.md#random-sampling) for
+memory use and pagination.
 
 ## Search documents with BM25
 

@@ -2,6 +2,14 @@
 
 All releases follow [Go module versioning](https://go.dev/doc/modules/version-numbers). The Go module path is `github.com/xDarkicex/libravdb` (major version 1). Human release numbers are mapped to Go module versions below.
 
+## 1.6.66 - 2026-12-30
+
+### Random sampling
+
+- Add [random sampling](docs/queries/sql.md#random-sampling) with `ORDER BY RANDOM() LIMIT $k` and scalar `RANDOM()` values in `[0, 1)`. Plain single-table reads sample without replacement in one pass and shuffle the retained rows. Prepared executions draw fresh samples.
+- Reject invalid bound limits and offsets in scalar queries. Cover uniform selection, filtering, distinct values, pagination, historical reads, staged writes, concurrent execution and TypeScript bindings in regression tests.
+- Sampling 10 of 10,000 rows took 0.52 ms and allocated 12.6 kB per query, compared with 27.06 ms and 153.9 MB for fetching both projected columns for all rows and shuffling in Go. Reproduce the five-run medians on an Apple M2 with `go test ./libravdb -run '^$' -bench '^BenchmarkRandomSample$' -benchmem -benchtime=300ms -count=5`.
+
 ## 1.6.65 - 2026-12-30
 
 ### Native prepared statements

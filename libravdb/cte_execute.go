@@ -690,6 +690,14 @@ func (db *Database) executeSubquerySelect(ctx context.Context, src []byte, doc *
 	stmt := &doc.SelectStmts[root]
 	if usesRelationalScalars(src, doc) {
 		var err error
+		// Reject invalid bounds before evaluating rows. The virtual executor
+		// otherwise interprets an invalid parameter as an omitted clause.
+		if stmt.LimitExpr.Kind != parser.NodeKindUnknown && virtualClauseInt(doc, src, stmt.Limit, stmt.LimitExpr, params) < 0 {
+			return nil, fmt.Errorf("LIMIT must be a non-negative integer")
+		}
+		if stmt.OffsetExpr.Kind != parser.NodeKindUnknown && virtualClauseInt(doc, src, stmt.Offset, stmt.OffsetExpr, params) < 0 {
+			return nil, fmt.Errorf("OFFSET must be a non-negative integer")
+		}
 		ctx, err = prepareScalars(ctx, src, doc, params, false)
 		if err != nil {
 			return nil, err
@@ -1977,7 +1985,7 @@ func virtualSelectHasScalarExpressions(src []byte, doc *parser.QueryDoc, stmt *p
 	if doc == nil || stmt == nil {
 		return false
 	}
-	if len(doc.VectorFuncs) == 0 && usesRelationalScalars(src, doc) {
+	if len(doc.VectorFuncs) == 0 && usesRelationalScalars(src, doc) && !physicalRandomOrder(src, doc, stmt) {
 		return true
 	}
 	for i := int32(0); i < stmt.ProjectionsCount; i++ {

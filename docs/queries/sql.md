@@ -528,6 +528,31 @@ Supported query features include qualified identifiers, aliases, `SELECT *`,
 scalar expressions, deterministic ordering, `OFFSET`, and `LIMIT`. `ORDER BY`
 may refer to a projected alias.
 
+### Random sampling
+
+Use `ORDER BY RANDOM() LIMIT $k` to sample rows without replacement.
+Bind `$k` to a nonnegative integer. PostgreSQL clients can use `$1`.
+
+```sql
+SELECT id, title
+FROM documents
+WHERE category = 'graph'
+ORDER BY RANDOM()
+LIMIT $k;
+```
+
+The filter determines the population. A limit of zero returns no rows.
+If fewer than `$k` rows qualify, the query returns all of them in random
+order. Omit the limit for a full shuffle. Each execution draws a fresh
+sample, even with a prepared statement. Separate executions can overlap,
+so `OFFSET` does not provide stable pages.
+
+For a plain single-table read with a limit, the engine scans eligible
+rows once and keeps at most `$k` candidates in a reservoir. A final shuffle
+randomizes their order. `DISTINCT` requires deduplication before sampling.
+Complex expressions and transaction overlays can materialize additional
+rows. A snapshot fixes the eligible data while the draw remains random.
+
 ### Predicates and scalar expressions
 
 The relational predicate surface includes:
@@ -566,6 +591,7 @@ LIMIT 20;
 
 | Function | Behavior |
 | --- | --- |
+| `RANDOM()` | A fresh pseudorandom floating-point value in `[0, 1)` per evaluation |
 | `LOWER(text)`, `UPPER(text)` | Unicode case conversion |
 | `LENGTH(text)` | Number of Unicode code points |
 | `TRIM(text [, characters])` | Remove spaces or any of the supplied characters from both ends |

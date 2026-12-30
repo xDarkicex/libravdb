@@ -473,10 +473,11 @@ type PhysicalPlan struct {
 	FTSError           string
 	PredicateError     string
 
-	OrderBy  string // column name for ORDER BY (empty = none)
-	IsDesc   bool   // ORDER BY DESC
-	Distinct bool   // SELECT DISTINCT projection deduplication
-	Offset   int    // rows to skip after projection/order, before LIMIT
+	RandomOrder bool   // ORDER BY RANDOM() samples without replacement
+	OrderBy     string // column name for ORDER BY (empty = none)
+	IsDesc      bool   // ORDER BY DESC
+	Distinct    bool   // SELECT DISTINCT projection deduplication
+	Offset      int    // rows to skip after projection/order, before LIMIT
 
 	// Vector function projections — populated when a SELECT list contains
 	// SIMILARITY(...) or VECTOR_DISTANCE(...). Each entry pairs the projected
@@ -1081,6 +1082,12 @@ func (o *Optimizer) optimize(doc *parser.QueryDoc, src []byte, legacyParams map[
 		id := &doc.Identifiers[stmt.OrderBy.ID]
 		plan.OrderBy = string(src[id.Start:id.End])
 		plan.IsDesc = stmt.IsDesc
+	} else if stmt.OrderBy.Kind == parser.NodeKindFunctionExpr {
+		f := doc.FunctionExprs[stmt.OrderBy.ID]
+		if !strings.EqualFold(string(src[f.NameStart:f.NameEnd]), "random") || f.ArgsCount != 0 || f.HasWindow || len(stmt.OrderTerms) != 1 {
+			return nil, fmt.Errorf("unsupported ORDER BY expression")
+		}
+		plan.RandomOrder = true
 	} else if stmt.OrderBy.Kind != parser.NodeKindUnknown {
 		return nil, fmt.Errorf("unsupported ORDER BY expression")
 	}
@@ -1381,6 +1388,9 @@ func (o *Optimizer) optimize(doc *parser.QueryDoc, src []byte, legacyParams map[
 		plan.Kind = QueryKindAggregate
 	}
 
+	if plan.RandomOrder && (plan.Kind != QueryKindRelational || plan.BM25 != nil || len(plan.GraphJoins) > 0 || catalog.IsSystemTableOID(plan.CollectionOID)) {
+		return nil, fmt.Errorf("ORDER BY RANDOM() requires a relational table")
+	}
 	if search := plan.BM25; search != nil {
 		if plan.Kind != QueryKindRelational || plan.Distinct || len(plan.GraphJoins) > 0 || len(stmt.OrderTerms) > 1 || len(plan.FTSProjections)+len(plan.FTSRankProjections) > 0 {
 			return nil, fmt.Errorf("BM25 requires a single-table relational SELECT")

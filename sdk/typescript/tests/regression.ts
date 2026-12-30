@@ -221,3 +221,21 @@ test('C ABI rejects stale statement IDs after finalize and database close', t =>
     db.close();
     assert.throws(() => execute(second), SQLError);
 });
+
+test('prepared random samples return the requested number of distinct files', t => {
+    const { db } = fixture(t);
+    db.query('CREATE TABLE file_edge_stats (id TEXT PRIMARY KEY, file_path TEXT, infile_count INT)');
+    db.query("INSERT INTO file_edge_stats (id,file_path,infile_count) VALUES ('a','a.ts',1),('b','b.ts',2),('c','c.ts',3)");
+    const sample = db.prepare('SELECT file_path, infile_count FROM file_edge_stats ORDER BY RANDOM() LIMIT $k');
+    try {
+        for (const k of [2, 0, 1, 10]) {
+            const rows = sample.execute({ k });
+            assert.equal(rows.total, Math.min(k, 3));
+            const files = rows.results?.map(row => row.metadata?.file_path) ?? [];
+            assert.equal(new Set(files).size, rows.total);
+            for (const file of files) assert.ok(['a.ts','b.ts','c.ts'].includes(String(file)));
+        }
+    } finally {
+        sample.finalize();
+    }
+});

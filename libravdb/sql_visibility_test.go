@@ -19,7 +19,7 @@ func TestSQLRejectIncompletePredicates(t *testing.T) {
 		"SELECT a.id FROM nodes a JOIN nodes b ON a.id=b.id AND unsupported_scalar(b.name)='login'",
 		"SELECT id FROM nodes ORDER BY unsupported_scalar(name)",
 		"SELECT id FROM nodes ORDER BY kind, unsupported_scalar(name)",
-		"SELECT id FROM nodes ORDER BY random() LIMIT 1",
+		"SELECT id FROM nodes ORDER BY unsupported_scalar(name) LIMIT 1",
 		"UPDATE nodes SET name='changed' WHERE kind='x' AND unsupported_scalar(name)='login'",
 		"DELETE FROM nodes WHERE kind='x' AND unsupported_scalar(name)=$needle",
 		"DELETE FROM nodes WHERE kind='x' AND name=unsupported_scalar('LOGIN')",
