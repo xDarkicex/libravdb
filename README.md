@@ -9,7 +9,7 @@
 [![Go 1.25.7+](https://img.shields.io/badge/Go-1.25.7%2B-00ADD8)](go.mod)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 
-**Relational tables, graph relationships, vector search and history in one file.**
+**Relational tables, graphs, full-text search, vector search and history in one file.**
 
 LibraVDB embeds in your Go application. A single SQL query can follow graph
 edges, filter rows and rank matches by similarity. Run it against a past
@@ -85,6 +85,26 @@ evidence qualified at each commit and why the winner changed.
 [Graph + SQL](docs/queries/combinations.md#graph-and-sql) · [Graph + causality](docs/queries/combinations.md#graph-and-causality) ·
 [Graph + temporal](docs/queries/combinations.md#graph-and-temporal) ·
 [All five in one statement](docs/unified-query-cookbook.md#rank-historical-evidence-by-causal-lineage)
+
+### Search text and code with BM25
+
+For a `nodes` table with an ID and two text columns, create a persistent
+index that gives matches in `name` more weight than matches in `docstring`.
+LibraVDB indexes existing rows and keeps the index up to date on writes.
+
+```sql
+CREATE INDEX symbols ON nodes USING BM25 (name, docstring)
+  WITH (tokenizer = 'identifier', weights = '[5,1]');
+
+SELECT id, name, BM25('symbols', $text) AS score
+FROM nodes
+ORDER BY score DESC LIMIT 10;
+```
+
+Bind `$text` to `auth` to find identifiers such as `HTTPAuth2_token`.
+The identifier tokenizer indexes both the full name and its parts.
+The [BM25 cookbook recipe](docs/unified-query-cookbook.md#search-documents-with-bm25)
+shows how to filter matches and combine text relevance with vector distance.
 
 ### Language references
 

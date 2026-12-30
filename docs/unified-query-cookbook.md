@@ -15,6 +15,7 @@ earlier states.
 | [Which evidence qualified at a past commit?](#rank-historical-evidence-by-causal-lineage) | SQL, vector ranking, graph traversal, causal lineage and snapshots, with a separate fixture |
 | [Which neighbors are eligible?](#rank-eligible-neighbors) | SQL filters, graph bindings, vector distance, optional matches |
 | [How do I get the best result for each seed?](#rank-per-seed) | Correlated CALL, native MATCH in a CTE, window functions |
+| [How do I combine keyword and vector search?](#search-documents-with-bm25) | Persistent BM25, prefix search, tenant filters, reciprocal rank fusion |
 | [Which results have several kinds of support?](#combine-ranking-signals) | Graph counts, lexical relevance, vector distance, reciprocal rank fusion |
 | [How do I merge two candidate sources?](#merge-candidate-sources) | Graph blocks, relational results, UNION |
 | [What evidence was available then?](#retrieve-historical-evidence) | Historical SQL, vector-ranked seeds, Cypher expansion, reranking |
@@ -181,6 +182,47 @@ FROM paths ORDER BY seed, rn
 
 Expect `c` at position 1 for each seed. Window functions let the caller
 inspect the runners-up as well as the winner.
+
+## Search documents with BM25
+
+Create the index once. It covers the existing documents and stays up to
+date as you write to `docs`.
+
+```sql
+CREATE INDEX docs_text ON docs USING BM25 (kind);
+```
+
+Bind `$text` to `inv* OR rep*` to match either prefix.
+
+```sql
+SELECT id, kind, BM25('docs_text', $text) AS score
+FROM docs
+WHERE tenant = 'local'
+ORDER BY score DESC LIMIT 2;
+```
+
+Expect `d` (report) before `b` (invoice). BM25 counts term frequencies
+across the whole table. The foreign invoice `c` makes `invoice` more common
+than `report`, even though the tenant filter excludes `c` from the results.
+
+Now bind `$text` to `inv*` and keep `$q` at `[0,1]`. Reciprocal rank fusion
+(`RRF`) combines the vector and text rankings after the tenant filter.
+
+```sql
+SELECT id, kind, RRF(VECTOR_DISTANCE(vec, $q), BM25('docs_text', $text)) AS score
+FROM docs
+WHERE tenant = 'local'
+ORDER BY score DESC LIMIT 2;
+```
+
+All three local vectors tie. The only local text match, `b`, wins.
+The anchor `a` takes second place on vector rank alone. Use the first query
+when every result must match the text.
+
+See [persistent BM25 search](queries/sql.md#persistent-bm25-search) for
+weighted columns and identifier tokenization, and
+[exact BM25 and vector fusion](queries/vector.md#exact-bm25-and-vector-fusion)
+for ranking and execution details.
 
 ## Combine ranking signals
 
