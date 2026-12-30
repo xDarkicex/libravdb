@@ -2,6 +2,15 @@
 
 All releases follow [Go module versioning](https://go.dev/doc/modules/version-numbers). The Go module path is `github.com/xDarkicex/libravdb` (major version 1). Human release numbers are mapped to Go module versions below.
 
+## 1.6.61 - 2026-12-30
+
+### TypeScript SDK and native bindings
+
+- Bind all 46 C exports. Use `openSQLSession()` for manual epoch control or `transaction(fn)` for synchronous callbacks with automatic cleanup. SQL failures expose the native code and SQLSTATE through `SQLError`.
+- Stage uniform rows with `upsertRows`, one source's edges with `addOutgoingEdges` or packed UTF-8 columns with `addGraphEdges`. Use `total` for SQL affected-row counts.
+- Correct nested filter serialization, add range and array predicates, accept bigint versions and check native database close status.
+- Align the npm package with the engine version. Run `npm test` in `sdk/typescript` to rebuild the native library and check ABI coverage. Run `npm run bench` to measure SQL lookups, committed upserts and graph staging.
+
 ## 1.6.60 - 2026-12-30
 
 ### SQL predicate safety and visibility across handles

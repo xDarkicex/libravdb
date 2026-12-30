@@ -13,6 +13,25 @@ on:
         type: string
 
 jobs:
+  typescript:
+    name: TypeScript SDK and C ABI
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: sdk/typescript
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: sdk/typescript/package-lock.json
+      - run: npm ci
+      - run: npm test
+
   windows:
     name: Windows amd64
     runs-on: windows-latest

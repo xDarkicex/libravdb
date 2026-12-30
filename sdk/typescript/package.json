@@ -1,6 +1,6 @@
 {
   "name": "libravdb-ts",
-  "version": "1.0.0",
+  "version": "1.6.61",
   "description": "LibraVDB TypeScript SDK",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -10,7 +10,10 @@
   ],
   "scripts": {
     "build": "tsc",
-    "test": "ts-node tests/run_tests.ts"
+    "test": "npm run build && node --test -r ts-node/register tests/regression.ts && ts-node tests/run_tests.ts && ts-node tests/test_sql.ts",
+    "build:native": "node scripts/build-native.cjs",
+    "bench": "ts-node tests/benchmark.ts",
+    "pretest": "npm run build:native"
   },
   "dependencies": {
     "koffi": "^2.9.0"

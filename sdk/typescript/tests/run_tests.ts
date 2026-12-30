@@ -1,11 +1,12 @@
 import * as fs from 'fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import assert from 'node:assert/strict';
 import { LibraVDB, Filter } from '../src';
 
-const dbPath = "./demo_db_ts";
-
-if (fs.existsSync(dbPath)) {
-    fs.rmSync(dbPath, { recursive: true, force: true });
-}
+const dir = fs.mkdtempSync(join(tmpdir(), 'libravdb-ts-'));
+const dbPath = join(dir, 'vectors.db');
+process.on('exit', () => fs.rmSync(dir, { recursive: true, force: true }));
 
 console.log(`Initializing LibraVDB at ${dbPath}...`);
 const db = new LibraVDB(dbPath);
@@ -38,22 +39,23 @@ col.update("vec_0", [1.0, 1.0, 1.0], { updated: true });
 
 console.log("Testing Get...");
 const rec = col.get("vec_0");
-console.log("Got record:", rec);
+assert.equal(rec.metadata.updated, true);
 
 console.log("Testing Search with Filters (active = true)...");
 const filter = Filter.eq("active", true);
 const results = col.search([1.0, 1.0, 1.0], 5, filter);
-console.log("Search Results:", results.length > 0 ? "Found matches!" : "No matches");
+assert.ok(results.length && results.every(row => row.metadata.active));
 
 console.log("Testing Scan (Offset 0, Limit 2)...");
 const scanned = col.scan(0, 2);
-console.log("Scanned:", scanned.map(s => s.id));
+assert.equal(scanned.length, 2);
 
 console.log("Testing DeleteBatch (Deleting 500 vectors)...");
 col.deleteBatch(ids.slice(0, 500));
 
 console.log(`Collection Count: ${col.count()}`);
 
+assert.equal(col.count(), 500);
 console.log("Testing Vacuum...");
 db.vacuum();
 

@@ -21,9 +21,22 @@ extern const char *_GoStringPtr(_GoString_ s);
 /* Start of preamble from import "C" comments.  */
 
 
+#line 3 "edge_batch.go"
+
+#include <stddef.h>
+typedef struct {
+    const char *const *data;
+    size_t count;
+    const char *packed;
+    size_t bytes;
+} LibraEdgeColumn;
+
+#line 1 "cgo-generated-wrapper"
+
 #line 3 "main.go"
 
 #include <stdlib.h>
+#include <string.h>
 
 #line 1 "cgo-generated-wrapper"
 
@@ -87,6 +100,7 @@ typedef struct { void *data; GoInt len; GoInt cap; } GoSlice;
 extern "C" {
 #endif
 
+extern char* DatabaseSessionAddGraphEdges(int sessionID, LibraEdgeColumn sourceTables, LibraEdgeColumn sources, LibraEdgeColumn kinds, LibraEdgeColumn targetTables, LibraEdgeColumn targets, LibraEdgeColumn properties);
 extern int OpenDB(char* path);
 extern int CloseDB(int dbID);
 extern int CreateCollection(int dbID, char* name, int dim);
@@ -126,6 +140,12 @@ extern char* LoadIndex(int colID, char* path);
 extern void FreeString(char* str);
 extern char* DatabaseQuery(int dbID, char* sql);
 extern char* DatabaseQueryWithParams(int dbID, char* sql, char* paramsJSON);
+extern char* DatabaseOpenSQLSession(int dbID);
+extern char* DatabaseSessionQuery(int sessionID, char* sql, char* paramsJSON);
+extern char* DatabaseCloseSQLSession(int sessionID);
+extern char* DatabaseLatestCommitLSN(int dbID);
+extern char* DatabaseSessionAddOutgoingEdges(int sessionID, char* payload);
+extern char* DatabaseSessionUpsertRows(int sessionID, char* table, char* payload);
 
 #ifdef __cplusplus
 }

@@ -1,5 +1,13 @@
 import { _lib, _from_c_string } from './core';
+import { SQLSession, SQLResult, QueryParams, cString, sqlResponse } from './session';
 import { Filter } from './filters';
+
+function version(value: number | bigint): number | bigint {
+    if ((typeof value === 'number' && !Number.isSafeInteger(value)) || value < 0 || value > 0xffffffffffffffffn) {
+        throw new RangeError('Expected a uint64 version. Use bigint for large values.');
+    }
+    return value;
+}
 
 export class Collection {
     private handle: number;
@@ -29,7 +37,7 @@ export class Collection {
         const floatArray = new Float32Array(vector);
         const metaStr = JSON.stringify(metadata);
         
-        const errPtr = _lib.InsertVector(this.handle, id, floatArray, this.dim, metaStr);
+        const errPtr = _lib.InsertVector(this.handle, cString(id), floatArray, this.dim, metaStr);
         if (errPtr) {
             const errMsg = _from_c_string(errPtr);
             if (errMsg) throw new Error(`Insert failed: ${errMsg}`);
@@ -41,7 +49,7 @@ export class Collection {
         const floatArray = new Float32Array(vector);
         const metaStr = JSON.stringify(metadata);
         
-        const errPtr = _lib.UpsertVector(this.handle, id, floatArray, this.dim, metaStr);
+        const errPtr = _lib.UpsertVector(this.handle, cString(id), floatArray, this.dim, metaStr);
         if (errPtr) {
             const errMsg = _from_c_string(errPtr);
             if (errMsg) throw new Error(`Upsert failed: ${errMsg}`);
@@ -53,7 +61,7 @@ export class Collection {
         const floatArray = new Float32Array(vector);
         const metaStr = JSON.stringify(metadata);
         
-        const errPtr = _lib.UpdateVector(this.handle, id, floatArray, this.dim, metaStr);
+        const errPtr = _lib.UpdateVector(this.handle, cString(id), floatArray, this.dim, metaStr);
         if (errPtr) {
             const errMsg = _from_c_string(errPtr);
             if (errMsg) throw new Error(`Update failed: ${errMsg}`);
@@ -61,7 +69,7 @@ export class Collection {
     }
 
     delete(id: string): void {
-        const errPtr = _lib.DeleteVector(this.handle, id);
+        const errPtr = _lib.DeleteVector(this.handle, cString(id));
         if (errPtr) {
             const errMsg = _from_c_string(errPtr);
             if (errMsg) throw new Error(`Delete failed: ${errMsg}`);
@@ -81,17 +89,18 @@ export class Collection {
         
         const resPtr = _lib.QueryVector(this.handle, floatArray, this.dim, k, filterStr);
         const jsonStr = this.checkError(resPtr, "Search");
-        return jsonStr ? JSON.parse(jsonStr) : [];
+        return jsonStr ? JSON.parse(jsonStr) ?? [] : [];
     }
 
     scan(offset: number = 0, limit: number = 100): any[] {
         const resPtr = _lib.ScanCollection(this.handle, offset, limit);
         const jsonStr = this.checkError(resPtr, "Scan");
-        return jsonStr ? JSON.parse(jsonStr) : [];
+        return jsonStr ? JSON.parse(jsonStr) ?? [] : [];
     }
 
     insertBatch(ids: string[], vectors: number[][], metadata?: Record<string, any>[]): void {
         const count = ids.length;
+        for (const id of ids) cString(id);
         if (vectors.length !== count) throw new Error("ids and vectors must have same length");
         if (metadata && metadata.length !== count) throw new Error("ids and metadata must have same length");
 
@@ -111,6 +120,7 @@ export class Collection {
     }
 
     deleteBatch(ids: string[]): void {
+        for (const id of ids) cString(id);
         const errPtr = _lib.DeleteBatch(this.handle, ids, ids.length);
         if (errPtr) {
             const errMsg = _from_c_string(errPtr);
@@ -119,7 +129,7 @@ export class Collection {
     }
 
     get(id: string): any {
-        const resPtr = _lib.GetVector(this.handle, id);
+        const resPtr = _lib.GetVector(this.handle, cString(id));
         const jsonStr = this.checkError(resPtr, "Get");
         return jsonStr ? JSON.parse(jsonStr) : null;
     }
@@ -130,27 +140,27 @@ export class Collection {
         return Number(c);
     }
 
-    updateIfVersion(id: string, vector: number[], expectedVersion: number, metadata: Record<string, any> = {}): void {
+    updateIfVersion(id: string, vector: number[], expectedVersion: number | bigint, metadata: Record<string, any> = {}): void {
         if (vector.length !== this.dim) throw new Error(`Vector dimension must be ${this.dim}`);
         const floatArray = new Float32Array(vector);
         const metaStr = JSON.stringify(metadata);
 
-        const errPtr = _lib.UpdateVectorIfVersion(this.handle, id, floatArray, this.dim, metaStr, expectedVersion);
+        const errPtr = _lib.UpdateVectorIfVersion(this.handle, cString(id), floatArray, this.dim, metaStr, version(expectedVersion));
         if (errPtr) {
             const errMsg = _from_c_string(errPtr);
             if (errMsg) throw new Error(`UpdateIfVersion failed: ${errMsg}`);
         }
     }
 
-    deleteIfVersion(id: string, expectedVersion: number): void {
-        const errPtr = _lib.DeleteVectorIfVersion(this.handle, id, expectedVersion);
+    deleteIfVersion(id: string, expectedVersion: number | bigint): void {
+        const errPtr = _lib.DeleteVectorIfVersion(this.handle, cString(id), version(expectedVersion));
         if (errPtr) {
             const errMsg = _from_c_string(errPtr);
             if (errMsg) throw new Error(`DeleteIfVersion failed: ${errMsg}`);
         }
     }
 
-    setMemoryLimit(limit: number): void {
+    setMemoryLimit(limit: number | bigint): void {
         const errPtr = _lib.SetCollectionMemoryLimit(this.handle, limit);
         if (errPtr) {
             const errMsg = _from_c_string(errPtr);
@@ -173,7 +183,7 @@ export class Collection {
     }
 
     enableMemoryMapping(path: string): void {
-        const errPtr = _lib.EnableMemoryMapping(this.handle, path);
+        const errPtr = _lib.EnableMemoryMapping(this.handle, cString(path));
         if (errPtr) {
             const errMsg = _from_c_string(errPtr);
             if (errMsg) throw new Error(`EnableMemoryMapping failed: ${errMsg}`);
@@ -189,7 +199,7 @@ export class Collection {
     }
 
     saveIndex(path: string): void {
-        const errPtr = _lib.SaveIndex(this.handle, path);
+        const errPtr = _lib.SaveIndex(this.handle, cString(path));
         if (errPtr) {
             const errMsg = _from_c_string(errPtr);
             if (errMsg) throw new Error(`SaveIndex failed: ${errMsg}`);
@@ -197,7 +207,7 @@ export class Collection {
     }
 
     loadIndex(path: string): void {
-        const errPtr = _lib.LoadIndex(this.handle, path);
+        const errPtr = _lib.LoadIndex(this.handle, cString(path));
         if (errPtr) {
             const errMsg = _from_c_string(errPtr);
             if (errMsg) throw new Error(`LoadIndex failed: ${errMsg}`);
@@ -209,7 +219,7 @@ export class LibraVDB {
     private handle: number;
 
     constructor(path: string) {
-        this.handle = _lib.OpenDB(path);
+        this.handle = _lib.OpenDB(cString(path));
         if (this.handle < 0) {
             throw new Error(`Failed to open database at ${path}`);
         }
@@ -231,19 +241,20 @@ export class LibraVDB {
 
     close(): void {
         if (this.handle >= 0) {
-            _lib.CloseDB(this.handle);
+            const status = _lib.CloseDB(this.handle);
             this.handle = -1;
+            if (status !== 0) throw new Error('Failed to close database');
         }
     }
 
     createCollection(name: string, dimension: number): Collection {
-        const colHandle = _lib.CreateCollection(this.handle, name, dimension);
+        const colHandle = _lib.CreateCollection(this.handle, cString(name), dimension);
         if (colHandle < 0) throw new Error(`Failed to create collection ${name}`);
         return new Collection(colHandle, dimension);
     }
 
     getCollection(name: string, dimension: number): Collection {
-        const colHandle = _lib.GetCollection(this.handle, name);
+        const colHandle = _lib.GetCollection(this.handle, cString(name));
         if (colHandle < 0) throw new Error(`Failed to get collection ${name}`);
         return new Collection(colHandle, dimension);
     }
@@ -251,11 +262,11 @@ export class LibraVDB {
     listCollections(): string[] {
         const resPtr = _lib.ListCollections(this.handle);
         const jsonStr = this.checkError(resPtr, "List collections");
-        return jsonStr ? JSON.parse(jsonStr) : [];
+        return jsonStr ? JSON.parse(jsonStr) ?? [] : [];
     }
 
     deleteCollection(name: string): void {
-        const errPtr = _lib.DeleteCollection(this.handle, name);
+        const errPtr = _lib.DeleteCollection(this.handle, cString(name));
         if (errPtr) {
             const errMsg = _from_c_string(errPtr);
             if (errMsg) throw new Error(`Delete collection failed: ${errMsg}`);
@@ -263,7 +274,7 @@ export class LibraVDB {
     }
 
     optimizeCollection(name: string): void {
-        const errPtr = _lib.OptimizeCollection(this.handle, name);
+        const errPtr = _lib.OptimizeCollection(this.handle, cString(name));
         if (errPtr) {
             const errMsg = _from_c_string(errPtr);
             if (errMsg) throw new Error(`Optimize failed: ${errMsg}`);
@@ -279,7 +290,7 @@ export class LibraVDB {
     }
 
     backup(dest: string): void {
-        const errPtr = _lib.Backup(this.handle, dest);
+        const errPtr = _lib.Backup(this.handle, cString(dest));
         if (errPtr) {
             const errMsg = _from_c_string(errPtr);
             if (errMsg) throw new Error(`Backup failed: ${errMsg}`);
@@ -294,7 +305,7 @@ export class LibraVDB {
         }
     }
 
-    setMemoryLimit(limit: number): void {
+    setMemoryLimit(limit: number | bigint): void {
         const errPtr = _lib.SetGlobalMemoryLimit(this.handle, limit);
         if (errPtr) {
             const errMsg = _from_c_string(errPtr);
@@ -336,24 +347,42 @@ export class LibraVDB {
         return jsonStr ? JSON.parse(jsonStr) : {};
     }
 
-    query(sql: string): any {
-        const resPtr = _lib.DatabaseQuery(this.handle, sql);
-        const jsonStr = this.checkError(resPtr, "Query");
-        return jsonStr ? JSON.parse(jsonStr) : {};
+    query(sql: string, params?: QueryParams): SQLResult {
+        if (params) return this.queryWithParams(sql, params);
+        return sqlResponse(_lib.DatabaseQuery(this.handle, cString(sql)), 'Query');
     }
 
-    queryWithParams(sql: string, params: Record<string, any>): any {
-        const paramsStr = params ? JSON.stringify(params) : "";
-        const resPtr = _lib.DatabaseQueryWithParams(this.handle, sql, paramsStr);
-        const jsonStr = this.checkError(resPtr, "QueryWithParams");
-        return jsonStr ? JSON.parse(jsonStr) : {};
+    queryWithParams(sql: string, params: QueryParams): SQLResult {
+        return sqlResponse(_lib.DatabaseQueryWithParams(this.handle, cString(sql), JSON.stringify(params)), 'QueryWithParams');
+    }
+
+    openSQLSession(): SQLSession {
+        const { session_id } = sqlResponse<{ session_id: number }>(
+            _lib.DatabaseOpenSQLSession(this.handle), 'Open SQL session');
+        return new SQLSession(session_id, () => this.handle < 0);
+    }
+
+    /** Run a synchronous callback in a dedicated epoch. Use the supplied session for all writes. */
+    transaction<T>(fn: (session: SQLSession) => T): T {
+        const session = this.openSQLSession();
+        try {
+            session.begin();
+            const result = fn(session);
+            if (result != null && typeof (result as { then?: unknown }).then === 'function') {
+                // A continuation cannot keep using this session after rollback.
+                Promise.resolve(result).catch(() => {});
+                throw new TypeError('Transaction callbacks must be synchronous');
+            }
+            session.commit();
+            return result;
+        } finally {
+            // Native close also rolls back on callback, staging or commit failure.
+            session.close();
+        }
     }
 
     latestCommitLSN(): bigint {
-        const resPtr = _lib.DatabaseLatestCommitLSN(this.handle);
-        const jsonStr = this.checkError(resPtr, "LatestCommitLSN");
-        if (!jsonStr) throw new Error("LatestCommitLSN returned no response");
-        const response = JSON.parse(jsonStr);
+        const response = sqlResponse<{ lsn: string }>(_lib.DatabaseLatestCommitLSN(this.handle), 'LatestCommitLSN');
         return BigInt(response.lsn);
     }
 }

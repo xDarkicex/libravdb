@@ -23,9 +23,15 @@ const CString = 'void *';
 const CFloatArray = koffi.pointer('float');
 const CStringArray = koffi.pointer('str');
 
+// LibraEdgeColumn is passed by value. The packed UTF-8 buffers are borrowed
+// for one synchronous call, including on platforms with 64-bit size_t.
+const edgeColumn = koffi.struct({
+    data: CString, count: 'size_t', packed: CString, bytes: 'size_t',
+});
+
 export const _lib = {
     OpenDB: lib.func('OpenDB', 'int', ['str']),
-    CloseDB: lib.func('CloseDB', 'void', ['int']),
+    CloseDB: lib.func('CloseDB', 'int', ['int']),
     CreateCollection: lib.func('CreateCollection', 'int', ['int', 'str', 'int']),
     GetCollection: lib.func('GetCollection', 'int', ['int', 'str']),
     InsertVector: lib.func('InsertVector', CString, ['int', 'str', CFloatArray, 'int', 'str']),
@@ -64,6 +70,14 @@ export const _lib = {
 
     DatabaseQuery: lib.func('DatabaseQuery', CString, ['int', 'str']),
     DatabaseQueryWithParams: lib.func('DatabaseQueryWithParams', CString, ['int', 'str', 'str']),
+    DatabaseOpenSQLSession: lib.func('DatabaseOpenSQLSession', CString, ['int']),
+    DatabaseSessionQuery: lib.func('DatabaseSessionQuery', CString, ['int', 'str', 'str']),
+    DatabaseCloseSQLSession: lib.func('DatabaseCloseSQLSession', CString, ['int']),
+    DatabaseSessionUpsertRows: lib.func('DatabaseSessionUpsertRows', CString, ['int', 'str', 'str']),
+    DatabaseSessionAddOutgoingEdges: lib.func('DatabaseSessionAddOutgoingEdges', CString, ['int', 'str']),
+    DatabaseSessionAddGraphEdges: lib.func('DatabaseSessionAddGraphEdges', CString, [
+        'int', edgeColumn, edgeColumn, edgeColumn, edgeColumn, edgeColumn, edgeColumn,
+    ]),
     DatabaseLatestCommitLSN: lib.func('DatabaseLatestCommitLSN', CString, ['int']),
 
     FreeString: lib.func('FreeString', 'void', [CString]),
@@ -71,7 +85,9 @@ export const _lib = {
 
 export function _from_c_string(ptr: any): string | null {
     if (!ptr || koffi.address(ptr) === 0n) return null;
-    const str = koffi.decode(ptr, 'char', -1);
-    _lib.FreeString(ptr);
-    return str as string;
+    try {
+        return koffi.decode(ptr, 'char', -1);
+    } finally {
+        _lib.FreeString(ptr);
+    }
 }

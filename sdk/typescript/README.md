@@ -1,66 +1,84 @@
 # LibraVDB TypeScript SDK
 
-The LibraVDB TypeScript SDK provides a native, high-performance Node.js interface to the LibraVDB engine using [Koffi](https://koffi.dev/) for blazing-fast C Foreign Function Interface (FFI) bindings. It achieves 100% API parity with the Go library and Python SDK.
+The Node.js SDK uses Koffi to call the LibraVDB C ABI synchronously. It covers the database, collection, SQL session and batch operations exported by `sdk/cgo`. The native library and TypeScript bindings must come from the same release.
 
-## Unified SQL Engine
+## Build and test from source
 
-This SDK natively integrates with the LibraVDB Unified SQL Engine. You can execute expressive queries seamlessly across multiple paradigms:
-- **Relational SQL**: Standard ANSI SQL data manipulation.
-- **Vector SQL**: Order by `VECTOR_DISTANCE` and perform similarity matching.
-- **Graph SQL**: Perform Cypher-like graph traversals using `JOIN MATCH (src)-[:EDGE]->(tgt)`.
-- **Temporal SQL**: Query historical database snapshots using `AS OF TIMESTAMP`.
+From `sdk/typescript`, use Node.js 22 or later, Go from the repository's `go.mod` and a C compiler.
 
-## Installation
-
-*(Coming soon to NPM)*
-
-To build and use it locally:
-1. Run `./build.sh` in the `sdk/cgo/` directory to compile the C-Shared library.
-2. Run `npm install` inside the `sdk/typescript` folder.
-3. Build the TypeScript package: `npm run build`.
-
-## Quick Start
-
-```typescript
-import { LibraVDB, Filter } from 'libravdb-ts';
-
-// Open or create a local single-file database
-const db = new LibraVDB("./my_database");
-
-// Create a collection with vector dimension 3
-const col = db.createCollection("docs", 3);
-
-// Insert a vector
-col.insert("doc1", [1.0, 2.0, 3.0], { category: "ai", active: true });
-
-// Query with Graph Filters
-const filter = Filter.and(Filter.eq("category", "ai"), Filter.eq("active", true));
-const results = col.search([1.0, 2.0, 3.0], 10, filter);
-
-console.log(results);
-// [{ id: 'doc1', metadata: { category: 'ai', active: true } }]
-
-db.close();
+```sh
+npm ci
+npm test
+npm run bench
 ```
 
-## High-Performance Batching
-When inserting thousands of vectors, Koffi allows us to map a massive 1D `Float32Array` directly to the C pointer. The SDK handles this flattening automatically for you, crossing the C-bridge exactly once per batch.
+`npm test` builds the host library in `ext/`, compiles TypeScript and runs the native integration tests against temporary databases. To build without testing, run `npm run build:native` followed by `npm run build`. A local `npm pack` includes the binaries currently in `ext/`.
 
-```typescript
-const ids = ["vec_1", "vec_2"];
-const vectors = [[0.1, 0.2, 0.3], [0.4, 0.5, 0.6]];
-const metadata = [{ type: "text" }, { type: "image" }];
+## SQL and transactions
 
-col.insertBatch(ids, vectors, metadata);
-```
+```ts
+import { LibraVDB, SQLError } from 'libravdb-ts';
 
-## Optimistic Concurrency Control (OCC)
-For multi-threaded or distributed environments, prevent race conditions by specifying an `expectedVersion`.
-
-```typescript
+const db = new LibraVDB('./docs.libravdb');
 try {
-    col.updateIfVersion("vec_1", [0.9, 0.9, 0.9], 1);
-} catch (e) {
-    console.error("Version conflict! Vector was modified by someone else.");
+    db.query('CREATE TABLE IF NOT EXISTS docs (id TEXT PRIMARY KEY, name TEXT)');
+    const count = db.transaction(tx => {
+        tx.upsertRows('docs', [
+            { id: 'a', name: 'Parser' },
+            { id: 'b', name: 'Binder' },
+        ]);
+        return tx.query('UPDATE docs SET name=$name WHERE id=$id',
+            { id: 'a', name: 'SQL parser' }).total;
+    });
+    console.log(count, db.latestCommitLSN());
+    console.log(db.queryWithParams('SELECT * FROM docs WHERE id=$id', { id: 'a' }).results);
+} catch (err) {
+    if (err instanceof SQLError) console.error(err.code, err.sqlState, err.message);
+    throw err;
+} finally {
+    db.close();
 }
 ```
+
+`transaction` opens a dedicated session and begins an epoch. Use the supplied session for every operation in the callback. A successful synchronous return commits and passes the value back. Throwing or returning a promise closes the session and rolls back the active epoch. Let native errors propagate. Calls on `db` run separately.
+
+For manual control, open `const session = db.openSQLSession()`. Call `session.begin()`, then `session.query(sql, params)` or a batch writer. Finish with `commit()` or `rollback()` and always call `close()` in a finally block. Closing a session discards any open epoch. Closing the database invalidates its sessions.
+
+`total` reports affected rows for ordinary DML. `latestCommitLSN()` returns a bigint. Query parameters use JSON, so numeric inputs must fit JavaScript's precision. Conditional vector updates and deletes accept a bigint for the full uint64 version range.
+
+## Batch writers
+
+All three writers require an active epoch. `upsertRows` accepts uniform objects for metadata tables with an explicit string `id` primary key. Use `null` for SQL NULL. On conflict only supplied fields change.
+
+```ts
+// The graph tables, edge type and endpoint rows must already exist.
+db.transaction(tx => {
+    tx.addOutgoingEdges('authors', 'alice', 'WROTE', 'docs', ['a', 'b']);
+    tx.addGraphEdges(
+        ['authors', 'authors'], ['bob', 'carol'], ['WROTE', 'WROTE'],
+        ['docs', 'docs'], ['a', 'b'], [{ line: 17 }, null],
+    );
+});
+```
+
+`addGraphEdges` accepts equal-length columns of source tables, source IDs, edge kinds, target tables and target IDs. The optional properties column accepts objects, JSON object strings or null. The SDK packs each column into a UTF-8 buffer for a single native call. Identifiers cannot contain NUL.
+
+## Vector collections and filters
+
+```ts
+import { Filter } from 'libravdb-ts';
+
+const docs = db.createCollection('vectors', 3);
+docs.insertBatch(['a', 'b'], [[1, 0, 0], [0, 1, 0]], [
+    { active: true, tags: ['sql'], rank: 1 },
+    { active: false, tags: ['graph'], rank: 3 },
+]);
+const filter = Filter.and(Filter.eq('active', true), Filter.between('rank', 1, 2));
+console.log(docs.search([1, 0, 0], 10, filter));
+```
+
+Use `containsAny`, `containsAll` or `exactMatch` for array fields. `contains` checks for one array element. `in` matches a scalar against several possible values. Logical filters compose with `and`, `or` and `not`.
+
+## Benchmark
+
+`npm run bench` reports medians for 11 samples of 256 items after two warmups. It compares database and session lookups, then individual SQL upserts and one batch upsert with the same commit boundary. Graph measurements include staging and rollback so repeated samples start with no edges. They exclude durable commit time.
