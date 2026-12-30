@@ -479,6 +479,7 @@ type PhysicalPlan struct {
 	RRFAlias           string
 	RRFK               float64
 	RRFComponents      []RRFComponent
+	HybridCandidates   int
 	FTSRankProjections []FTSRankProjection
 	FTSProjections     []FTSProjection
 	FTSPredicates      []FTSPredicate
@@ -2264,6 +2265,26 @@ func (o *Optimizer) lowerRRF(doc *parser.QueryDoc, src []byte, ref parser.NodeRe
 		if err != nil {
 			return fmt.Errorf("RRF signal %d: %w", i+1, err)
 		}
+		if signal.Kind == parser.NodeKindFunctionExpr {
+			f := doc.FunctionExprs[signal.ID]
+			if asciiEqualFold(src[f.NameStart:f.NameEnd], []byte("INDEXED")) {
+				if f.HasWindow || f.ArgsCount != 2 || fn.ArgsCount != 2 || plan.HybridCandidates != 0 {
+					return fmt.Errorf("expected RRF(INDEXED(VECTOR_DISTANCE(column, vector), candidates), BM25(index, query))")
+				}
+				signal = doc.FunctionArgs[f.ArgsStart]
+				if signal.Kind != parser.NodeKindVectorFunc || doc.VectorFuncs[signal.ID].IsMaxSim {
+					return fmt.Errorf("INDEXED requires VECTOR_DISTANCE")
+				}
+				n, err := o.numericWeight(doc, src, doc.FunctionArgs[f.ArgsStart+1], "INDEXED candidates")
+				if err != nil {
+					return err
+				}
+				if n < 1 || n > 65536 || math.Trunc(n) != n {
+					return fmt.Errorf("INDEXED candidates must be an integer from 1 to 65536")
+				}
+				plan.HybridCandidates = int(n)
+			}
+		}
 		component, err := o.lowerRRFComponent(doc, src, signal)
 		component.Weight = weight
 		if err != nil {
@@ -2277,6 +2298,9 @@ func (o *Optimizer) lowerRRF(doc *parser.QueryDoc, src []byte, ref parser.NodeRe
 		if component.Kind == RRFComponentGraphCentrality {
 			plan.HasGraphCentrality = true
 		}
+	}
+	if plan.HybridCandidates > 0 && plan.RRFComponents[0].Kind != RRFComponentBM25 && plan.RRFComponents[1].Kind != RRFComponentBM25 {
+		return fmt.Errorf("INDEXED requires a BM25 signal")
 	}
 	return nil
 }

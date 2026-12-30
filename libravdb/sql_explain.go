@@ -237,6 +237,9 @@ func explainGraphShape(src []byte, doc *parser.QueryDoc) (strategy, anchor strin
 // SQLExplainRanking describes measured scoring work. BufferBytes counts the
 // backing arrays of the optimized fusion windows, excluding maps and row data.
 type SQLExplainRanking struct {
+	CandidateLimit   int    `json:"candidate_limit,omitempty"`
+	IndexHits        int    `json:"vector_index_hits,omitempty"`
+	UnionSize        int    `json:"candidate_union,omitempty"`
 	Mode             string `json:"mode"`
 	PostingsExamined uint64 `json:"postings_examined"`
 	BM25Candidates   uint64 `json:"bm25_candidates"`
@@ -287,7 +290,7 @@ func (p *SQLExplainPlan) physical(plan *optimizer.PhysicalPlan) {
 		p.Strategy = "system_table"
 	case plan.HasRRF:
 		p.Strategy = "reciprocal_rank_fusion"
-		p.Ranking = &SQLExplainRanking{Mode: "exact"}
+		p.Ranking = &SQLExplainRanking{Mode: "exact", CandidateLimit: plan.HybridCandidates}
 	case plan.BM25 != nil:
 		p.Strategy = "bm25"
 		p.Index = plan.BM25.Index

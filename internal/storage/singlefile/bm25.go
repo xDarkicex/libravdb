@@ -113,6 +113,18 @@ type BM25View struct {
 
 func (v BM25View) Len() int { return int(v.col.LiveCount) }
 
+// LiveOrdinal resolves a vector index hit against the pinned text view.
+func (v BM25View) LiveOrdinal(id string, ordinal uint32) (uint32, bool) {
+	if id == "" {
+		return ordinal, uint64(ordinal) < uint64(len(v.col.ordinalToID)) && v.col.ordinalToID[ordinal] != ""
+	}
+	row, ok := v.col.Records[id]
+	if !ok || row.Deleted {
+		return 0, false
+	}
+	return row.Ordinal, true
+}
+
 func (v BM25View) Ordinals(yield func(uint32) bool) {
 	for ord, id := range v.col.ordinalToID {
 		if id != "" && !yield(uint32(ord)) {

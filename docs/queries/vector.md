@@ -111,6 +111,39 @@ Joins, historical queries, transaction overlays and additional signals use
 the general ranker. Run `go test ./libravdb -run '^$' -bench '^BenchmarkHybridRRF$' -benchmem`
 to compare sparse, broad, filtered and unmatched text queries.
 
+## Optional indexed hybrid retrieval
+
+For a large table, try a shortlist of 100 hits per index for a page of 10.
+
+```sql
+SELECT id, RRF(INDEXED(VECTOR_DISTANCE(embedding, $v), 100),
+               WEIGHT(BM25('words', $q), 2)) AS score
+FROM articles
+ORDER BY score DESC LIMIT 10;
+```
+
+The candidate limit accepts an integer from 1 through 65536 or a bound
+parameter. Use exactly one vector distance and one BM25 signal in either
+order. Wrap either complete signal in `WEIGHT` to tune its contribution.
+
+On a live, unsharded single-file collection with HNSW or IVF-PQ, the engine
+takes up to that many vector neighbors and the same number of highest
+scoring text matches. It resolves live rows, removes duplicates, applies
+filters and reranks both signals within this union before pagination.
+The vector lookup precedes the pinned read, so concurrent writes can change
+which neighbors are available. Scores and projections use the pinned rows.
+BM25 still evaluates matching postings across the corpus.
+
+Results are approximate. A strong combined match can miss both shortlists.
+Selective filters or deep offsets can leave a short or empty page. Increase
+the budget for better recall or remove `INDEXED` for exact results.
+Historical reads, transaction overlays, joins and flat indexes retain the
+exact path where supported.
+
+Check `ranking.mode` in `EXPLAIN ANALYZE` for `indexed` or `exact`.
+Compare `candidate_limit`, `vector_index_hits` and `candidate_union`
+with `vector_distances`, which counts reranking work only.
+
 ## Ranking graph bindings
 
 Qualify the vector with its binding and give repeated column names distinct

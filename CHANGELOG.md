@@ -2,6 +2,13 @@
 
 All releases follow [Go module versioning](https://go.dev/doc/modules/version-numbers). The Go module path is `github.com/xDarkicex/libravdb` (major version 1). Human release numbers are mapped to Go module versions below.
 
+## 1.6.76 - 2026-12-30
+
+### Optional indexed hybrid retrieval
+
+- Wrap `VECTOR_DISTANCE` in `INDEXED(signal, candidates)` inside a two-signal BM25 RRF query to opt into approximate retrieval. The engine merges the top hits from each index, checks filters and reranks both signals on the surviving rows.
+- `EXPLAIN ANALYZE` reports the actual mode, requested candidate limit, vector index hits and union size. Unwrapped queries and historical reads retain exact ranking.
+
 ## 1.6.75 - 2026-12-30
 
 ### Positional BM25, phrases and proximity

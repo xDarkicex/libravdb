@@ -1,7 +1,7 @@
-# LibraVDB 1.6.75
+# LibraVDB 1.6.76
 
-The Go module tag is `v1.6.75`. The TypeScript and Python SDKs use version `1.6.75` and the same native engine.
+The Go module tag is `v1.6.76`. The TypeScript and Python SDKs use version `1.6.76` and the same native engine.
 
-[Positional BM25, phrases and proximity](docs/queries/sql.md#phrases-and-proximity) support quoted phrases, ordered gaps such as `"token cache"~2` and either-order `token NEAR/2 cache`. Existing indexes rebuild from stored rows when loading a frequency-only checkpoint. Quoted multiword queries now require a phrase match. Rebuild native SDK libraries when upgrading from source.
+[Optional indexed hybrid retrieval](docs/queries/vector.md#optional-indexed-hybrid-retrieval) lets live SQL queries shortlist vector and BM25 hits with `RRF(INDEXED(VECTOR_DISTANCE(embedding, $v), 100), BM25('words', $q))`. Ordinary RRF stays exact. Rebuild native SDK libraries when upgrading from source.
 
 See the [changelog](CHANGELOG.md) and [Python installation instructions](sdk/python/README.md).

@@ -3,11 +3,14 @@ package libravdb
 import (
 	"cmp"
 	"context"
+	"iter"
+	"maps"
 	"slices"
 	"strings"
 	"unsafe"
 
 	"github.com/xDarkicex/libravdb/internal/bm25"
+	"github.com/xDarkicex/libravdb/internal/index"
 	"github.com/xDarkicex/libravdb/internal/optimizer"
 	"github.com/xDarkicex/libravdb/internal/storage/singlefile"
 )
@@ -56,6 +59,15 @@ func executeHybridRRF(ctx context.Context, col *Collection, plan *optimizer.Phys
 	if !ok {
 		return nil, false, nil
 	}
+	var hits []*index.SearchResult
+	indexed := false
+	if plan.HybridCandidates > 0 {
+		var err error
+		hits, indexed, err = col.hybridNeighbors(ctx, vector.Vector, plan.HybridCandidates)
+		if err != nil {
+			return nil, true, err
+		}
+	}
 	out := &SearchResults{Columns: plan.Projections}
 	err := native.WithBM25(ctx, text.TextColumn, func(x *bm25.Index, view singlefile.BM25View) error {
 		stats := explainRanking(ctx)
@@ -65,14 +77,28 @@ func executeHybridRRF(ctx context.Context, col *Collection, plan *optimizer.Phys
 		}
 		trackSQLIndexHit(ctx, 1)
 		offset := max(plan.Offset, 0)
-		if offset >= view.Len() {
+		if !indexed && offset >= view.Len() {
 			return nil
 		}
 		window := view.Len()
 		if plan.Limit >= 0 && plan.Limit < window-offset {
 			window = offset + plan.Limit
 		}
-		trackSQLRowsExamined(ctx, view.Len())
+		count, ordinals := view.Len(), iter.Seq[uint32](view.Ordinals)
+		if indexed {
+			union, selected, err := hybridUnion(ctx, view, hits, scores, plan.HybridCandidates)
+			if err != nil {
+				return err
+			}
+			count, ordinals, scores = len(union), maps.Keys(union), selected
+			trackSQLIndexHit(ctx, 1)
+			if stats != nil {
+				stats.Mode = "indexed"
+				stats.IndexHits = len(hits)
+				stats.UnionSize = count
+			}
+		}
+		trackSQLRowsExamined(ctx, count)
 		fields := singlefile.BM25Vector
 		if planHasPredicates(plan) || len(plan.FTSPredicates) > 0 {
 			fields = singlefile.BM25Full
@@ -100,7 +126,7 @@ func executeHybridRRF(ctx context.Context, col *Collection, plan *optimizer.Phys
 			}
 			return hit, true
 		}
-		page, err := hybridWindow(ctx, view, scores, candidate, rrfConstant(plan.RRFK), vector.Weight, text.Weight, offset, window, stats)
+		page, err := hybridWindow(ctx, count, ordinals, scores, candidate, rrfConstant(plan.RRFK), vector.Weight, text.Weight, offset, window, stats)
 		if err != nil {
 			return err
 		}
@@ -120,7 +146,7 @@ func executeHybridRRF(ctx context.Context, col *Collection, plan *optimizer.Phys
 
 // hybridWindow ranks every lexical match and retains the best window
 // non-matches. The live view caps window before any allocations.
-func hybridWindow(ctx context.Context, view singlefile.BM25View, scores map[uint32]float64, candidate func(uint32) (hybridHit, bool), k, vectorWeight, textWeight float64, offset, window int, stats *SQLExplainRanking) ([]rankedHit, error) {
+func hybridWindow(ctx context.Context, count int, ordinals iter.Seq[uint32], scores map[uint32]float64, candidate func(uint32) (hybridHit, bool), k, vectorWeight, textWeight float64, offset, window int, stats *SQLExplainRanking) ([]rankedHit, error) {
 	lexical := make([]hybridHit, 0, len(scores))
 	for ord, score := range scores {
 		if err := ctx.Err(); err != nil {
@@ -144,9 +170,9 @@ func hybridWindow(ctx context.Context, view singlefile.BM25View, scores map[uint
 	// A vector-only row below the page window has at least window
 	// better vector-only rows. It cannot win, but still affects the
 	// exact vector rank of every lexical hit below its insertion point.
-	others := bestK[hybridHit]{k: window, items: make([]hybridHit, 0, min(window, view.Len()-len(scores), 1024)), compare: byVector}
-	if len(scores) < view.Len() {
-		for ord := range view.Ordinals {
+	others := bestK[hybridHit]{k: window, items: make([]hybridHit, 0, min(window, count-len(scores), 1024)), compare: byVector}
+	if len(scores) < count {
+		for ord := range ordinals {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
@@ -197,4 +223,48 @@ func hybridWindow(ctx context.Context, view singlefile.BM25View, scores map[uint
 		stats.BufferBytes += uint64(cap(winners.items)) * uint64(unsafe.Sizeof(rankedHit{}))
 	}
 	return winners.sorted()[offset:], nil
+}
+
+// Search before pinning storage to preserve the collection/index lock order.
+// Only identities cross the boundary. All values come from the pinned view.
+func (c *Collection) hybridNeighbors(ctx context.Context, vector []float32, n int) ([]*index.SearchResult, bool, error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.closed || c.shards != nil || c.index == nil || len(vector) != c.config.Dimension ||
+		(c.config.IndexType != HNSW && c.config.IndexType != IVFPQ) {
+		return nil, false, nil
+	}
+	n = min(n, c.index.Size())
+	if n == 0 {
+		return nil, false, nil
+	}
+	hits, err := searchIndexWithEf(c.index, ctx, vectorForIndex(c.config.Metric, vector), n, 0, nil)
+	return hits, true, err
+}
+
+// Shortlist independently, then retain both signals for every selected row.
+func hybridUnion(ctx context.Context, view singlefile.BM25View, hits []*index.SearchResult, scores map[uint32]float64, n int) (map[uint32]struct{}, map[uint32]float64, error) {
+	top := bestK[rankedHit]{k: n, compare: byRelevance}
+	for ord, score := range scores {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		top.offer(rankedHit{id: view.Read(ord, singlefile.BM25ID).ID, ord: ord, score: score})
+	}
+	union := make(map[uint32]struct{}, len(hits)+len(top.items))
+	for _, h := range hits {
+		if ord, ok := view.LiveOrdinal(h.ID, h.Ordinal); ok {
+			union[ord] = struct{}{}
+		}
+	}
+	for _, h := range top.items {
+		union[h.ord] = struct{}{}
+	}
+	selected := make(map[uint32]float64, len(top.items))
+	for ord := range union {
+		if score, ok := scores[ord]; ok {
+			selected[ord] = score
+		}
+	}
+	return union, selected, nil
 }
