@@ -43,8 +43,9 @@ func scalarArithmetic(op uint8) bool {
 // per statement, indexed by the parser's function IDs. Scope bindings to this
 // document so recursive queries never reuse another statement's arguments.
 type scalarProgram struct {
-	doc   *parser.QueryDoc
-	calls []scalarBinding
+	doc        *parser.QueryDoc
+	calls      []scalarBinding
+	sampleSeed *uint64
 }
 type scalarBinding struct {
 	name   string
@@ -94,6 +95,18 @@ func prepareScalars(ctx context.Context, src []byte, doc *parser.QueryDoc, param
 				return ctx, fmt.Errorf("unsupported mutation function %q", name)
 			}
 			continue
+		}
+		if name == "random" && f.ArgsCount == 1 && !mutation && !f.HasWindow && len(doc.SelectStmts) == 1 {
+			stmt := &doc.SelectStmts[0]
+			if stmt.OrderBy.Kind == parser.NodeKindFunctionExpr && int(stmt.OrderBy.ID) == i && len(stmt.OrderTerms) == 1 &&
+				stmt.FromTable.Kind == parser.NodeKindTableExpr && len(stmt.Joins) == 0 && len(stmt.GroupBy) == 0 && !virtualSelectHasAggregate(doc, stmt) && !virtualSelectHasWindow(doc, stmt) {
+				seed, err := optimizer.ResolveSampleSeed(doc, src, doc.FunctionArgs[f.ArgsStart], params)
+				if err != nil {
+					return ctx, err
+				}
+				p.sampleSeed = &seed
+				continue
+			}
 		}
 		if f.HasWindow || int(f.ArgsCount) < spec.min || int(f.ArgsCount) > spec.max {
 			return ctx, fmt.Errorf("invalid arguments for %s", name)

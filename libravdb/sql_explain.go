@@ -313,6 +313,9 @@ func (p *SQLExplainPlan) physical(plan *optimizer.PhysicalPlan) {
 		p.Strategy = "empty_page"
 	case plan.RandomOrder:
 		p.Strategy = "random_sample"
+		if plan.SeededSample {
+			p.Strategy = "repeatable_sample"
+		}
 	default:
 		p.Strategy = "table_scan"
 		if plan.OrderBy != "" {

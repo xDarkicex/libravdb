@@ -1795,6 +1795,18 @@ func (db *Database) projectVirtualRows(ctx context.Context, src []byte, doc *par
 		}
 		out = append(out, virtualSQLRow{ID: row.ID, Values: values})
 	}
+	if p := scalarPlan(ctx, doc); p != nil && p.sampleSeed != nil {
+		if stmt.Distinct {
+			slices.SortFunc(out, func(a, b virtualSQLRow) int { return strings.Compare(a.ID, b.ID) })
+			var err error
+			out, err = distinctGraphBlockRows(out, columns)
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+		out = sampleOrder(out, *p.sampleSeed, stmt.IsDesc, func(row virtualSQLRow) string { return row.ID })
+		return out, columns, ctx.Err()
+	}
 	scalarRoot := len(stmt.OrderTerms) > 0 && scalarPlan(ctx, doc) != nil && stmt == &doc.SelectStmts[rootSelectIndex(doc)]
 	if (len(stmt.OrderTerms) > 1 || scalarRoot) && !orderByBoundScore(doc, stmt) {
 		// Resolve bare ORDER BY aliases against the projection and other keys

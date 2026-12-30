@@ -710,6 +710,40 @@ randomizes their order. `DISTINCT` requires deduplication before sampling.
 Complex expressions and transaction overlays can materialize additional
 rows. A snapshot fixes the eligible data while the draw remains random.
 
+### Repeatable sampling
+
+Give `RANDOM` a seed in the ORDER BY clause to reproduce a sample. For
+example, compare retrieval settings against the same 100 document IDs.
+
+```sql
+SELECT id, title
+FROM documents
+WHERE category = 'graph'
+ORDER BY RANDOM(42)
+LIMIT 100;
+```
+
+Bind a seed with `ORDER BY RANDOM($seed)` or PostgreSQL `RANDOM($1)`.
+Zero is a valid seed. Use a nonnegative integer through 9223372036854775807.
+For JSON clients use integers through 9007199254740991 to avoid rounding.
+The seeded form is a single-table ordering expression. Scalar `RANDOM()`
+and unseeded sampling still draw fresh values.
+
+The engine computes a stable priority from the seed and each row ID.
+Ties use the row ID. The same qualifying IDs give the same order across
+insert orders, restarts and `VACUUM`. `DESC` reverses it. For the next
+page keep the seed and add `OFFSET 100`. Inserts, deletes and changes to
+filter membership can move page boundaries. Use the same retained
+`AS OF LSN` for each page to keep the data fixed across writes.
+
+Computing a priority for every eligible ID adds CPU work compared with
+unseeded reservoir sampling. A plain limited scan visits the population
+once and retains at most
+`LIMIT + OFFSET` candidates. A full shuffle, scalar expressions, DISTINCT
+and transaction overlays can materialize additional rows. For DISTINCT,
+the lowest row ID represents each projected value before ranking.
+`EXPLAIN ANALYZE` reports `repeatable_sample` for the seeded scan.
+
 ### Predicates and scalar expressions
 
 The relational predicate surface includes:

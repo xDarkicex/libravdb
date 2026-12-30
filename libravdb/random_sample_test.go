@@ -83,7 +83,7 @@ func TestRandomSample(t *testing.T) {
 	if err != nil || r.Total != 3 {
 		t.Fatalf("distinct: %v %v", r, err)
 	}
-	for _, q := range []string{"SELECT id FROM symbols ORDER BY random(1) LIMIT 1", "SELECT random(1) AS v FROM symbols", "SELECT id FROM symbols ORDER BY random() LIMIT $missing"} {
+	for _, q := range []string{"SELECT id FROM symbols ORDER BY random(1,2) LIMIT 1", "SELECT random(1) AS v FROM symbols", "SELECT id FROM symbols ORDER BY random() LIMIT $missing"} {
 		if _, err := db.Query(ctx, q); err == nil {
 			t.Errorf("accepted %s", q)
 		}

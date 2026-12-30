@@ -487,13 +487,15 @@ type PhysicalPlan struct {
 	FTSError           string
 	PredicateError     string
 
-	OrderKeys   []OrderKey // immutable, populated only for compound column sorts
-	HasLimit    bool       // distinguish explicit zero from internal zero-value plans
-	RandomOrder bool       // ORDER BY RANDOM() samples without replacement
-	OrderBy     string     // column name for ORDER BY (empty = none)
-	IsDesc      bool       // ORDER BY DESC
-	Distinct    bool       // SELECT DISTINCT projection deduplication
-	Offset      int        // rows to skip after projection/order, before LIMIT
+	OrderKeys    []OrderKey // immutable, populated only for compound column sorts
+	HasLimit     bool       // distinguish explicit zero from internal zero-value plans
+	RandomOrder  bool       // ORDER BY RANDOM() samples without replacement
+	SeededSample bool
+	SampleSeed   uint64
+	OrderBy      string // column name for ORDER BY (empty = none)
+	IsDesc       bool   // ORDER BY DESC
+	Distinct     bool   // SELECT DISTINCT projection deduplication
+	Offset       int    // rows to skip after projection/order, before LIMIT
 
 	// Vector function projections — populated when a SELECT list contains
 	// SIMILARITY(...) or VECTOR_DISTANCE(...). Each entry pairs the projected
@@ -1100,10 +1102,17 @@ func (o *Optimizer) optimize(doc *parser.QueryDoc, src []byte, legacyParams map[
 		plan.IsDesc = stmt.IsDesc
 	} else if stmt.OrderBy.Kind == parser.NodeKindFunctionExpr {
 		f := doc.FunctionExprs[stmt.OrderBy.ID]
-		if !strings.EqualFold(string(src[f.NameStart:f.NameEnd]), "random") || f.ArgsCount != 0 || f.HasWindow || len(stmt.OrderTerms) != 1 {
+		if !strings.EqualFold(string(src[f.NameStart:f.NameEnd]), "random") || f.ArgsCount > 1 || f.HasWindow || len(stmt.OrderTerms) != 1 {
 			return nil, fmt.Errorf("unsupported ORDER BY expression")
 		}
 		plan.RandomOrder = true
+		if f.ArgsCount == 1 {
+			seed, err := ResolveSampleSeed(doc, src, doc.FunctionArgs[f.ArgsStart], o.boundParams)
+			if err != nil {
+				return nil, err
+			}
+			plan.SeededSample, plan.SampleSeed, plan.IsDesc = true, seed, stmt.IsDesc
+		}
 	} else if stmt.OrderBy.Kind != parser.NodeKindUnknown {
 		return nil, fmt.Errorf("unsupported ORDER BY expression")
 	}
@@ -3994,4 +4003,38 @@ func (o *Optimizer) lowerBM25(doc *parser.QueryDoc, src []byte, fn *parser.Funct
 		return nil, fmt.Errorf("BM25 requires a text query or bound parameter")
 	}
 	return &BM25Search{Index: index.text, Query: q.text}, nil
+}
+
+// SampleSeedValue also accepts exactly represented JSON numbers from SDKs.
+func SampleSeedValue(v ScalarValue) (uint64, bool) {
+	switch v.Kind {
+	case ScalarInt:
+		if v.Int >= 0 {
+			return uint64(v.Int), true
+		}
+	case ScalarFloat:
+		if v.Float >= 0 && v.Float <= 1<<53-1 && math.Trunc(v.Float) == v.Float {
+			return uint64(v.Float), true
+		}
+	}
+	return 0, false
+}
+
+// ResolveSampleSeed keeps integer literals out of the floating-point path.
+func ResolveSampleSeed(doc *parser.QueryDoc, src []byte, arg parser.NodeRef, params *ParameterSet) (uint64, error) {
+	switch arg.Kind {
+	case parser.NodeKindNumber:
+		n := doc.Numbers[arg.ID]
+		if seed, err := strconv.ParseUint(string(src[n.Start:n.End]), 10, 63); err == nil {
+			return seed, nil
+		}
+	case parser.NodeKindIdentifier:
+		o := Optimizer{boundParams: params}
+		if v, found := o.resolveParamScalar(doc, src, arg); found {
+			if seed, ok := SampleSeedValue(v); ok {
+				return seed, nil
+			}
+		}
+	}
+	return 0, fmt.Errorf("RANDOM seed must be a nonnegative integer literal or bound integer")
 }

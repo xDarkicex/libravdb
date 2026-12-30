@@ -20,10 +20,13 @@ func BenchmarkRandomSample(b *testing.B) {
 		{"Filtered", " WHERE name LIKE 'HandleRequest1%'", 10},
 	} {
 		sql := "SELECT name, qualified_name FROM nodes" + tc.where
-		for _, mode := range []string{"ClientShuffle", "Reservoir", "Prepared"} {
+		for _, mode := range []string{"ClientShuffle", "Reservoir", "Prepared", "Seeded"} {
 			b.Run(tc.name+"/"+mode, func(b *testing.B) {
 				params := QueryParams{"k": tc.k}
 				sample := sql + " ORDER BY RANDOM() LIMIT $k"
+				if mode == "Seeded" {
+					sample = sql + " ORDER BY RANDOM(42) LIMIT $k"
+				}
 				stmt, err := db.Prepare(sample)
 				if err != nil {
 					b.Fatal(err)
@@ -41,7 +44,7 @@ func BenchmarkRandomSample(b *testing.B) {
 						}
 					case "Reservoir":
 						r, err = db.QueryWithParams(ctx, sample, params)
-					case "Prepared":
+					case "Prepared", "Seeded":
 						r, err = stmt.Execute(ctx, params)
 					}
 					if err != nil || len(r.Results) != tc.k {

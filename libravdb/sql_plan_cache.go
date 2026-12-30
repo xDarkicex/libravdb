@@ -40,6 +40,7 @@ const (
 	sqlPlanParameterSnapshotLSN
 	sqlPlanParameterLimit
 	sqlPlanParameterOffset
+	sqlPlanParameterSeed
 )
 
 func newSQLPlanCache(maxEntries int) *sqlPlanCache {
@@ -90,6 +91,12 @@ func (entry *sqlPlanCacheEntry) bind(params *optimizer.ParameterSet, src []byte)
 				return nil, false
 			}
 			clone.SnapshotLSN = lsn
+		case sqlPlanParameterSeed:
+			seed, ok := optimizer.SampleSeedValue(value)
+			if !ok {
+				return nil, false
+			}
+			clone.SampleSeed = seed
 		case sqlPlanParameterLimit:
 			limit, ok := sqlPlanIntegerValue(value)
 			if !ok {
@@ -297,6 +304,19 @@ func sqlPlanParameterSlots(src []byte, doc *parser.QueryDoc, stmt *parser.Select
 	}
 	if stmt.WhereExpr.Kind != parser.NodeKindUnknown && !walk(stmt.WhereExpr) {
 		return nil, false
+	}
+	if stmt.OrderBy.Kind == parser.NodeKindFunctionExpr {
+		f := doc.FunctionExprs[stmt.OrderBy.ID]
+		if f.ArgsCount == 1 {
+			arg := doc.FunctionArgs[f.ArgsStart]
+			if arg.Kind != parser.NodeKindNumber {
+				slot, ok := sqlPlanParameterRef(src, doc, arg, sqlPlanParameterSeed)
+				if !ok {
+					return nil, false
+				}
+				slots = append(slots, slot)
+			}
+		}
 	}
 	if stmt.LimitExpr.Kind != parser.NodeKindUnknown {
 		slot, ok := sqlPlanParameterRef(src, doc, stmt.LimitExpr, sqlPlanParameterLimit)

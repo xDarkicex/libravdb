@@ -896,3 +896,12 @@ func TestDescribeExplainAnalyze(t *testing.T) {
 		}
 	}
 }
+
+func TestDescribeRepeatableSample(t *testing.T) {
+	db := openDescribeTestDB(t, "seed")
+	defer db.Close()
+	params, _, err := describeStatement(db, "SELECT id FROM docs ORDER BY RANDOM($1) LIMIT 10", 1)
+	if err != nil || len(params) != 1 || params[0] != OIDInt8 {
+		t.Fatalf("seed type %v: %v", params, err)
+	}
+}

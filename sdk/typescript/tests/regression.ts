@@ -380,3 +380,20 @@ test('native passage projections return Unicode offsets and bound markers', t =>
     assert.equal(row?.excerpt, '…<mark>café</mark>…');
     assert.deepEqual(row?.spans, [[2, 6]]);
 });
+
+test('prepared samples rebind the seed and page a stable order', t => {
+    const { db } = fixture(t);
+    db.query('CREATE TABLE docs (id TEXT PRIMARY KEY, title TEXT)');
+    db.query("INSERT INTO docs (id,title) VALUES ('d','D'),('a','A'),('b','B'),('c','C')");
+    const sample = db.prepare('SELECT id FROM docs ORDER BY RANDOM($seed) LIMIT 2 OFFSET $off');
+    try {
+        const ids = (seed: number, off = 0) => sample.execute({ seed, off }).results?.map(r => r.id);
+        assert.deepEqual(ids(42), ['b','d']);
+        assert.deepEqual(ids(0), ['b','c']);
+        assert.deepEqual(ids(42, 2), ['a','c']);
+        assert.throws(() => ids(1.5), SQLError);
+        assert.deepEqual(ids(42), ['b','d']);
+    } finally {
+        sample.finalize();
+    }
+});

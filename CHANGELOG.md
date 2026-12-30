@@ -2,6 +2,14 @@
 
 All releases follow [Go module versioning](https://go.dev/doc/modules/version-numbers). The Go module path is `github.com/xDarkicex/libravdb` (major version 1). Human release numbers are mapped to Go module versions below.
 
+## 1.6.79 - 2026-12-30
+
+### Repeatable SQL sampling
+
+- Use `ORDER BY RANDOM(42)` or a bound integer seed to reproduce a sample across executions, prepared statements, compaction and database reopen. Sorting depends on the seed and stable row IDs.
+- Plain limited scans retain at most `LIMIT + OFFSET` qualifying candidates. `EXPLAIN ANALYZE` reports `repeatable_sample` for the native seeded scan. Existing `RANDOM()` sampling keeps its reservoir algorithm.
+- Added regression coverage for pagination, concurrent parameter rebinding, filters, historical and staged reads, PostgreSQL parameter types and the TypeScript SDK.
+
 ## 1.6.78 - 2026-12-30
 
 ### Native SQL highlighting and snippets

@@ -1777,6 +1777,13 @@ func inferParamOIDsFromOriginal(doc *parser.QueryDoc, src []byte, cat *catalog.C
 		}
 		name := string(src[fn.NameStart:fn.NameEnd])
 		switch strings.ToLower(name) {
+		case "random":
+			if fn.ArgsCount == 1 && fn.ArgsStart >= 0 && int(fn.ArgsStart) < len(doc.FunctionArgs) {
+				if pid, ok := isParam(doc.FunctionArgs[fn.ArgsStart]); ok {
+					setOID(pid, OIDInt8)
+				}
+			}
+			continue
 		case "snippet", "highlight", "match_offsets", "bm25":
 			if fn.ArgsStart >= 0 && fn.ArgsStart+fn.ArgsCount <= int32(len(doc.FunctionArgs)) {
 				for j, arg := range doc.FunctionArgs[fn.ArgsStart : fn.ArgsStart+fn.ArgsCount] {
