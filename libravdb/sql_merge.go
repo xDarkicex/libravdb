@@ -1062,12 +1062,10 @@ func logicalRecordColumnValue(record *Record, column string) (interface{}, bool)
 	if strings.EqualFold(column, "id") {
 		return record.ID, true
 	}
-	if record.Metadata != nil {
-		for name, value := range record.Metadata {
-			if strings.EqualFold(name, column) {
-				return value, true
-			}
-		}
+	// Resolve columns the same way as secondary keys, with a direct map
+	// lookup before falling back to case-insensitive matching.
+	if value, ok := recordMetadataValue(record.Metadata, column); ok {
+		return value, true
 	}
 	if strings.EqualFold(column, "uuid") {
 		return record.ID, true

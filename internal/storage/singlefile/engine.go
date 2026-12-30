@@ -285,13 +285,15 @@ func (e *Engine) NarrowNumericGraphRows(collection string, snapshot uint64) bool
 }
 
 type persistedCollection struct {
-	changedOrdinals map[uint32]string
-	demand          *demandView
-	missingGraphIDs bool
-	textIndexes     map[string]*bm25.Index
-	secondary       *secondaryImage        // optional derived checkpoint data
-	labels          labelCache             // engine lock, never persisted
-	encodedHistory  map[string]historySpan // private background snapshot only
+	changedOrdinals  map[uint32]string
+	demand           *demandView
+	missingGraphIDs  bool
+	textIndexes      map[string]*bm25.Index
+	secondaryChanges []secondaryChange
+	secondaryBase    uint64
+	secondary        *secondaryImage        // optional derived checkpoint data
+	labels           labelCache             // engine lock, never persisted
+	encodedHistory   map[string]historySpan // private background snapshot only
 	// Monotone until reopen. Never serialized or used to decide visibility.
 	complexGraphRows bool
 	graphColumns     map[string]*graphColumn
@@ -2740,6 +2742,7 @@ func (e *Engine) applyCollectionConfig(name string, config storage.CollectionCon
 		return
 	}
 	collection.Config = config
+	collection.secondaryChanges = nil
 	collection.textIndexes = nil
 	collection.ensureTextIndexes()
 	collection.UpdatedLSN = lsn
@@ -3079,6 +3082,7 @@ func (e *Engine) applyRecordPutFields(collectionName, id string, ordinal uint32,
 	collection.indexNumbers(graphNodeID, current.Ordinal, metadata)
 	current.GraphNodeID = graphNodeID
 	current.UpdatedLSN = lsn
+	collection.secondaryChanged(lsn, current.Ordinal)
 	collection.UpdatedLSN = lsn
 	// During WAL replay, reserve the replayed ID in the
 	// allocator and populate the reverse directory so subsequent delete
@@ -3493,6 +3497,7 @@ func (e *Engine) applyRecordDelete(collectionName, id string, lsn uint64) {
 			_ = err
 		}
 	}
+	collection.secondaryChanged(lsn, current.Ordinal)
 	collection.UpdatedLSN = lsn
 }
 

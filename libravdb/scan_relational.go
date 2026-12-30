@@ -11,7 +11,20 @@ func liveRelationalScan(ctx context.Context, plan *optimizer.PhysicalPlan) bool 
 	return plan.SnapshotLSN == 0 && plan.SnapshotTimestamp.IsZero() && epochFromContext(ctx) == nil && transactionFromContext(ctx) == nil
 }
 func (e *Executor) executeLiveRelationalScan(ctx context.Context, col *Collection, plan *optimizer.PhysicalPlan) (*SearchResults, error) {
-	if selector := e.newScanTopK(plan); selector != nil {
+	selector := e.newScanTopK(plan)
+	if planHasPredicates(plan) {
+		if rows, used, err := col.secondaryRows(ctx, plan, selector); err != nil || used {
+			if err != nil {
+				return nil, err
+			}
+			results := make([]*SearchResult, 0, len(rows))
+			for _, rec := range rows {
+				results = append(results, &SearchResult{ID: rec.ID, Score: 1, Ordinal: rec.Ordinal, Version: rec.Version, Metadata: rec.Metadata, Vector: rec.Vector})
+			}
+			return e.projectLiveScan(col, results, plan), nil
+		}
+	}
+	if selector != nil {
 		result, err := e.executeOrderedLiveScan(ctx, col, plan, selector)
 		if !errors.Is(err, errScanTopKFallback) {
 			return result, err

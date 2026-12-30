@@ -23,6 +23,8 @@ type SQLExplainPlan struct {
 	Strategy            string             `json:"strategy"`
 	Collection          string             `json:"collection,omitempty"`
 	Index               string             `json:"index,omitempty"`
+	IndexBuildRows      uint64             `json:"index_build_rows,omitempty"`
+	Indexes             []string           `json:"indexes,omitempty"`
 	RowsExamined        uint64             `json:"rows_examined"`
 	RowsReturned        uint64             `json:"rows_returned"`
 	Sort                string             `json:"sort,omitempty"`
@@ -138,6 +140,8 @@ func (db *Database) executeSQLExplain(ctx context.Context, src []byte, doc *pars
 		Strategy:            strategy,
 		Collection:          details.Collection,
 		Index:               details.Index,
+		Indexes:             details.Indexes,
+		IndexBuildRows:      details.IndexBuildRows,
 		Sort:                details.Sort,
 		Ranking:             details.Ranking,
 		RowsExamined:        after.rowsExamined - before.rowsExamined,

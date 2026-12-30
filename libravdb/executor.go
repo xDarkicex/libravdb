@@ -98,6 +98,19 @@ func forEachAggregateRecord(ctx context.Context, col *Collection, plan *optimize
 		}
 		return callbackErr
 	}
+	if plan != nil && plan.Kind == optimizer.QueryKindAggregate && planHasPredicates(plan) && liveRelationalScan(ctx, plan) {
+		if rows, used, err := col.secondaryRows(ctx, plan, nil); err != nil || used {
+			if err != nil {
+				return err
+			}
+			for _, row := range rows {
+				if err := fn(row); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+	}
 	// Only unfiltered live aggregates have a known, complete set of inputs.
 	var columns []string
 	if plan != nil && len(plan.Predicates) == 0 && len(plan.PredicateAlternatives) == 0 && len(plan.FTSPredicates) == 0 {

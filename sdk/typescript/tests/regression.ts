@@ -275,3 +275,26 @@ test('EXPLAIN ANALYZE returns a structured plan across prepared executions', t =
         stmt.finalize();
     }
 });
+
+test('secondary indexes follow prepared bindings and live DDL', t => {
+    const { db } = fixture(t);
+    db.query('CREATE TABLE sym (id TEXT PRIMARY KEY, name TEXT)');
+    db.query("INSERT INTO sym (id,name) VALUES ('a','One'),('b','Two')");
+    const stmt = db.prepare('EXPLAIN ANALYZE SELECT id FROM sym WHERE name=$name');
+    try {
+        const plan = (name: string) =>
+            stmt.execute({ name }).results?.[0].metadata?.libravdb_explain as Record<string, unknown>;
+        assert.equal(plan('One').strategy, 'table_scan');
+        db.query('CREATE INDEX names ON sym(name)');
+        const lookup = plan('Two');
+        assert.equal(lookup.strategy, 'secondary_index_lookup');
+        assert.equal(lookup.index, 'names');
+        assert.equal(lookup.rows_examined, 1);
+        assert.equal(lookup.index_hits, 1);
+        assert.equal(plan('missing').rows_returned, 0);
+        db.query('DROP INDEX names');
+        assert.equal(plan('One').strategy, 'table_scan');
+    } finally {
+        stmt.finalize();
+    }
+});

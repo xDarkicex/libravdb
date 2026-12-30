@@ -2,6 +2,15 @@
 
 All releases follow [Go module versioning](https://go.dev/doc/modules/version-numbers). The Go module path is `github.com/xDarkicex/libravdb` (major version 1). Human release numbers are mapped to Go module versions below.
 
+## 1.6.69 - 2026-12-30
+
+### Secondary-index-aware SQL planning
+
+- Use [single-column secondary indexes](docs/queries/sql.md#secondary-index-planning) for selective equality, `IN`, range and `BETWEEN` predicates on live reads and filtered aggregates. Intersect eligible AND conditions, union fully covered OR branches and recheck the full predicate. Keep scans for dense filters and preserve transaction and snapshot visibility.
+- Read persisted text postings directly where possible. Build other comparison keys on demand and refresh them from recent writes. Report the selected indexes and cold build work separately in `EXPLAIN ANALYZE`.
+- Compare indexed results with scans and test prepared parameters, schema changes, reopen, concurrent reads, PostgreSQL clients and TypeScript. Use direct metadata lookups with a case-insensitive fallback for scans and candidate checks.
+- Run `go test ./libravdb -run '^$' -bench '^BenchmarkSQLSecondary$' -benchmem -benchtime=300ms -count=6`. On an Apple M2 with 10,000 rows, six-run warm medians versus v1.6.68 fell from 1.436 ms to 2.37 µs for indexed equality, 1.809 ms to 4.86 µs for IN and 1.408 ms to 8.12 µs for a nine-row range. A dense ordered filter fell from 1.859 ms to 1.495 ms. Index selection added four allocations (128 bytes) for that scan.
+
 ## 1.6.68 - 2026-12-30
 
 ### General SQL EXPLAIN ANALYZE

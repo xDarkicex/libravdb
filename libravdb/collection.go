@@ -59,6 +59,7 @@ type Collection struct {
 	insertHooks            []InsertHook
 	deleteHooks            []DeleteHook // deprecated; retained for source compatibility
 	asyncIndex             *asyncIndexQueue
+	secondarySQL           sqlSecondaryCache
 	metadataIndexMu        sync.Mutex
 	metadataIndex          map[string]map[string][]string
 	metadataIndexBuiltAt   uint64

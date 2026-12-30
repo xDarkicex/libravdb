@@ -258,6 +258,33 @@ durable primary-key, named-constraint, and `CREATE INDEX` declarations; the
 view does not introduce a second index or storage catalog. The native SQL
 path accepts both `pg_indexes` and `pg_catalog.pg_indexes`.
 
+### Secondary index planning
+
+For a selective filter on a single column, create an ordinary index and
+inspect the query with a representative parameter.
+
+```sql
+CREATE INDEX documents_category_idx ON documents (category);
+EXPLAIN ANALYZE SELECT id FROM documents WHERE category = $1;
+```
+
+Look for `secondary_index_lookup` and `documents_category_idx`. Equality
+and `IN` use lookups. Inequalities and `BETWEEN` can use
+`secondary_index_range`. The executor can intersect indexes for `AND`
+or union candidates for `OR` when every branch has an eligible index.
+It checks the complete filter on each candidate before applying pagination.
+
+The planner considers the bound values on each execution. It skips a
+posting list larger than the greater of 64 rows and a quarter of the live
+rows. A more selective filter can still drive the query. Historical reads,
+transactions and pinned read epochs keep their existing visibility paths.
+
+Text lookups can read persisted postings directly. Other comparisons can
+build in-memory keys on first use. Small writes refresh those keys
+incrementally. If the change history is insufficient, the next lookup
+rebuilds them. Compare cold and warm executions using `index_build_rows`
+alongside `rows_examined`.
+
 ## Data manipulation language
 
 ### INSERT
@@ -488,6 +515,8 @@ and cache reuse depend on the run.
 | --- | --- |
 | `strategy` | Outer execution path, such as `table_scan`, `primary_key_lookup`, `metadata_count`, `join`, `aggregate`, `bm25` or `reciprocal_rank_fusion` |
 | `collection`, `index` | Source collection and index name when identified |
+| `indexes` | Secondary indexes used for candidate selection, including intersections and unions |
+| `index_build_rows` | Rows read to build secondary keys, reported separately from candidate visits |
 | `rows_examined` | Instrumented record visits and key probes, including repeated work. A missing primary key still costs a probe. Internal vector index visits are excluded. |
 | `rows_returned`, `actual_rows` | Inner query result count after pagination. Both fields have the same value. |
 | `index_hits` | Indexed probes reported by the executor, including misses |

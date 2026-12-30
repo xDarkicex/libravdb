@@ -217,7 +217,16 @@ func (c *Collection) SecondaryIDs(ctx context.Context, field string, keys []stri
 	if err != nil {
 		return nil, false, err
 	}
+	post, ok, err := c.secondaryPostings(ctx, col, field, keys)
+	if err != nil || !ok {
+		return nil, ok, err
+	}
+	return col.resolveSecondary(ctx, post, keys)
+}
+
+func (c *Collection) secondaryPostings(ctx context.Context, col *persistedCollection, field string, keys []string) (ordinalPostings, bool, error) {
 	var postings ordinalPostings
+	var err error
 	if col.demand != nil {
 		postings, err = col.demand.postings(c.name, field, keys)
 		if err != nil || postings == nil {
@@ -294,7 +303,7 @@ func (c *Collection) SecondaryIDs(ctx context.Context, field string, keys []stri
 		}
 		postings = delta
 	}
-	return col.resolveSecondary(ctx, postings, keys)
+	return postings, true, nil
 }
 
 func (col *persistedCollection) resolveSecondary(ctx context.Context, postings ordinalPostings, keys []string) ([]string, bool, error) {
