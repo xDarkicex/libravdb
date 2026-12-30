@@ -1,0 +1,239 @@
+// Package bm25 maintains a derived inverted index. Its owner serializes
+// mutations against readers, including WAL replay and checkpoint capture.
+package bm25
+
+import (
+	"context"
+	"fmt"
+	"maps"
+	"math"
+	"slices"
+	"strings"
+	"sync"
+	"unicode"
+)
+
+type Options struct {
+	Tokenizer string
+	Weights   []float64
+}
+
+func (o *Options) Clone() *Options {
+	if o == nil {
+		return nil
+	}
+	return &Options{o.Tokenizer, slices.Clone(o.Weights)}
+}
+
+func (o Options) Validate(columns int) error {
+	if o.Tokenizer != "simple" && o.Tokenizer != "identifier" {
+		return fmt.Errorf("BM25 tokenizer must be simple or identifier")
+	}
+	if columns == 0 || len(o.Weights) != columns {
+		return fmt.Errorf("BM25 requires one weight per column")
+	}
+	positive := false
+	for _, w := range o.Weights {
+		if w < 0 || math.IsNaN(w) || math.IsInf(w, 0) || w > math.MaxFloat32 {
+			return fmt.Errorf("invalid BM25 weight %g", w)
+		}
+		positive = positive || w > 0
+	}
+	if !positive {
+		return fmt.Errorf("BM25 requires a positive weight")
+	}
+	return nil
+}
+
+type posting map[uint32]float64
+type Index struct {
+	columns []string
+	options Options
+	lengths map[uint32]uint32
+	total   uint64
+	terms   map[string]posting
+	sorted  []string
+	once    sync.Once
+}
+
+func New(columns []string, options Options) *Index {
+	return &Index{columns: columns, options: options, lengths: make(map[uint32]uint32), terms: make(map[string]posting)}
+}
+
+func wordBreak(r rune) bool { return r != '_' && !unicode.IsLetter(r) && !unicode.IsDigit(r) }
+
+// Keep the whole identifier searchable as well as its parts. Components
+// are aliases and do not inflate document length.
+func tokens(text string, identifier bool, emit func(string)) uint32 {
+	var length uint32
+	for _, word := range strings.FieldsFunc(text, wordBreak) {
+		length++
+		emit(strings.ToLower(word))
+		if !identifier {
+			continue
+		}
+		runes := []rune(word)
+		start := 0
+		for i, r := range runes {
+			if r == '_' {
+				if i > start {
+					emit(strings.ToLower(string(runes[start:i])))
+				}
+				start = i + 1
+				continue
+			}
+			if i == start {
+				continue
+			}
+			prev := runes[i-1]
+			acronym := unicode.IsUpper(prev) && unicode.IsUpper(r) && i+1 < len(runes) && unicode.IsLower(runes[i+1])
+			if unicode.IsDigit(prev) != unicode.IsDigit(r) || unicode.IsLower(prev) && unicode.IsUpper(r) || acronym {
+				emit(strings.ToLower(string(runes[start:i])))
+				start = i
+			}
+		}
+		if start > 0 && start < len(runes) {
+			emit(strings.ToLower(string(runes[start:])))
+		}
+	}
+	return length
+}
+
+func (x *Index) change(ord uint32, id string, meta map[string]any, remove bool) {
+	var length uint32
+	for i, col := range x.columns {
+		w := x.options.Weights[i]
+		if w == 0 {
+			continue
+		}
+		text, _ := meta[col].(string)
+		if strings.EqualFold(col, "id") {
+			text = id
+		}
+		length += tokens(text, x.options.Tokenizer == "identifier", func(term string) {
+			p := x.terms[term]
+			if remove {
+				if p == nil {
+					return
+				}
+				delete(p, ord)
+				if len(p) == 0 {
+					delete(x.terms, term)
+					x.once = sync.Once{}
+				}
+				return
+			}
+			if p == nil {
+				p = make(posting)
+				x.terms[strings.Clone(term)] = p
+				x.once = sync.Once{}
+			}
+			p[ord] += w
+		})
+	}
+	if remove {
+		x.total -= uint64(x.lengths[ord])
+		delete(x.lengths, ord)
+	} else {
+		x.lengths[ord] = length
+		x.total += uint64(length)
+	}
+}
+
+func (x *Index) Add(ord uint32, id string, meta map[string]any)    { x.change(ord, id, meta, false) }
+func (x *Index) Remove(ord uint32, id string, meta map[string]any) { x.change(ord, id, meta, true) }
+
+type term struct {
+	text   string
+	prefix bool
+}
+
+// Query terms are alternatives. Accept both "auth"* OR "login"* and
+// auth:* | login:* without interpreting user input as SQL.
+func parse(query string) []term {
+	var out []term
+	seen := map[term]bool{}
+	for _, part := range strings.FieldsFunc(query, func(r rune) bool { return unicode.IsSpace(r) || r == '|' }) {
+		if strings.EqualFold(part, "or") {
+			continue
+		}
+		prefix := strings.HasSuffix(part, "*")
+		for _, w := range strings.FieldsFunc(part, wordBreak) {
+			t := term{strings.ToLower(w), prefix}
+			if !seen[t] {
+				seen[t] = true
+				out = append(out, t)
+			}
+		}
+	}
+	return out
+}
+
+func (x *Index) dictionary() []string {
+	x.once.Do(func() { x.sorted = slices.Sorted(maps.Keys(x.terms)) })
+	return x.sorted
+}
+
+func (x *Index) lookup(ctx context.Context, t term) (posting, error) {
+	if !t.prefix {
+		return x.terms[t.text], nil
+	}
+	words := x.dictionary()
+	start, _ := slices.BinarySearch(words, t.text)
+	var matches posting
+	copied := false
+	for _, word := range words[start:] {
+		if !strings.HasPrefix(word, t.text) {
+			break
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		p := x.terms[word]
+		if matches == nil {
+			matches = p
+			continue
+		}
+		if !copied {
+			matches = maps.Clone(matches)
+			copied = true
+		}
+		// A whole identifier and one of its aliases may share a prefix.
+		// Count the strongest matching spelling once per document.
+		for ord, tf := range p {
+			matches[ord] = max(matches[ord], tf)
+		}
+	}
+	return matches, nil
+}
+
+// Scores uses positive Robertson IDF and weighted term frequency before
+// saturation. Corpus statistics include all visible rows, before SQL filters.
+func (x *Index) Scores(ctx context.Context, query string) (map[uint32]float64, error) {
+	const k1, b = 1.2, 0.75
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if x.total == 0 {
+		return nil, nil
+	}
+	n := float64(len(x.lengths))
+	avg := float64(x.total) / n
+	scores := make(map[uint32]float64)
+	for _, t := range parse(query) {
+		p, err := x.lookup(ctx, t)
+		if err != nil {
+			return nil, err
+		}
+		df := float64(len(p))
+		idf := math.Log1p((n - df + 0.5) / (df + 0.5))
+		for ord, tf := range p {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			norm := k1 * (1 - b + b*float64(x.lengths[ord])/avg)
+			scores[ord] += idf * (tf * (k1 + 1)) / (tf + norm)
+		}
+	}
+	return scores, nil
+}

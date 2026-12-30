@@ -2,6 +2,15 @@
 
 All releases follow [Go module versioning](https://go.dev/doc/modules/version-numbers). The Go module path is `github.com/xDarkicex/libravdb` (major version 1). Human release numbers are mapped to Go module versions below.
 
+## 1.6.62 - 2026-12-30
+
+### Persistent BM25 search
+
+- Create a [weighted BM25 index](docs/queries/sql.md#persistent-bm25-search) on text columns with `CREATE INDEX … USING BM25`. The optional identifier tokenizer indexes whole names and their case, acronym, digit and underscore components.
+- Use `bm25('symbols', $q) AS score` for ranked matches, prefix alternatives, SQL filters and pagination. Combine BM25 and vector distance with `RRF`.
+- Maintain postings on writes and WAL replay. Store checksummed index data in the database file and rebuild missing or invalid images. Historical and transactional queries score the rows visible to the reader.
+- Add Go and TypeScript regressions and search and bulk-load benchmarks. On an Apple M2, the 1,000-row load and close benchmark took 61.3 ms without an index and 74.1 ms with the four-column index maintained during writes. Upgrade all writers before creating BM25 indexes.
+
 ## 1.6.61 - 2026-12-30
 
 ### TypeScript SDK and native bindings

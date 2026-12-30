@@ -10,6 +10,7 @@ import (
 
 	"github.com/xDarkicex/lexer"
 	"github.com/xDarkicex/lexer/parser"
+	"github.com/xDarkicex/libravdb/internal/bm25"
 	"github.com/xDarkicex/libravdb/internal/catalog"
 	"github.com/xDarkicex/libravdb/internal/graph"
 	"github.com/xDarkicex/libravdb/internal/sqlparse"
@@ -304,6 +305,7 @@ const (
 	RRFComponentVectorDistance uint8 = iota
 	RRFComponentFTSRank
 	RRFComponentGraphCentrality
+	RRFComponentBM25
 )
 
 // GraphEdgePlan is a single edge extracted from the MATCH path,
@@ -401,6 +403,8 @@ const (
 // PhysicalPlan represents the executable operations derived from the AST.
 // It maps the abstract SQL constructs to LibraVDB's concrete capabilities.
 type PhysicalPlan struct {
+	BM25    *BM25Search
+	DDLBM25 *bm25.Options
 	// Collection identity
 	CollectionOID  uint32
 	CollectionName string // resolved from source bytes at plan time
@@ -1204,6 +1208,21 @@ func (o *Optimizer) optimize(doc *parser.QueryDoc, src []byte, legacyParams map[
 					}
 					plan.RRFAlias = name
 					plan.Projections = append(plan.Projections, name)
+				} else if asciiEqualFold(src[fn.NameStart:fn.NameEnd], []byte("BM25")) {
+					if plan.BM25 != nil {
+						return nil, fmt.Errorf("only one BM25 projection is supported")
+					}
+					search, err := o.lowerBM25(doc, src, fn)
+					if err != nil {
+						return nil, err
+					}
+					name := "bm25"
+					if proj.AliasEnd > proj.Alias {
+						name = string(src[proj.Alias:proj.AliasEnd])
+					}
+					search.Alias = name
+					plan.BM25 = search
+					plan.Projections = append(plan.Projections, name)
 				} else if asciiEqualFold(src[fn.NameStart:fn.NameEnd], []byte("FTS_RANK")) {
 					component, err := o.lowerFTSRank(doc, src, proj.Expr)
 					if err != nil {
@@ -1362,6 +1381,19 @@ func (o *Optimizer) optimize(doc *parser.QueryDoc, src []byte, legacyParams map[
 		plan.Kind = QueryKindAggregate
 	}
 
+	if search := plan.BM25; search != nil {
+		if plan.Kind != QueryKindRelational || plan.Distinct || len(plan.GraphJoins) > 0 || len(stmt.OrderTerms) > 1 || len(plan.FTSProjections)+len(plan.FTSRankProjections) > 0 {
+			return nil, fmt.Errorf("BM25 requires a single-table relational SELECT")
+		}
+		if plan.OrderBy != "" && !strings.EqualFold(plan.OrderBy, search.Alias) {
+			return nil, fmt.Errorf("order BM25 results by %s", search.Alias)
+		}
+		for _, p := range doc.Projections[stmt.ProjectionsStart : stmt.ProjectionsStart+stmt.ProjectionsCount] {
+			if p.Star {
+				search.Star = true
+			}
+		}
+	}
 	// 5. Map LIMIT/OFFSET. Literal clauses use the parser's Number arena;
 	// parameterized clauses resolve through the native typed parameter set.
 	if stmt.LimitExpr.Kind != parser.NodeKindUnknown {
@@ -2228,6 +2260,14 @@ func (o *Optimizer) lowerRRFComponent(doc *parser.QueryDoc, src []byte, ref pars
 	case parser.NodeKindFunctionExpr:
 		if ref.ID < 0 || int(ref.ID) >= len(doc.FunctionExprs) {
 			return RRFComponent{}, fmt.Errorf("lexical signal is invalid")
+		}
+		fn := &doc.FunctionExprs[ref.ID]
+		if asciiEqualFold(src[fn.NameStart:fn.NameEnd], []byte("BM25")) {
+			search, err := o.lowerBM25(doc, src, fn)
+			if err != nil {
+				return RRFComponent{}, err
+			}
+			return RRFComponent{Kind: RRFComponentBM25, TextColumn: search.Index, TextQuery: search.Query}, nil
 		}
 		component, err := o.lowerFTSRank(doc, src, ref)
 		component.Kind = RRFComponentFTSRank
@@ -3639,6 +3679,8 @@ func (o *Optimizer) optimizeCreateIndex(doc *parser.QueryDoc, src []byte) (*Phys
 	plan := &PhysicalPlan{
 		Kind:           QueryKindDDL,
 		DDLKind:        2,
+		DDLBM25:        o.StatementOptions.BM25,
+		DDLIfNotExists: o.StatementOptions.IfNotExists,
 		DDLTableName:   string(src[stmt.TableStart:stmt.TableEnd]),
 		DDLIndexName:   string(src[stmt.IndexStart:stmt.IndexEnd]),
 		DDLColName:     string(src[stmt.ColStart:stmt.ColEnd]),
@@ -3792,4 +3834,26 @@ func (o *Optimizer) resolveParamScalar(doc *parser.QueryDoc, src []byte, ref par
 // representation suitable for RelationalPredicate.Value.
 func valueToParamBytes(v interface{}) []byte {
 	return ScalarFromInterface(v).Bytes()
+}
+
+// BM25Search selects matching records and exposes their positive rank.
+type BM25Search struct {
+	Index, Query, Alias string
+	Star                bool
+}
+
+func (o *Optimizer) lowerBM25(doc *parser.QueryDoc, src []byte, fn *parser.FunctionExpr) (*BM25Search, error) {
+	if fn.HasWindow || fn.ArgsCount != 2 || fn.ArgsStart < 0 || int(fn.ArgsStart)+2 > len(doc.FunctionArgs) {
+		return nil, fmt.Errorf("expected one BM25(index, query) projection")
+	}
+	args := doc.FunctionArgs[fn.ArgsStart : fn.ArgsStart+2]
+	index, err := o.lowerFTSTextOperand(doc, src, args[0])
+	if err != nil || index.text == "" {
+		return nil, fmt.Errorf("BM25 requires an index name as text")
+	}
+	q, err := o.lowerFTSTextOperand(doc, src, args[1])
+	if err != nil || q.column != "" {
+		return nil, fmt.Errorf("BM25 requires a text query or bound parameter")
+	}
+	return &BM25Search{Index: index.text, Query: q.text}, nil
 }

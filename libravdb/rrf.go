@@ -55,9 +55,18 @@ func (e *Executor) executeRRF(ctx context.Context, plan *optimizer.PhysicalPlan,
 	// All candidates see the same bound full-text query for each signal.
 	width := len(plan.RRFComponents)
 	lexical := make([]preparedFTSPredicate, width)
+	var bmSignals []map[string]float64
 	for i, c := range plan.RRFComponents {
 		if c.Kind == optimizer.RRFComponentFTSRank {
 			lexical[i] = preparePlainRank(c.TextQuery)
+		} else if c.Kind == optimizer.RRFComponentBM25 {
+			if bmSignals == nil {
+				bmSignals = make([]map[string]float64, width)
+			}
+			bmSignals[i], err = bm25Signal(ctx, col, plan, c)
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 	candidates := make([]rrfCandidate, 0, len(records))
@@ -72,6 +81,10 @@ func (e *Executor) executeRRF(ctx context.Context, plan *optimizer.PhysicalPlan,
 		values := allValues[start:end:end]
 		valid := allValid[start:end:end]
 		for i := range plan.RRFComponents {
+			if bmSignals != nil && bmSignals[i] != nil {
+				values[i], valid[i] = bmSignals[i][rec.ID]
+				continue
+			}
 			value, ok, valueErr := e.rrfComponentValue(ctx, col, rec, plan.RRFComponents[i], snapshotLSN, &lexical[i])
 			if valueErr != nil {
 				return nil, valueErr

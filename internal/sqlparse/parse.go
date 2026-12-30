@@ -9,9 +9,11 @@ import (
 
 	"github.com/xDarkicex/lexer"
 	"github.com/xDarkicex/lexer/parser"
+	"github.com/xDarkicex/libravdb/internal/bm25"
 )
 
 type Options struct {
+	BM25        *bm25.Options
 	IfNotExists bool
 	EdgeTables  [][2]parser.NodeRef
 }
@@ -24,6 +26,11 @@ func Parse(src []byte, doc *parser.QueryDoc) error {
 func ParseExtended(src []byte, doc *parser.QueryDoc) (Options, error) {
 	var opts Options
 	err := parser.Parse(src, doc)
+	if err != nil || len(doc.CreateIndexStmts) > 0 {
+		if opts, matched, err := parseBM25(src, doc); matched {
+			return opts, err
+		}
+	}
 	if err != nil && parseDistinctCount(src, doc) {
 		return opts, nil
 	}

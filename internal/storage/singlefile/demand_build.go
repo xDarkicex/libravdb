@@ -50,7 +50,12 @@ type graphDirectory struct {
 	Count uint32
 	Lists [2][]graphLeaf
 }
+type textExtent struct {
+	Span extent
+	LSN  uint64
+}
 type demandRoot struct {
+	TextIndexes                                                       []textExtent
 	CommitPages                                                       []commitLeaf
 	Tombstones                                                        []uint64
 	LSN, Tx, NextNode, NextCollection, GraphBytes, Oldest, CatalogLSN uint64
@@ -277,6 +282,8 @@ func (e *Engine) demandEntries(snapshot []byte, entries []indexBlockEntry, graph
 		span := extent{uint32(pos), uint32(len(entry.payload)), entry.payloadChecksum}
 		pos += len(entry.payload) + 4
 		switch entry.indexType {
+		case bm25Type:
+			b.root.TextIndexes = append(b.root.TextIndexes, textExtent{span, entry.appliedLSN})
 		case secondaryType:
 			b.root.Secondary = append(b.root.Secondary, span)
 		case graphImageType:

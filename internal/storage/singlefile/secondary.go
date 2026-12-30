@@ -68,9 +68,6 @@ func finishIndexBlock(entries []indexBlockEntry) ([]byte, uint32, error) {
 }
 
 func (e *Engine) appendSecondary(entries []indexBlockEntry, state *persistedState, lsn uint64) []indexBlockEntry {
-	if e.secondaryKeys == nil {
-		return entries
-	}
 	size := 12
 	for _, entry := range entries {
 		size += 21 + len(entry.name) + len(entry.payload)
@@ -80,6 +77,20 @@ func (e *Engine) appendSecondary(entries []indexBlockEntry, state *persistedStat
 		// A background checkpoint may publish a prefix with a newer WAL suffix.
 		// Never attach postings built from a later collection to that prefix.
 		if col.Deleted || col.UpdatedLSN > lsn {
+			continue
+		}
+		for _, def := range col.Config.SQLIndexes {
+			if def.BM25 == nil {
+				continue
+			}
+			entry := col.encodeTextIndex(name, def)
+			if len(entry.payload) > maxIndexEntrySize || size+21+len(entry.payload) > maxChunkSize {
+				continue
+			}
+			size += 21 + len(entry.payload)
+			entries = append(entries, entry)
+		}
+		if e.secondaryKeys == nil {
 			continue
 		}
 		for _, field := range col.Config.IndexedFields {

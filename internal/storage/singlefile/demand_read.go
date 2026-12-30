@@ -459,6 +459,20 @@ func (e *Engine) materializeLocked() error {
 	}
 	// Build privately so a failed allocation cannot expose half a directory.
 	scratch := Engine{oldestRetainedLSN: e.oldestRetainedLSN, state: s, file: e.file, reverseDirectoryLimit: e.reverseDirectoryLimit, commitCatalog: append([]commitEntry(nil), s.CommitCatalog...)}
+	// Derived images are independently checksummed. A damaged posting
+	// list can be rebuilt from the snapshot before applying the WAL suffix.
+	for _, image := range d.TextIndexes {
+		span := image.Span
+		end := uint64(span.Off) + uint64(span.Size)
+		if end <= uint64(len(d.index.data)) {
+			scratch.restoreTextIndex(indexBlockEntry{hasAppliedLSN: true, appliedLSN: image.LSN, indexVersion: 1, payload: d.index.data[span.Off:end], payloadChecksum: span.CRC}, d.LSN)
+		}
+	}
+	for _, c := range s.Collections {
+		if !c.Deleted {
+			c.ensureTextIndexes()
+		}
+	}
 	if e.walAppliedOffset > d.end() {
 		if err := scratch.replayWALRange(d.LSN, d.end(), e.walAppliedOffset); err != nil {
 			freeStateVectorSlabs(s)

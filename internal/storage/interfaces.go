@@ -2,10 +2,10 @@ package storage
 
 import (
 	"context"
-
 	"errors"
 	"time"
 
+	"github.com/xDarkicex/libravdb/internal/bm25"
 	"github.com/xDarkicex/libravdb/internal/index"
 )
 
@@ -60,6 +60,7 @@ type CollectionConfig struct {
 
 // SQLIndexDefinition is the storage-neutral form of a named SQL index.
 type SQLIndexDefinition struct {
+	BM25    *bm25.Options
 	Name    string
 	Columns []string
 	Unique  bool

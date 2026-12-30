@@ -863,9 +863,65 @@ WHERE to_tsvector('english', content) @@
 ORDER BY rank DESC;
 ```
 
-The implementation provides deterministic scan-time token and position
-scoring. A PostgreSQL-compatible persistent GIN or BM25 index is not implied
-by using these functions.
+These functions score tokens and positions at scan time.
+
+### Persistent BM25 search
+
+Create a named index on one or more text columns in a regular or graph
+table. The engine indexes existing rows and maintains the index on writes.
+
+```sql
+CREATE INDEX symbols ON nodes USING BM25
+    (name, qualified_name, docstring, signature)
+    WITH (tokenizer = 'identifier', weights = '[20,5,1,2]');
+
+SELECT id, name, bm25('symbols', $q) AS score
+FROM nodes
+WHERE kind IN ('func', 'class') AND language IN ('go', 'ts')
+ORDER BY score DESC
+LIMIT 10 OFFSET 0;
+```
+
+Bind `$q` to `auth` for an exact token or `"auth"* OR "login"*` for two
+prefixes. Whitespace, `OR` and `|` separate alternatives. Both `auth*` and
+`auth:*` match prefixes. Quotes around individual terms are optional.
+The query language has no phrase, negation or stemming operators.
+
+- The default `simple` tokenizer lowercases words made of Unicode letters,
+  digits and underscores. The `identifier` tokenizer also indexes components
+  at underscore, case, acronym and digit boundaries. For example,
+  `HTTPAuth2_token` matches `httpauth2_token`, `http`, `auth`, `2` and `token`.
+  The components add no extra document length.
+- Weights follow column order and default to one per column. Supply a JSON
+  array of nonnegative numbers with at least one positive value. Zero skips
+  the field. The example gives a name occurrence 20 times the term frequency
+  of a docstring occurrence before BM25 saturation.
+- Scores sum positive BM25 contributions with `k1 = 1.2` and `b = 0.75`.
+  For each prefix, a row contributes its strongest matching spelling once.
+  Corpus statistics include all visible rows before filtering.
+- A single BM25 projection selects matching rows. Results default to highest
+  score first with ties broken by ascending ID. Use the score alias for
+  explicit ordering. Filters apply before pagination.
+
+For hybrid retrieval, use BM25 as a signal in reciprocal rank fusion.
+Rows without a lexical match can still rank through other signals.
+
+```sql
+SELECT id, RRF(VECTOR_DISTANCE(embedding, $v), BM25('symbols', $q)) AS rank
+FROM nodes ORDER BY rank DESC LIMIT 10;
+```
+
+Index declarations and postings live in the database file. Recovery checks
+the checkpoint and replays subsequent writes. Missing or invalid posting
+images are rebuilt from stored rows. Historical and transactional queries
+recompute scores from visible rows using the current index definition.
+These reads can cost a full scan. Indexes also consume memory and checkpoint
+space and add work to writes. Use `DROP INDEX symbols` and recreate the index
+to change its weights or tokenizer. Upgrade all writers before creating
+BM25 indexes.
+
+Run `go test ./libravdb -run '^$' -bench '^BenchmarkBM25' -benchmem`
+to measure selective and broad queries and the cost of indexing 1,000 rows.
 
 ## JSON and JSONB
 
@@ -1578,7 +1634,7 @@ The supported scalar function families include:
 | Time and null handling | `NOW`, `NULLIF` |
 | Vector | `VECTOR_DISTANCE`, `SIMILARITY`, `VECTOR_AVG` |
 | Graph | `GRAPH_CENTRALITY` |
-| Full text | `to_tsvector`, `to_tsquery`, `plainto_tsquery`, `phraseto_tsquery`, `websearch_to_tsquery`, `ts_rank`, `FTS_RANK` |
+| Full text | `BM25`, `to_tsvector`, `to_tsquery`, `plainto_tsquery`, `phraseto_tsquery`, `websearch_to_tsquery`, `ts_rank`, `FTS_RANK` |
 | Ranking | `RRF` |
 | JSON/JSONB | See [JSON and JSONB](#json-and-jsonb) |
 | Aggregation | `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `ARRAY_AGG`, `STRING_AGG` |

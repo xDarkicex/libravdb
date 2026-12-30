@@ -168,3 +168,19 @@ test('collection handles, conditional writes, memory and maintenance bindings', 
     db.deleteCollection('docs');
     assert.deepEqual(db.listCollections(), []);
 });
+
+test('weighted BM25 ranks identifier matches through bound SQL', t => {
+    const { db } = fixture(t);
+    db.query('CREATE TABLE symbols (id TEXT PRIMARY KEY, name TEXT, doc TEXT)');
+    db.query("CREATE INDEX names ON symbols USING BM25 (name, doc) WITH (tokenizer='identifier', weights='[20,1]')");
+    db.transaction(s => s.upsertRows('symbols', [
+        { id: 'a', name: 'Other', doc: 'auth' },
+        { id: 'b', name: 'HTTPAuthService', doc: 'other' },
+    ]));
+    const rows = db.queryWithParams(
+        "SELECT id, bm25('names', $q) AS rank FROM symbols ORDER BY rank DESC",
+        { q: '"auth"*' },
+    ).results;
+    assert.deepEqual(rows?.map(row => row.id), ['b', 'a']);
+    assert.ok(Number(rows?.[0].metadata?.rank) > Number(rows?.[1].metadata?.rank));
+});

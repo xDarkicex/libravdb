@@ -20,6 +20,11 @@ func (e *Executor) dropSQLColumn(ctx context.Context, col *Collection, name stri
 	if err != nil {
 		return nil, err
 	}
+	for _, idx := range cfg.SQLIndexes {
+		if idx.BM25 != nil && slices.Contains(idx.Columns, column) {
+			return nil, fmt.Errorf("drop BM25 index %q before dropping column %q", idx.Name, column)
+		}
+	}
 	removeColumnDeclarations(&cfg, column)
 
 	store, ok := e.db.storage.(interface {

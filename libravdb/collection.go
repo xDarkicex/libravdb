@@ -15,6 +15,7 @@ import (
 	"unsafe"
 
 	"github.com/xDarkicex/lexer"
+	"github.com/xDarkicex/libravdb/internal/bm25"
 	"github.com/xDarkicex/libravdb/internal/catalog"
 	"github.com/xDarkicex/libravdb/internal/filter"
 	"github.com/xDarkicex/libravdb/internal/graph"
@@ -254,13 +255,15 @@ func (g *collectionGraph) GraphAvailable() bool {
 	return true
 }
 
-// SQLIndexDefinition describes a named ordinary SQL index declared with
-// CREATE INDEX. It is persisted as a logical declaration; posting lists are
-// still derived from the collection records.
+// BM25Options defines the tokenizer and positional column weights for a BM25 index.
+type BM25Options = bm25.Options
+
+// SQLIndexDefinition describes a named index declared with CREATE INDEX.
 type SQLIndexDefinition struct {
-	Name    string   `json:"name"`
-	Columns []string `json:"columns"`
-	Unique  bool     `json:"unique,omitempty"`
+	BM25    *BM25Options `json:"bm25,omitempty"`
+	Name    string       `json:"name"`
+	Columns []string     `json:"columns"`
+	Unique  bool         `json:"unique,omitempty"`
 }
 
 // metadataSchemaToStorage converts the public field-type enum into the
@@ -296,6 +299,7 @@ func cloneSQLIndexDefinitions(indexes []SQLIndexDefinition) []SQLIndexDefinition
 	cloned := make([]SQLIndexDefinition, len(indexes))
 	for i, definition := range indexes {
 		cloned[i] = definition
+		cloned[i].BM25 = definition.BM25.Clone()
 		cloned[i].Columns = append([]string(nil), definition.Columns...)
 	}
 	return cloned
@@ -311,6 +315,7 @@ func sqlIndexesToStorage(indexes []SQLIndexDefinition) []storage.SQLIndexDefinit
 			Name:    definition.Name,
 			Columns: append([]string(nil), definition.Columns...),
 			Unique:  definition.Unique,
+			BM25:    definition.BM25.Clone(),
 		}
 	}
 	return converted
@@ -326,6 +331,7 @@ func sqlIndexesFromStorage(indexes []storage.SQLIndexDefinition) []SQLIndexDefin
 			Name:    definition.Name,
 			Columns: append([]string(nil), definition.Columns...),
 			Unique:  definition.Unique,
+			BM25:    definition.BM25.Clone(),
 		}
 	}
 	return converted
@@ -5362,6 +5368,22 @@ func (c *Collection) RegisterDeleteHook(hook DeleteHook) error {
 
 // validate checks if the collection configuration is valid
 func (config *CollectionConfig) validate() error {
+	for i, idx := range config.SQLIndexes {
+		if idx.BM25 == nil {
+			continue
+		}
+		if idx.Unique || strings.TrimSpace(idx.Name) == "" {
+			return fmt.Errorf("BM25 requires a named, non-unique index")
+		}
+		if err := idx.BM25.Validate(len(idx.Columns)); err != nil {
+			return err
+		}
+		for j, other := range config.SQLIndexes {
+			if i != j && strings.EqualFold(idx.Name, other.Name) {
+				return fmt.Errorf("duplicate BM25 index %q", idx.Name)
+			}
+		}
+	}
 	if config.Dimension < 0 {
 		return fmt.Errorf("dimension must be positive, got %d", config.Dimension)
 	}

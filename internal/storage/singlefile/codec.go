@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/xDarkicex/libravdb/internal/bm25"
 	"github.com/xDarkicex/libravdb/internal/storage"
 	"github.com/xDarkicex/libravdb/internal/util"
 )
@@ -779,7 +780,7 @@ func writeCollectionConfig(enc *util.BinaryEncoder, config storage.CollectionCon
 			// to skip this declaration using the existing optSize boundary.
 			optSize += uint32(4 + len(graphConfigField(config.GraphNamespace)))
 		}
-		enc.WriteUint32(optSize)
+		enc.WriteUint32(optSize + bm25OptionsSize(config))
 	}
 	enc.WriteUint32(uint32(config.NClusters))
 	enc.WriteUint32(uint32(config.NProbes))
@@ -792,6 +793,7 @@ func writeCollectionConfig(enc *util.BinaryEncoder, config storage.CollectionCon
 		if config.GraphEnabled {
 			enc.WriteBytes(graphConfigField(config.GraphNamespace))
 		}
+		writeBM25Options(enc, config)
 	}
 	return nil
 }
@@ -1127,7 +1129,7 @@ func estimateCollectionSize(collection *persistedCollection) int {
 func estimateCollectionConfigSize(config storage.CollectionConfig) int {
 	size := 4 + 4 + 4 + 4 + 4 + 4 + 8 + 4 + 4 + len(config.RawVectorStore) + 4 + 4 + 4
 	if config.Version >= 2 {
-		size += 4 + 4 + len(config.CostModelStats) // block length + stats bytes length + payload
+		size += int(bm25OptionsSize(config)) + 4 + 4 + len(config.CostModelStats) // block length + stats bytes length + payload
 		if declarations := encodeCollectionDeclarations(config); len(declarations) > 0 {
 			size += 4 + len(declarations)
 		}
@@ -1257,7 +1259,14 @@ func readCollectionConfig(dec *util.BinaryDecoder) (storage.CollectionConfig, er
 				consumed += 4 + len(graphBytes)
 			}
 			if int(optSize) > consumed {
-				dec.Off += int(optSize) - consumed
+				end := dec.Off + int(optSize) - consumed
+				if end > len(dec.Data) {
+					return storage.CollectionConfig{}, fmt.Errorf("truncated collection options")
+				}
+				if err := readBM25Options(dec.Data[dec.Off:end], sqlIndexes); err != nil {
+					return storage.CollectionConfig{}, err
+				}
+				dec.Off = end
 			}
 		}
 	} else {
@@ -1549,4 +1558,88 @@ func publishDirectoryRow(collection *persistedCollection, recordID string, row *
 		ensureOrdinalSlot(collection, row.Ordinal, recordID)
 		collection.missingGraphIDs = collection.missingGraphIDs || row.GraphNodeID == 0
 	}
+}
+
+// Optional extension follows the ordinary declarations and graph namespace.
+// Match by name because the declaration encoder sorts SQL indexes.
+const bm25Magic = 0x01354d42
+
+func bm25OptionsSize(cfg storage.CollectionConfig) uint32 {
+	var size uint32
+	for _, idx := range cfg.SQLIndexes {
+		if o := idx.BM25; o != nil {
+			size += uint32(12 + len(idx.Name) + len(o.Tokenizer) + 8*len(o.Weights))
+		}
+	}
+	if size != 0 {
+		return 8 + size
+	}
+	return 0
+}
+func writeBM25Options(enc *util.BinaryEncoder, cfg storage.CollectionConfig) {
+	size := bm25OptionsSize(cfg)
+	if size == 0 {
+		return
+	}
+	enc.WriteUint32(bm25Magic)
+	enc.WriteUint32(size - 8)
+	for _, idx := range cfg.SQLIndexes {
+		if o := idx.BM25; o != nil {
+			enc.WriteString(idx.Name)
+			enc.WriteString(o.Tokenizer)
+			enc.WriteUint32(uint32(len(o.Weights)))
+			for _, v := range o.Weights {
+				enc.WriteFloat64(v)
+			}
+		}
+	}
+}
+func readBM25Options(data []byte, indexes []storage.SQLIndexDefinition) error {
+	d := util.BinaryDecoder{Data: data}
+	magic, err := d.ReadUint32()
+	if err != nil || magic != bm25Magic {
+		return nil
+	}
+	n, err := d.ReadUint32()
+	if err != nil || int(n) > len(data)-d.Off {
+		return fmt.Errorf("truncated BM25 options")
+	}
+	d.Data = data[:d.Off+int(n)]
+	for d.Off < len(d.Data) {
+		name, err := d.ReadString()
+		if err != nil {
+			return err
+		}
+		var idx *storage.SQLIndexDefinition
+		for i := range indexes {
+			if indexes[i].Name == name {
+				idx = &indexes[i]
+				break
+			}
+		}
+		if idx == nil || idx.BM25 != nil || idx.Unique {
+			return fmt.Errorf("invalid BM25 declaration %q", name)
+		}
+		tokenizer, err := d.ReadString()
+		if err != nil {
+			return err
+		}
+		count, err := d.ReadUint32()
+		if err != nil || int(count) != len(idx.Columns) {
+			return fmt.Errorf("invalid BM25 weights")
+		}
+		o := &bm25.Options{Tokenizer: tokenizer}
+		for range count {
+			v, err := d.ReadFloat64()
+			if err != nil {
+				return err
+			}
+			o.Weights = append(o.Weights, v)
+		}
+		if err := o.Validate(len(idx.Columns)); err != nil {
+			return err
+		}
+		idx.BM25 = o
+	}
+	return nil
 }

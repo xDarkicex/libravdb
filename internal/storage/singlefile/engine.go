@@ -22,6 +22,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/xDarkicex/libravdb/internal/bm25"
 	"github.com/xDarkicex/libravdb/internal/filter"
 	"github.com/xDarkicex/libravdb/internal/index"
 	"github.com/xDarkicex/libravdb/internal/storage"
@@ -287,6 +288,7 @@ type persistedCollection struct {
 	changedOrdinals map[uint32]string
 	demand          *demandView
 	missingGraphIDs bool
+	textIndexes     map[string]*bm25.Index
 	secondary       *secondaryImage        // optional derived checkpoint data
 	labels          labelCache             // engine lock, never persisted
 	encodedHistory  map[string]historySpan // private background snapshot only
@@ -1174,6 +1176,11 @@ func (e *Engine) openExistingWithHeader(header *fileHeader) error {
 		return err
 	}
 
+	for _, col := range e.state.Collections {
+		if !col.Deleted {
+			col.ensureTextIndexes()
+		}
+	}
 	if e.graphImage.start != 0 {
 		replayStart = e.graphImage.start
 		e.prepareDenseDirectory()
@@ -1364,6 +1371,10 @@ func (e *Engine) restoreIndexes(chosen *metaPage, entries []indexBlockEntry) err
 
 	// Per-collection validation and deserialization.
 	for _, entry := range entries {
+		if entry.name == "" && entry.indexType == bm25Type {
+			e.restoreTextIndex(entry, chosen.LastAppliedLSN)
+			continue
+		}
 		if entry.name == "" && entry.indexType == secondaryType {
 			e.restoreSecondary(entry, chosen.LastAppliedLSN)
 			continue
@@ -2714,6 +2725,7 @@ func (e *Engine) applyCreateCollection(name string, config storage.CollectionCon
 		UpdatedLSN: lsn,
 		Records:    make(map[string]*recordValue),
 	}
+	newCol.ensureTextIndexes()
 	e.state.Collections[name] = newCol
 	if e.collectionsByID == nil {
 		e.collectionsByID = make(map[uint64]string)
@@ -2728,6 +2740,8 @@ func (e *Engine) applyCollectionConfig(name string, config storage.CollectionCon
 		return
 	}
 	collection.Config = config
+	collection.textIndexes = nil
+	collection.ensureTextIndexes()
 	collection.UpdatedLSN = lsn
 }
 
@@ -3037,6 +3051,9 @@ func (e *Engine) applyRecordPutFields(collectionName, id string, ordinal uint32,
 			Ordinal:  current.Ordinal,
 		}
 		collection.archive(id, archived)
+		for _, x := range collection.textIndexes {
+			x.Remove(current.Ordinal, id, archived.Metadata)
+		}
 		current.CreatedLSN = lsn
 		current.Version++
 	}
@@ -3054,6 +3071,9 @@ func (e *Engine) applyRecordPutFields(collectionName, id string, ordinal uint32,
 	current.payloadSize = 0
 	current.Vector = owned
 	current.Metadata, current.labelSlot = collection.labels.intern(metadata)
+	for _, x := range collection.textIndexes {
+		x.Add(current.Ordinal, id, current.Metadata)
+	}
 	collection.invalidateNumber(current.GraphNodeID)
 	collection.observeGraphRow(vector, metadata)
 	collection.indexNumbers(graphNodeID, current.Ordinal, metadata)
@@ -3444,6 +3464,9 @@ func (e *Engine) applyRecordDelete(collectionName, id string, lsn uint64) {
 		Ordinal:  current.Ordinal,
 	}
 	collection.archive(id, archived)
+	for _, x := range collection.textIndexes {
+		x.Remove(current.Ordinal, id, archived.Metadata)
+	}
 	current.Deleted = true
 	collection.invalidateNumber(current.GraphNodeID)
 	current.UpdatedLSN = lsn

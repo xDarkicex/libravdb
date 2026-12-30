@@ -91,6 +91,7 @@ evidence qualified at each commit and why the winner changed.
 | I want to… | Start here |
 | --- | --- |
 | Define tables, join rows, aggregate or use window functions | [Supported SQL](docs/queries/sql.md) |
+| Rank text or code identifiers across weighted columns | [Persistent BM25 search](docs/queries/sql.md#persistent-bm25-search) |
 | Search embeddings or combine vector and full-text scores | [Vector operators and ranking](docs/queries/vector.md) |
 | Traverse a path, match optional edges or update a graph | [Graph and Cypher](docs/queries/graph.md) |
 | Find when a result changed or reconstruct an earlier decision | [Temporal queries](docs/queries/temporal.md) |

@@ -1,7 +1,7 @@
-# LibraVDB 1.6.61
+# LibraVDB 1.6.62
 
-The Go module tag is `v1.6.61`. The TypeScript and Python SDKs use version `1.6.61` and the same native engine.
+The Go module tag is `v1.6.62`. The TypeScript and Python SDKs use version `1.6.62` and the same native engine.
 
-The [TypeScript SDK](sdk/typescript/README.md) now exposes all 46 C ABI functions, including SQL sessions and transactional row and graph batches. Rebuild the native library when upgrading from source. Existing database files require no migration.
+[Persistent BM25 search](docs/queries/sql.md#persistent-bm25-search) supports weighted text columns, code identifiers and vector rank fusion. Existing files need no migration. Upgrade all writers and rebuild native SDK libraries before creating BM25 indexes.
 
 See the [changelog](CHANGELOG.md) and [Python installation instructions](sdk/python/README.md).
