@@ -97,7 +97,7 @@ func (db *Database) runSQL(ctx context.Context, sql string, boundParams *optimiz
 		ctx = context.WithValue(ctx, graphTraversalFilterKey{}, sessionConfig.GraphTraversalFilter)
 	}
 	tracker := sqlTrackerFromContext(ctx)
-	root := tracker == nil
+	root := tracker == nil || tracker.executor.db != db
 	started := time.Now()
 	defer func() {
 		if err != nil {
@@ -111,8 +111,9 @@ func (db *Database) runSQL(ctx context.Context, sql string, boundParams *optimiz
 				return nil, fmt.Errorf("refresh SQL reader: %w", err)
 			}
 		}
-		tracker = &sqlQueryTracker{}
-		ctx = context.WithValue(ctx, sqlQueryTrackerContextKey{}, tracker)
+		request := &sqlQueryContext{Context: ctx}
+		request.tracker.executor.db = db
+		ctx, tracker = request, &request.tracker
 		defer func() {
 			db.recordSQLQuery(time.Since(started), results, err, tracker)
 		}()
@@ -136,7 +137,7 @@ func (db *Database) queryWithBoundParamsAndConfigInternal(ctx context.Context, s
 	// Probe the plan cache before lexing and parsing. A cache hit used to pay a
 	// full parse only to discard the AST and reuse the stored plan.
 	if cached, ok := db.probeSQLPlanCache(prepared, sql, src, boundParams, tracker); ok {
-		return newExecutor(db).Execute(ctx, cached)
+		return tracker.executor.Execute(ctx, cached)
 	}
 
 	// A miss can enter rewrites and execution paths that own mutable bytes.
@@ -373,7 +374,7 @@ func (db *Database) queryWithBoundParamsAndConfigInternal(ctx context.Context, s
 				if tracker != nil {
 					tracker.planCacheHits++
 				}
-				return newExecutor(db).Execute(ctx, cached)
+				return tracker.executor.Execute(ctx, cached)
 			}
 		}
 		if tracker != nil {
@@ -409,7 +410,7 @@ func (db *Database) queryWithBoundParamsAndConfigInternal(ctx context.Context, s
 	}
 
 	// 5. Execute Physical Plan
-	return newExecutor(db).Execute(ctx, plan)
+	return tracker.executor.Execute(ctx, plan)
 }
 
 // probeSQLPlanCache returns a rebound cached plan when one is valid for this

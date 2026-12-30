@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/xDarkicex/lexer/parser"
 	"github.com/xDarkicex/libravdb/internal/optimizer"
@@ -36,6 +37,16 @@ func (e *Executor) executeRRF(ctx context.Context, plan *optimizer.PhysicalPlan,
 		return nil, err
 	}
 
+	stats := explainRanking(ctx)
+	if stats != nil {
+		defer stats.finish(time.Now())
+		for _, c := range plan.RRFComponents {
+			if c.Kind == optimizer.RRFComponentBM25 {
+				explainDetails(ctx).Index = c.TextColumn
+				break
+			}
+		}
+	}
 	// An omitted LIMIT is -1. A zero-sized page needs no candidate scan.
 	if plan.Limit == 0 {
 		return &SearchResults{Columns: plan.Projections}, nil
@@ -105,6 +116,22 @@ func (e *Executor) executeRRF(ctx context.Context, plan *optimizer.PhysicalPlan,
 
 	if len(candidates) == 0 {
 		return &SearchResults{Columns: plan.Projections}, nil
+	}
+	if stats != nil {
+		for _, candidate := range candidates {
+			for i, valid := range candidate.valid {
+				if !valid {
+					continue
+				}
+				switch plan.RRFComponents[i].Kind {
+				case optimizer.RRFComponentBM25:
+					stats.BM25Candidates++
+				case optimizer.RRFComponentVectorDistance:
+					stats.VectorCandidates++
+					stats.VectorDistances++
+				}
+			}
+		}
 	}
 	k := rrfConstant(plan.RRFK)
 	for componentIndex, component := range plan.RRFComponents {

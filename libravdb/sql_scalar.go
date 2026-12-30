@@ -315,7 +315,14 @@ func scalarPoint(ctx context.Context, col *Collection, doc *parser.QueryDoc, src
 		return nil, false, nil
 	}
 	r, err := col.Get(ctx, id)
-	trackSQLIndexHit(ctx, 1)
+	if tracker := sqlTrackerFromContext(ctx); tracker != nil {
+		tracker.indexHits++
+		if p := tracker.executor.explain; p != nil && p.Strategy == "scalar_select" {
+			p.Strategy = "primary_key_lookup"
+			p.Index = "PRIMARY"
+			p.Collection = col.name
+		}
+	}
 	if errors.Is(err, ErrRecordNotFound) {
 		return nil, true, nil
 	}

@@ -881,3 +881,18 @@ func sendBindParams(t *testing.T, conn net.Conn, portal, stmtName string, params
 		t.Fatalf("sendBindParams: %v", err)
 	}
 }
+
+func TestDescribeExplainAnalyze(t *testing.T) {
+	db := openDescribeTestDB(t, "explain")
+	defer db.Close()
+	for _, q := range []string{"SELECT id FROM docs WHERE title=$1", "WITH t AS (SELECT id FROM docs WHERE title=$1) SELECT id FROM t"} {
+		want, _, err := describeStatement(db, q, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		params, cols, err := describeStatement(db, "EXPLAIN ANALYZE "+q, 1)
+		if err != nil || len(params) != 1 || params[0] != want[0] || len(cols) != 1 || cols[0].TypeOID != OIDJSONB || cols[0].Name != libravdb.SQLExplainColumn {
+			t.Fatalf("%s: params %v columns %v err %v", q, params, cols, err)
+		}
+	}
+}

@@ -37,6 +37,9 @@ func (e *Executor) executeUnorderedLiveScan(ctx context.Context, col *Collection
 	if err != nil {
 		return nil, err
 	}
+	if e.explain != nil {
+		trackSQLPredicateRejection(ctx, examined-len(results))
+	}
 	return e.projectLiveScan(col, results, plan), nil
 }
 func (e *Executor) projectLiveScan(col *Collection, results []*SearchResult, plan *optimizer.PhysicalPlan) *SearchResults {

@@ -78,17 +78,30 @@ func (s *sqlStatsCounters) reset() {
 // sqlQueryTracker is request-local. Nested query-local evaluators share the
 // outer tracker so one public SQL request produces one stats sample.
 type sqlQueryTracker struct {
-	planCacheHits        uint64
-	planCacheMisses      uint64
-	rowsExamined         uint64
-	graphExpansions      uint64
-	indexHits            uint64
-	predicateRejections  uint64
-	rowsReturned         uint64
-	rowsReturnedOverride bool
+	planCacheHits       uint64
+	planCacheMisses     uint64
+	rowsExamined        uint64
+	graphExpansions     uint64
+	indexHits           uint64
+	predicateRejections uint64
+	executor            Executor // share one executor across the request, including cache hits
+}
+
+// Keep the counters and their context in one allocation. Derived contexts
+// still find the same request via Value, including across snapshot scopes.
+type sqlQueryContext struct {
+	context.Context
+	tracker sqlQueryTracker
 }
 
 type sqlQueryTrackerContextKey struct{}
+
+func (c *sqlQueryContext) Value(key any) any {
+	if _, ok := key.(sqlQueryTrackerContextKey); ok {
+		return &c.tracker
+	}
+	return c.Context.Value(key)
+}
 
 func sqlTrackerFromContext(ctx context.Context) *sqlQueryTracker {
 	if ctx == nil {
@@ -157,8 +170,8 @@ func (db *Database) recordSQLQuery(duration time.Duration, results *SearchResult
 		if rows < len(results.Results) {
 			rows = len(results.Results)
 		}
-		if tracker != nil && tracker.rowsReturnedOverride {
-			rows = int(tracker.rowsReturned)
+		if tracker != nil && tracker.executor.explain != nil {
+			rows = int(tracker.executor.explain.RowsReturned)
 		}
 		if rows > 0 {
 			db.sqlStats.rowsReturned.Add(uint64(rows))

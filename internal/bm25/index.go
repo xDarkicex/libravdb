@@ -174,8 +174,11 @@ func (x *Index) dictionary() []string {
 	return x.sorted
 }
 
-func (x *Index) lookup(ctx context.Context, t term) (posting, error) {
+func (x *Index) lookup(ctx context.Context, t term, visits *uint64) (posting, error) {
 	if !t.prefix {
+		if visits != nil {
+			*visits += uint64(len(x.terms[t.text]))
+		}
 		return x.terms[t.text], nil
 	}
 	words := x.dictionary()
@@ -190,6 +193,9 @@ func (x *Index) lookup(ctx context.Context, t term) (posting, error) {
 			return nil, err
 		}
 		p := x.terms[word]
+		if visits != nil {
+			*visits += uint64(len(p))
+		}
 		if matches == nil {
 			matches = p
 			continue
@@ -210,6 +216,11 @@ func (x *Index) lookup(ctx context.Context, t term) (posting, error) {
 // Scores uses positive Robertson IDF and weighted term frequency before
 // saturation. Corpus statistics include all visible rows, before SQL filters.
 func (x *Index) Scores(ctx context.Context, query string) (map[uint32]float64, error) {
+	return x.ScoresWithVisits(ctx, query, nil)
+}
+
+// ScoresWithVisits counts posting entries before prefix matches are merged.
+func (x *Index) ScoresWithVisits(ctx context.Context, query string, visits *uint64) (map[uint32]float64, error) {
 	const k1, b = 1.2, 0.75
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -221,7 +232,7 @@ func (x *Index) Scores(ctx context.Context, query string) (map[uint32]float64, e
 	avg := float64(x.total) / n
 	scores := make(map[uint32]float64)
 	for _, t := range parse(query) {
-		p, err := x.lookup(ctx, t)
+		p, err := x.lookup(ctx, t, visits)
 		if err != nil {
 			return nil, err
 		}

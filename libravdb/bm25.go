@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/xDarkicex/libravdb/internal/bm25"
 	"github.com/xDarkicex/libravdb/internal/catalog"
@@ -44,6 +45,10 @@ func (w *rankedWindow) Push(v any)        { w.hits = append(w.hits, v.(rankedHit
 func (w *rankedWindow) Pop() any          { n := w.Len() - 1; v := w.hits[n]; w.hits = w.hits[:n]; return v }
 
 func (e *Executor) executeBM25(ctx context.Context, col *Collection, plan *optimizer.PhysicalPlan) (*SearchResults, error) {
+	stats := explainRanking(ctx)
+	if stats != nil {
+		defer stats.finish(time.Now())
+	}
 	search := plan.BM25
 	var rows []Record
 	var ranks []rankedHit
@@ -51,7 +56,7 @@ func (e *Executor) executeBM25(ctx context.Context, col *Collection, plan *optim
 		if plan.Limit == 0 {
 			return nil
 		}
-		scores, err := x.Scores(ctx, search.Query)
+		scores, err := scoreBM25(ctx, x, search.Query, stats)
 		if err != nil {
 			return err
 		}
@@ -77,6 +82,9 @@ func (e *Executor) executeBM25(ctx context.Context, col *Collection, plan *optim
 				if !planMatchesRecord(plan, r) || !recordMatchesFTSPredicates(r, plan.FTSPredicates) {
 					continue
 				}
+			}
+			if stats != nil {
+				stats.BM25Candidates++
 			}
 			hit := rankedHit{item.ID, ord, score}
 			if w.Len() < size {
@@ -164,12 +172,19 @@ func withBM25(ctx context.Context, col *Collection, plan *optimizer.PhysicalPlan
 	return nil
 }
 
+func scoreBM25(ctx context.Context, x *bm25.Index, query string, stats *SQLExplainRanking) (map[uint32]float64, error) {
+	if stats == nil {
+		return x.Scores(ctx, query)
+	}
+	return x.ScoresWithVisits(ctx, query, &stats.PostingsExamined)
+}
+
 // RRF gives no lexical contribution to non-matches. Keep its candidate set
 // intact and attach just the matching scores by physical ID.
 func bm25Signal(ctx context.Context, col *Collection, plan *optimizer.PhysicalPlan, c optimizer.RRFComponent) (map[string]float64, error) {
 	var values map[string]float64
 	err := withBM25(ctx, col, plan, c.TextColumn, func(x *bm25.Index, read singlefile.BM25Reader) error {
-		scores, err := x.Scores(ctx, c.TextQuery)
+		scores, err := scoreBM25(ctx, x, c.TextQuery, explainRanking(ctx))
 		if err != nil {
 			return err
 		}

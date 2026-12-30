@@ -23,7 +23,8 @@ import (
 
 // Executor dispatches physical plans to concrete execution paths.
 type Executor struct {
-	db *Database
+	db      *Database
+	explain *SQLExplainPlan // request-local, never stored in a cached plan
 }
 
 func recordsVisibleInContext(ctx context.Context, col *Collection) ([]Record, error) {
@@ -427,6 +428,9 @@ func (e *Executor) executePlan(ctx context.Context, plan *optimizer.PhysicalPlan
 		}
 		temporalHandle = snap
 		plan.SnapshotLSN = snap.LSN
+	}
+	if details := e.explain; details != nil {
+		details.physical(plan)
 	}
 	if plan.SnapshotLSN != 0 {
 		// Hold the pin for the duration of temporal execution.
@@ -1279,7 +1283,9 @@ func (e *Executor) executeRelationalAtLSN(ctx context.Context, plan *optimizer.P
 		return e.executeBM25(ctx, col, plan)
 	}
 	var results []*SearchResult
+	examined := 0
 	visit := func(r *Record) bool {
+		examined++
 		if plan.HasRelationalQuery && planHasPredicates(plan) && !planMatchesSnapshotRecord(plan, r) {
 			return true
 		}
@@ -1304,14 +1310,16 @@ func (e *Executor) executeRelationalAtLSN(ctx context.Context, plan *optimizer.P
 		if err != nil {
 			return nil, err
 		}
+		e.explain.primaryLookup()
 		trackSQLIndexHit(ctx, 1)
 		if r != nil {
-			trackSQLRowsExamined(ctx, 1)
 			visit(r)
 		}
 	} else if err := col.ListVisibleAtLSN(ctx, plan.SnapshotLSN, visit); err != nil {
 		return nil, err
 	}
+	trackSQLRowsExamined(ctx, examined)
+	trackSQLPredicateRejection(ctx, examined-len(results))
 	if len(plan.OrderKeys) > 0 {
 		return e.finishSelectResults(col, results, plan), nil
 	}
@@ -2400,6 +2408,7 @@ func (e *Executor) executeRelational(ctx context.Context, plan *optimizer.Physic
 	}
 	if transactionFromContext(ctx) == nil {
 		if id, ok := exactIDPredicate(plan.Predicates); ok {
+			e.explain.primaryLookup()
 			return e.executeIDCandidate(ctx, col, plan, id)
 		}
 	}
@@ -2436,6 +2445,7 @@ func (e *Executor) executeRelational(ctx context.Context, plan *optimizer.Physic
 		if pred.Not {
 			return e.executeRelationalFullScan(ctx, col, plan)
 		}
+		e.explain.primaryLookup()
 		results := make([]*SearchResult, 0, len(values))
 		var seen map[string]struct{}
 		if len(values) > 1 {
@@ -2518,7 +2528,9 @@ func (e *Executor) executeRelational(ctx context.Context, plan *optimizer.Physic
 		advance = c.Prev
 	}
 
+	examined := 0
 	for c.Valid() {
+		examined++
 		key := string(c.Key())
 
 		// Apply range filter
@@ -2549,6 +2561,7 @@ func (e *Executor) executeRelational(ctx context.Context, plan *optimizer.Physic
 		advance()
 	}
 
+	trackSQLRowsExamined(ctx, examined)
 	return e.buildSelectResults(ctx, col, results, plan), nil
 }
 
@@ -2597,6 +2610,7 @@ func (e *Executor) executeIDCandidate(ctx context.Context, col *Collection, plan
 		return nil, err
 	}
 	if !planMatchesRecord(plan, record) {
+		trackSQLPredicateRejection(ctx, 1)
 		return e.buildSelectResults(ctx, col, nil, plan), nil
 	}
 	result := &SearchResult{ID: record.ID, Score: 1, Metadata: record.Metadata, Ordinal: record.Ordinal}
@@ -2691,6 +2705,11 @@ func (e *Executor) executeVectorOperatorSQL(ctx context.Context, plan *optimizer
 
 	var records []Record
 	if len(indexedIDs) > 0 {
+		if p := e.explain; p != nil {
+			p.Strategy = "vector_index_rescore"
+		}
+		trackSQLIndexHit(ctx, 1)
+		trackSQLRowsExamined(ctx, len(indexedIDs))
 		records = make([]Record, 0, len(indexedIDs))
 		for _, id := range indexedIDs {
 			record, getErr := col.Get(ctx, id)
@@ -4139,6 +4158,9 @@ func (e *Executor) executeAggregate(ctx context.Context, plan *optimizer.Physica
 		len(plan.Predicates) == 0 && len(plan.PredicateAlternatives) == 0 && len(plan.FTSPredicates) == 0 &&
 		len(plan.GroupByColumns) == 0 && !plan.HavingAggregate && plan.HavingExpr == "" &&
 		epochFromContext(ctx) == nil && transactionFromContext(ctx) == nil && plan.SnapshotLSN == 0 {
+		if p := e.explain; p != nil {
+			p.Strategy = "metadata_count"
+		}
 		count, err := col.Count(ctx)
 		if err != nil {
 			return nil, err
@@ -9181,6 +9203,7 @@ func isSystemTableName(name string) bool {
 // executeSystemTable handles queries against system tables (pg_class, etc.).
 func (e *Executor) executeSystemTable(ctx context.Context, plan *optimizer.PhysicalPlan) (*SearchResults, error) {
 	rows, err := e.materializeSystemTableRows(ctx, plan.CollectionName)
+	trackSQLRowsExamined(ctx, len(rows))
 	if err != nil {
 		return nil, err
 	}

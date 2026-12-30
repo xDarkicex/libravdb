@@ -239,6 +239,7 @@ func (e *Executor) hybridCandidateRecords(ctx context.Context, col *Collection, 
 				return nil, err
 			}
 			if indexed {
+				trackSQLIndexHit(ctx, 1)
 				return records, nil
 			}
 		}
@@ -482,6 +483,7 @@ func (e *Executor) executeExactCandidateScan(ctx context.Context, plan *optimize
 	if err != nil {
 		return nil, fmt.Errorf("exact candidate enumeration: %w", err)
 	}
+	trackSQLRowsExamined(ctx, len(records))
 	m.ActScalarCandidates = 0
 	m.ActConjunctionCandidates = 0
 
@@ -1037,6 +1039,9 @@ func (e *Executor) executeHybrid(ctx context.Context, plan *optimizer.PhysicalPl
 		return nil, fmt.Errorf("unknown dispatch plan: %v", chosen)
 	}
 
+	if p := e.explain; p != nil {
+		p.Strategy = metrics.PlanChosen.String()
+	}
 	// If a transition downgraded the effective contract, record it.
 	if metrics.TransitionCount > 0 && metrics.EffectiveContract == optimizer.RecallExact {
 		metrics.EffectiveContract = optimizer.RecallBounded

@@ -3297,9 +3297,10 @@ func (db *Database) virtualExprValue(ctx context.Context, src []byte, doc *parse
 		}
 	}
 
-	if mixedGraphReadFrom(ctx) != nil || scalarPlan(ctx, doc) != nil {
-		switch ref.Kind {
-		case parser.NodeKindInExpr, parser.NodeKindBetweenExpr, parser.NodeKindUnaryExpr:
+	// Only composed predicates need these query-local context lookups.
+	switch ref.Kind {
+	case parser.NodeKindInExpr, parser.NodeKindBetweenExpr, parser.NodeKindUnaryExpr:
+		if mixedGraphReadFrom(ctx) != nil || scalarPlan(ctx, doc) != nil {
 			if value, handled, err := db.evaluateComposedPredicate(ctx, src, doc, ref, row, params, legacy); handled || err != nil {
 				return value, err == nil, err
 			}

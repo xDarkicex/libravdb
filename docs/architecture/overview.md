@@ -22,7 +22,7 @@ collection methods, SQL and graph patterns.
    A history CTE evaluates its own bounded range. See [snapshot rules](../queries/temporal.md).
 4. **Execute.** Depending on the statement, execution can scan records,
    look up an index, traverse edges or combine intermediate results.
-   Use [EXPLAIN ANALYZE](../queries/sql.md#explain-analyze-for-graph-queries)
+   Use [EXPLAIN ANALYZE](../queries/sql.md#explain-analyze)
    on a read to inspect actual work. Native queries return `SearchResults`.
    Column names matter when projecting more than one binding.
 

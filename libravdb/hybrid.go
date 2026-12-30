@@ -5,6 +5,7 @@ import (
 	"context"
 	"slices"
 	"strings"
+	"unsafe"
 
 	"github.com/xDarkicex/libravdb/internal/bm25"
 	"github.com/xDarkicex/libravdb/internal/optimizer"
@@ -57,7 +58,8 @@ func executeHybridRRF(ctx context.Context, col *Collection, plan *optimizer.Phys
 	}
 	out := &SearchResults{Columns: plan.Projections}
 	err := native.WithBM25(ctx, text.TextColumn, func(x *bm25.Index, view singlefile.BM25View) error {
-		scores, err := x.Scores(ctx, text.TextQuery)
+		stats := explainRanking(ctx)
+		scores, err := scoreBM25(ctx, x, text.TextQuery, stats)
 		if err != nil {
 			return err
 		}
@@ -86,6 +88,10 @@ func executeHybridRRF(ctx context.Context, col *Collection, plan *optimizer.Phys
 			}
 			hit := hybridHit{rankedHit: rankedHit{id: row.ID, ord: ord}}
 			if len(row.Vector) > 0 && len(row.Vector) == len(vector.Vector) {
+				if stats != nil {
+					stats.VectorDistances++
+					stats.VectorCandidates++
+				}
 				hit.valid = true
 				hit.vector = computeVectorScore(col, projection, row.Vector)
 				if !vector.Ascending {
@@ -94,7 +100,7 @@ func executeHybridRRF(ctx context.Context, col *Collection, plan *optimizer.Phys
 			}
 			return hit, true
 		}
-		page, err := hybridWindow(ctx, view, scores, candidate, rrfConstant(plan.RRFK), offset, window)
+		page, err := hybridWindow(ctx, view, scores, candidate, rrfConstant(plan.RRFK), offset, window, stats)
 		if err != nil {
 			return err
 		}
@@ -114,7 +120,7 @@ func executeHybridRRF(ctx context.Context, col *Collection, plan *optimizer.Phys
 
 // hybridWindow ranks every lexical match and retains the best window
 // non-matches. The live view caps window before any allocations.
-func hybridWindow(ctx context.Context, view singlefile.BM25View, scores map[uint32]float64, candidate func(uint32) (hybridHit, bool), k float64, offset, window int) ([]rankedHit, error) {
+func hybridWindow(ctx context.Context, view singlefile.BM25View, scores map[uint32]float64, candidate func(uint32) (hybridHit, bool), k float64, offset, window int, stats *SQLExplainRanking) ([]rankedHit, error) {
 	lexical := make([]hybridHit, 0, len(scores))
 	for ord, score := range scores {
 		if err := ctx.Err(); err != nil {
@@ -126,6 +132,9 @@ func hybridWindow(ctx context.Context, view singlefile.BM25View, scores map[uint
 		}
 	}
 
+	if stats != nil {
+		stats.BM25Candidates = uint64(len(lexical))
+	}
 	slices.SortFunc(lexical, func(a, b hybridHit) int { return byRelevance(a.rankedHit, b.rankedHit) })
 	for i := range lexical {
 		lexical[i].score = 1 / (k + float64(i+1))
@@ -161,6 +170,9 @@ func hybridWindow(ctx context.Context, view singlefile.BM25View, scores map[uint
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if stats != nil {
+		stats.BufferBytes = uint64(cap(lexical)+cap(others.items)) * uint64(unsafe.Sizeof(hybridHit{}))
+	}
 	if offset >= len(others.items)+len(lexical) {
 		return nil, nil
 	}
@@ -180,6 +192,9 @@ func hybridWindow(ctx context.Context, view singlefile.BM25View, scores map[uint
 			h.score += 1 / (k + float64(i+1+ahead))
 		}
 		winners.offer(h.rankedHit)
+	}
+	if stats != nil {
+		stats.BufferBytes += uint64(cap(winners.items)) * uint64(unsafe.Sizeof(rankedHit{}))
 	}
 	return winners.sorted()[offset:], nil
 }

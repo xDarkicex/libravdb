@@ -276,3 +276,35 @@ func validPositionalWidth(n int) bool { return n == 3 || n == 4 }
 func (r *tokenReader) terminal(t lexer.Token) bool {
 	return r.word(t, ";") && len(bytes.TrimSpace(r.src[t.End:])) == 0
 }
+
+// ValidateExplainInput guards the inner span before it is described or
+// executed. The parser includes trailing statements in ExplainQueryEnd.
+func ValidateExplainInput(src []byte, doc *parser.QueryDoc) error {
+	if doc.ExplainQueryStart == 0 || doc.ExplainQueryEnd <= doc.ExplainQueryStart || doc.ExplainQueryEnd > uint32(len(src)) {
+		return fmt.Errorf("invalid EXPLAIN query span")
+	}
+	var scan lexer.Scanner
+	scan.Reset(src)
+	ended := false
+	for {
+		t, ok := scan.Next()
+		if !ok || t.Kind == lexer.KindEOF {
+			break
+		}
+		if t.Kind == lexer.KindWhitespace {
+			continue
+		}
+		if ended {
+			return fmt.Errorf("EXPLAIN requires a single statement")
+		}
+		ended = t.End == t.Start+1 && src[t.Start] == ';'
+	}
+	writes := len(doc.InsertStmts) + len(doc.InsertGraphEdgeStmts) + len(doc.UpdateStmts) + len(doc.DeleteStmts)
+	schema := len(doc.CreateTableStmts) + len(doc.CreateIndexStmts) + len(doc.CreateEdgeTypeStmts) +
+		len(doc.DropTableStmts) + len(doc.DropIndexStmts) + len(doc.AlterTableStmts)
+	session := len(doc.TransactionStmts) + len(doc.ExecuteStmts) + len(doc.PrepareStmts) + len(doc.SessionSettingStmts)
+	if writes+schema+session != 0 || (doc.ExplainAnalyze && len(doc.MergeStmts) > 0) {
+		return fmt.Errorf("EXPLAIN requires a single read-only query")
+	}
+	return nil
+}

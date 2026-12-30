@@ -76,6 +76,21 @@ func describeStatement(db *libravdb.Database, query string, paramCount int) ([]u
 			return nil, nil, err
 		}
 	}
+	// Describe the underlying statement for parameter types, but expose
+	// only the JSONB report as the result, including for virtual relations.
+	if doc.Explain {
+		if !doc.ExplainAnalyze {
+			return nil, nil, fmt.Errorf("EXPLAIN without ANALYZE is not supported; use EXPLAIN ANALYZE")
+		}
+		if err := sqlparse.ValidateExplainInput(src, doc); err != nil {
+			return nil, nil, err
+		}
+		params, _, err := describeStatement(db, string(src[doc.ExplainQueryStart:doc.ExplainQueryEnd]), paramCount)
+		if err != nil {
+			return nil, nil, err
+		}
+		return params, []ColumnMeta{{Name: libravdb.SQLExplainColumn, TypeOID: OIDJSONB}}, nil
+	}
 	// Native Cypher pipelines are executed by LibraVDB's graph pipeline
 	// executor, not by the relational catalog binder.  In particular, aliases
 	// introduced by WITH (for example `WITH n.uuid AS u`) are deliberately not
@@ -90,21 +105,6 @@ func describeStatement(db *libravdb.Database, query string, paramCount int) ([]u
 	cat := db.Catalog()
 	if cat == nil {
 		return nil, nil, fmt.Errorf("catalog not initialized")
-	}
-	if doc.Explain {
-		if !doc.ExplainAnalyze {
-			return nil, nil, fmt.Errorf("EXPLAIN without ANALYZE is not supported; use EXPLAIN ANALYZE")
-		}
-		if !describeHasGraphJoin(doc) {
-			return nil, nil, fmt.Errorf("EXPLAIN ANALYZE currently supports graph queries only")
-		}
-		markParams(doc, src)
-		binder := catalog.NewBinder(cat, src)
-		if err := binder.Bind(doc); err != nil {
-			return nil, nil, fmt.Errorf("bind error: %w", err)
-		}
-		paramOIDs := inferParamOIDs(doc, src, cat, nil, paramCount)
-		return paramOIDs, []ColumnMeta{{Name: libravdb.SQLExplainColumn, TypeOID: OIDJSONB}}, nil
 	}
 	if dmlColumns, dml := describeDMLReturning(db, doc, src); dml {
 		return inferParamOIDs(doc, src, cat, nil, paramCount), dmlColumns, nil

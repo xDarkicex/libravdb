@@ -7,7 +7,7 @@ examples assume a vector column named `embedding` and a text column named `conte
 Choose `Collection.Search(ctx, vector, k)` for nearest neighbors under the
 collection metric. Flat scans are exact. HNSW and IVF-PQ can miss neighbors.
 Use SQL to select a metric explicitly, join candidates or score a historical
-vector. Use [EXPLAIN](sql.md#physical-plan-reuse-and-sql-metrics) to inspect
+vector. Use [EXPLAIN ANALYZE](sql.md#explain-analyze) to inspect
 the chosen plan. A LIMIT alone does not guarantee an index lookup.
 
 ## Distance functions and operators

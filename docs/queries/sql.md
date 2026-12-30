@@ -448,11 +448,69 @@ harness verifies scalar parameter-slot reuse through native `QueryWithParams`
 and pgx-backed `database/sql`, catalog-generation invalidation after
 `ALTER TABLE`, and JSONB stats retrieval over pgwire.
 
-### `EXPLAIN ANALYZE` for graph queries
+### EXPLAIN ANALYZE
 
-`EXPLAIN ANALYZE` executes a graph query and returns one JSONB plan row instead
-of the query's ordinary result rows. It is available through native SQL and
-pgwire and is intended for query-local observability:
+Prefix a single read with `EXPLAIN ANALYZE` to execute it once and return one
+JSONB column named `libravdb_explain`. The same syntax works through native
+SQL, prepared statements and PostgreSQL wire clients. Analysis performs the
+work of the read, including any cache warming. It rejects writes.
+
+```sql
+EXPLAIN ANALYZE SELECT id FROM documents WHERE id = $1;
+
+EXPLAIN ANALYZE
+SELECT id FROM documents
+WHERE category = 'graph'
+ORDER BY title, id
+LIMIT 10;
+```
+
+For an existing ID, a primary-key lookup can produce this report. Timings
+and cache reuse depend on the run.
+
+```json
+{
+  "strategy": "primary_key_lookup",
+  "collection": "documents",
+  "index": "PRIMARY",
+  "rows_examined": 1,
+  "rows_returned": 1,
+  "actual_rows": 1,
+  "index_hits": 1,
+  "predicate_rejections": 0,
+  "graph_expansions": 0,
+  "execution_time_ns": 4200,
+  "plan_reused": true
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `strategy` | Outer execution path, such as `table_scan`, `primary_key_lookup`, `metadata_count`, `join`, `aggregate`, `bm25` or `reciprocal_rank_fusion` |
+| `collection`, `index` | Source collection and index name when identified |
+| `rows_examined` | Instrumented record visits and key probes, including repeated work. A missing primary key still costs a probe. Internal vector index visits are excluded. |
+| `rows_returned`, `actual_rows` | Inner query result count after pagination. Both fields have the same value. |
+| `index_hits` | Indexed probes reported by the executor, including misses |
+| `predicate_rejections` | Rejections recorded by instrumented filters, excluding rows discarded by pagination |
+| `sort` | `full` or `bounded_top_k` for ordinary ordered table reads |
+| `snapshot_lsn` | Resolved snapshot when reported by the read path |
+| `execution_time_ns` | Elapsed time for the inner statement, including planning or cache lookup |
+| `plan_reused` | Whether an eligible plan was reused during the read |
+
+A small `rows_returned` with a large `rows_examined` can indicate a scan.
+A bounded sort retains a page window but can still examine every qualifying
+row. An unfiltered live `COUNT(*)` can read a maintained count without visiting
+any records. The database records one SQL statistics sample for the inner
+work. The report itself does not add a returned row to those statistics.
+
+For BM25 and reciprocal rank fusion, `ranking` reports `mode`, `time_ns`,
+`postings_examined` before prefix deduplication, and `bm25_candidates` after
+filtering. Vector signals also contribute `vector_candidates` and
+`vector_distances`. Current BM25 plus vector fusion is exact. When present,
+`window_buffer_bytes` measures the backing arrays retained for fusion windows.
+It excludes posting maps, row data and other allocations.
+
+#### Graph queries
 
 ```sql
 EXPLAIN ANALYZE
@@ -464,38 +522,10 @@ WHERE origin.id = $1
   AND src.id <> $1;
 ```
 
-The stable output column is `libravdb_explain`. Its JSON object contains:
-
-| Field | Meaning |
-| --- | --- |
-| `strategy` | Graph execution strategy, such as `graph_join_match` |
-| `anchor` | Starting graph vertex alias when one is present |
-| `actual_rows` | Rows produced by the inner graph query |
-| `graph_expansions` | Graph states visited during traversal |
-| `predicate_rejections` | Candidate rows rejected by graph-side SQL predicates |
-| `index_hits` | Existing indexed lookup hits used by the query |
-| `execution_time_ns` | Inner query execution time in nanoseconds |
-| `plan_reused` | Whether an eligible compiled plan was reused |
-
-For example, the value has this shape:
-
-```json
-{
-  "strategy": "graph_join_match",
-  "anchor": "src",
-  "actual_rows": 2,
-  "graph_expansions": 12,
-  "predicate_rejections": 3,
-  "index_hits": 0,
-  "execution_time_ns": 160500,
-  "plan_reused": false
-}
-```
-
-`EXPLAIN ANALYZE` does not add estimated rows: the graph planner does not yet
-have a cardinality estimator, so no estimate is presented as fact. It does
-not change the underlying query's data or result semantics. Plain `EXPLAIN`
-without `ANALYZE` is not currently supported.
+Graph plans retain their strategy, optional starting `anchor`, traversal
+count in `graph_expansions` and any grouped `stages`. See the
+[graph cookbook](graph.md) for grouped and mixed queries that also support
+plain `EXPLAIN`. Ordinary relational queries require `ANALYZE`.
 
 ### `COPY` over PostgreSQL wire
 

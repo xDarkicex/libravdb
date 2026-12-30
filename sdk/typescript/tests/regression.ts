@@ -255,3 +255,23 @@ test('prepared compound ordering survives rebinding a zero limit', t => {
         page.finalize();
     }
 });
+
+test('EXPLAIN ANALYZE returns a structured plan across prepared executions', t => {
+    const { db } = fixture(t);
+    db.query('CREATE TABLE sym (id TEXT PRIMARY KEY, name TEXT)');
+    db.query("INSERT INTO sym (id,name) VALUES ('a','One'),('b','Two')");
+    const stmt = db.prepare('EXPLAIN ANALYZE SELECT id FROM sym WHERE id=$id');
+    try {
+        for (const id of ['a', 'missing']) {
+            const result = stmt.execute({ id });
+            assert.equal(result.total, 1);
+            const plan = result.results?.[0].metadata?.libravdb_explain as Record<string, unknown>;
+            assert.equal(plan.strategy, 'primary_key_lookup');
+            assert.equal(plan.rows_returned, id === 'a' ? 1 : 0);
+            assert.equal(plan.plan_reused, id === 'missing');
+            assert.equal(plan.index_hits, 1);
+        }
+    } finally {
+        stmt.finalize();
+    }
+});

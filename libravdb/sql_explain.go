@@ -8,6 +8,7 @@ import (
 	"github.com/xDarkicex/lexer/parser"
 	"github.com/xDarkicex/libravdb/internal/catalog"
 	"github.com/xDarkicex/libravdb/internal/optimizer"
+	"github.com/xDarkicex/libravdb/internal/sqlparse"
 )
 
 const sqlExplainColumn = "libravdb_explain"
@@ -19,24 +20,30 @@ const SQLExplainColumn = sqlExplainColumn
 // Estimated rows are intentionally absent: the graph planner does not yet
 // have a cardinality estimator, so reporting an estimate would be misleading.
 type SQLExplainPlan struct {
-	Strategy            string            `json:"strategy"`
-	Anchor              string            `json:"anchor,omitempty"`
-	ActualRows          uint64            `json:"actual_rows"`
-	GraphExpansions     uint64            `json:"graph_expansions"`
-	PredicateRejections uint64            `json:"predicate_rejections"`
-	IndexHits           uint64            `json:"index_hits"`
-	ExecutionTimeNanos  uint64            `json:"execution_time_ns"`
-	PlanReused          bool              `json:"plan_reused"`
-	SnapshotLSN         uint64            `json:"snapshot_lsn,omitempty"`
-	Stages              []SQLExplainStage `json:"stages,omitempty"`
+	Strategy            string             `json:"strategy"`
+	Collection          string             `json:"collection,omitempty"`
+	Index               string             `json:"index,omitempty"`
+	RowsExamined        uint64             `json:"rows_examined"`
+	RowsReturned        uint64             `json:"rows_returned"`
+	Sort                string             `json:"sort,omitempty"`
+	Ranking             *SQLExplainRanking `json:"ranking,omitempty"`
+	Anchor              string             `json:"anchor,omitempty"`
+	ActualRows          uint64             `json:"actual_rows"`
+	GraphExpansions     uint64             `json:"graph_expansions"`
+	PredicateRejections uint64             `json:"predicate_rejections"`
+	IndexHits           uint64             `json:"index_hits"`
+	ExecutionTimeNanos  uint64             `json:"execution_time_ns"`
+	PlanReused          bool               `json:"plan_reused"`
+	SnapshotLSN         uint64             `json:"snapshot_lsn,omitempty"`
+	Stages              []SQLExplainStage  `json:"stages,omitempty"`
 }
 
 func (db *Database) executeSQLExplain(ctx context.Context, src []byte, doc *parser.QueryDoc, boundParams *optimizer.ParameterSet, legacyParams QueryParams, sessionConfig *SessionConfig, tracker *sqlQueryTracker) (*SearchResults, error) {
 	if doc == nil || !doc.Explain {
 		return nil, fmt.Errorf("invalid EXPLAIN query")
 	}
-	if doc.ExplainQueryStart >= uint32(len(src)) || doc.ExplainQueryEnd <= doc.ExplainQueryStart || doc.ExplainQueryEnd > uint32(len(src)) {
-		return nil, fmt.Errorf("invalid EXPLAIN query span")
+	if err := sqlparse.ValidateExplainInput(src, doc); err != nil {
+		return nil, err
 	}
 	strategy, anchor, graph := explainGraphShape(src, doc)
 	var stages []SQLExplainStage
@@ -89,8 +96,22 @@ func (db *Database) executeSQLExplain(ctx context.Context, src []byte, doc *pars
 	if !doc.ExplainAnalyze {
 		return nil, fmt.Errorf("EXPLAIN without ANALYZE is not supported; use EXPLAIN ANALYZE")
 	}
+	details := &SQLExplainPlan{}
 	if !graph {
-		return nil, fmt.Errorf("EXPLAIN ANALYZE currently supports graph queries only")
+		if len(doc.SelectStmts) == 0 {
+			return nil, fmt.Errorf("EXPLAIN ANALYZE requires a read-only SELECT")
+		}
+		details.Strategy = virtualExplainStrategy(doc)
+		if i := rootSelectIndex(doc); i >= 0 && i < len(doc.SelectStmts) {
+			stmt := &doc.SelectStmts[i]
+			if stmt.FromTable.Kind == parser.NodeKindTableExpr {
+				table := doc.TableExprs[stmt.FromTable.ID]
+				if !table.IsDerived && len(doc.CTEs) == 0 {
+					details.Collection = sourceSpan(src, table.Start, table.End)
+				}
+			}
+		}
+		tracker.executor.explain = details
 	}
 
 	before := sqlTrackerSnapshot(tracker)
@@ -109,12 +130,18 @@ func (db *Database) executeSQLExplain(ctx context.Context, src []byte, doc *pars
 			actualRows = uint64(len(results.Results))
 		}
 	}
-	if tracker != nil {
-		tracker.rowsReturned = actualRows
-		tracker.rowsReturnedOverride = true
+	if !graph {
+		strategy = details.Strategy
+		snapshot = details.SnapshotLSN
 	}
-	plan := SQLExplainPlan{
+	*details = SQLExplainPlan{
 		Strategy:            strategy,
+		Collection:          details.Collection,
+		Index:               details.Index,
+		Sort:                details.Sort,
+		Ranking:             details.Ranking,
+		RowsExamined:        after.rowsExamined - before.rowsExamined,
+		RowsReturned:        actualRows,
 		Stages:              stages,
 		SnapshotLSN:         snapshot,
 		Anchor:              anchor,
@@ -125,7 +152,8 @@ func (db *Database) executeSQLExplain(ctx context.Context, src []byte, doc *pars
 		ExecutionTimeNanos:  uint64(maxDurationNanos(elapsed)),
 		PlanReused:          after.planCacheHits > before.planCacheHits,
 	}
-	return sqlExplainResult(plan, elapsed), nil
+	tracker.executor.explain = details
+	return sqlExplainResult(*details, elapsed), nil
 }
 
 func sqlExplainResult(plan SQLExplainPlan, elapsed time.Duration) *SearchResults {
@@ -139,6 +167,7 @@ func sqlExplainResult(plan SQLExplainPlan, elapsed time.Duration) *SearchResults
 }
 
 type sqlTrackerSnapshotValue struct {
+	rowsExamined        uint64
 	planCacheHits       uint64
 	graphExpansions     uint64
 	predicateRejections uint64
@@ -150,6 +179,7 @@ func sqlTrackerSnapshot(tracker *sqlQueryTracker) sqlTrackerSnapshotValue {
 		return sqlTrackerSnapshotValue{}
 	}
 	return sqlTrackerSnapshotValue{
+		rowsExamined:        tracker.rowsExamined,
 		planCacheHits:       tracker.planCacheHits,
 		graphExpansions:     tracker.graphExpansions,
 		predicateRejections: tracker.predicateRejections,
@@ -192,4 +222,105 @@ func explainGraphShape(src []byte, doc *parser.QueryDoc) (strategy, anchor strin
 		}
 	}
 	return "", "", false
+}
+
+// SQLExplainRanking describes measured scoring work. BufferBytes counts the
+// backing arrays of the optimized fusion windows, excluding maps and row data.
+type SQLExplainRanking struct {
+	Mode             string `json:"mode"`
+	PostingsExamined uint64 `json:"postings_examined"`
+	BM25Candidates   uint64 `json:"bm25_candidates"`
+	VectorDistances  uint64 `json:"vector_distances"`
+	VectorCandidates uint64 `json:"vector_candidates"`
+	TimeNanos        uint64 `json:"time_ns"`
+	BufferBytes      uint64 `json:"window_buffer_bytes,omitempty"`
+}
+
+func explainDetails(ctx context.Context) *SQLExplainPlan {
+	if tracker := sqlTrackerFromContext(ctx); tracker != nil {
+		return tracker.executor.explain
+	}
+	return nil
+}
+
+// Virtual SELECTs bypass the physical optimizer. Classify their outer
+// operation separately so a nested query cannot replace its parent's plan.
+func virtualExplainStrategy(doc *parser.QueryDoc) string {
+	if len(doc.CTEs) > 0 {
+		return "cte"
+	}
+	if i := rootSelectIndex(doc); i >= 0 && i < len(doc.SelectStmts) {
+		s := &doc.SelectStmts[i]
+		switch {
+		case s.SetOp != parser.SetOpNone:
+			return "set_operation"
+		case virtualSelectHasWindow(doc, s):
+			return "window"
+		case virtualSelectHasAggregate(doc, s) || len(s.GroupBy) > 0:
+			return "aggregate"
+		case len(s.Joins) > 0:
+			return "join"
+		case selectHasDerivedRelation(doc, s) || len(doc.SubqueryExprs) > 0:
+			return "subquery"
+		}
+	}
+	return "scalar_select"
+}
+
+func (p *SQLExplainPlan) physical(plan *optimizer.PhysicalPlan) {
+	if p.Strategy == "cte" || p.Strategy == "set_operation" || p.Strategy == "subquery" {
+		return
+	}
+	p.Collection, p.SnapshotLSN = plan.CollectionName, plan.SnapshotLSN
+	switch {
+	case catalog.IsSystemTableOID(plan.CollectionOID) || isSystemTableName(plan.CollectionName):
+		p.Strategy = "system_table"
+	case plan.HasRRF:
+		p.Strategy = "reciprocal_rank_fusion"
+		p.Ranking = &SQLExplainRanking{Mode: "exact"}
+	case plan.BM25 != nil:
+		p.Strategy = "bm25"
+		p.Index = plan.BM25.Index
+		p.Ranking = &SQLExplainRanking{Mode: "exact"}
+	case plan.HasVectorOperator:
+		p.Strategy = "vector_scan"
+	case plan.Kind == optimizer.QueryKindJoin:
+		p.Strategy = "join"
+	case plan.Kind == optimizer.QueryKindAggregate:
+		p.Strategy = "aggregate"
+	case plan.Kind == optimizer.QueryKindMultiModal:
+		p.Strategy = "multimodal"
+	case isHybridQuery(plan):
+		p.Strategy = "filtered_vector"
+	case plan.Kind == optimizer.QueryKindKNN:
+		p.Strategy = "vector_search"
+	case plan.Kind == optimizer.QueryKindVectorProjection:
+		p.Strategy = "vector_scan"
+	case plan.HasLimit && plan.Limit == 0:
+		p.Strategy = "empty_page"
+	case plan.RandomOrder:
+		p.Strategy = "random_sample"
+	default:
+		p.Strategy = "table_scan"
+		if plan.OrderBy != "" {
+			p.Sort = "full"
+		}
+	}
+}
+
+func (p *SQLExplainPlan) primaryLookup() {
+	if p != nil && p.Strategy == "table_scan" {
+		p.Strategy, p.Index = "primary_key_lookup", "PRIMARY"
+	}
+}
+
+func explainRanking(ctx context.Context) *SQLExplainRanking {
+	if p := explainDetails(ctx); p != nil {
+		return p.Ranking
+	}
+	return nil
+}
+
+func (r *SQLExplainRanking) finish(start time.Time) {
+	r.TimeNanos = uint64(time.Since(start))
 }

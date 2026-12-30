@@ -297,17 +297,22 @@ func (selector *scanTopK) records() []*SearchResult {
 }
 func (e *Executor) executeOrderedLiveScan(ctx context.Context, col *Collection, plan *optimizer.PhysicalPlan, selector *scanTopK) (*SearchResults, error) {
 	predicates := prepareFTSPredicates(plan.FTSPredicates)
-	examined := 0
+	examined, matched := 0, 0
 	err := col.scanReadOnly(ctx, func(rec Record) error {
 		examined++
 		if !planMatchesRecord(plan, rec) || !matchesPreparedFTS(rec, predicates) {
 			return nil
 		}
+		matched++
 		return selector.add(rec)
 	})
 	trackSQLRowsExamined(ctx, examined)
 	if err != nil {
 		return nil, err
+	}
+	if p := e.explain; p != nil {
+		p.Sort = "bounded_top_k"
+		trackSQLPredicateRejection(ctx, examined-matched)
 	}
 	return e.projectLiveScan(col, selector.records(), plan), nil
 }

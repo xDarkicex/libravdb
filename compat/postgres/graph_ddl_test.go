@@ -236,6 +236,14 @@ func TestPGWireSQLCommonNeighborJoinMatch(t *testing.T) {
 	}
 
 	var explainJSON []byte
+	if err := sqlDB.QueryRowContext(ctx, "EXPLAIN ANALYZE SELECT id FROM people WHERE id = $1", "alice").Scan(&explainJSON); err != nil {
+		t.Fatalf("relational EXPLAIN over pgwire: %v", err)
+	}
+	var lookup libravdb.SQLExplainPlan
+	if err := apexjson.Unmarshal(explainJSON, &lookup); err != nil || lookup.Strategy != "primary_key_lookup" || lookup.IndexHits != 1 || lookup.RowsReturned != 1 || lookup.RowsExamined != 1 {
+		t.Fatalf("relational plan %s: %v", explainJSON, err)
+	}
+
 	if err := sqlDB.QueryRowContext(ctx, `EXPLAIN ANALYZE
 		SELECT DISTINCT src.id
 		FROM people src

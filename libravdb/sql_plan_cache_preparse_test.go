@@ -169,15 +169,6 @@ func TestPreParseProbeLeavesSpecialFormsAlone(t *testing.T) {
 		}
 	}
 
-	// EXPLAIN is the first special-form route after parsing and only supports
-	// graph queries. Reaching that specific error proves the probe did not
-	// hijack the statement and return a cached relational plan instead.
-	for pass := 0; pass < 2; pass++ {
-		if _, err := db.Query(ctx, `EXPLAIN ANALYZE SELECT id, name FROM probe_rows WHERE id = 'a'`); err == nil {
-			t.Fatalf("EXPLAIN pass %d: expected the explain route to reject a relational query", pass)
-		}
-	}
-
 	// A join is not cache-eligible and must keep executing through the binder.
 	join := `SELECT p.id FROM probe_rows p JOIN probe_rows q ON p.id = q.id`
 	for pass := 0; pass < 2; pass++ {
@@ -192,6 +183,13 @@ func TestPreParseProbeLeavesSpecialFormsAlone(t *testing.T) {
 
 	if stats := db.SQLStats(); stats.PlanCacheHits != 0 {
 		t.Fatalf("stats=%+v, want 0 plan cache hits for non-cacheable statements", stats)
+	}
+	// The wrapper must keep returning a plan even when the inner SELECT hits.
+	for pass := 0; pass < 2; pass++ {
+		plan := analyzeSQL(t, db, "SELECT id, name FROM probe_rows WHERE id = 'a'", nil)
+		if plan.PlanReused != (pass == 1) || plan.ActualRows != 1 {
+			t.Fatalf("explain pass %d: %+v", pass, plan)
+		}
 	}
 }
 

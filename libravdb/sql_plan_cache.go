@@ -159,7 +159,8 @@ func cloneCachedSQLPlan(plan *optimizer.PhysicalPlan) *optimizer.PhysicalPlan {
 		clone.PredicateAlternatives[i] = append([]optimizer.RelationalPredicate(nil), plan.PredicateAlternatives[i]...)
 	}
 	clone.Projections = append([]string(nil), plan.Projections...)
-	clone.ProjectionRefs = append([]optimizer.ProjectionRef(nil), plan.ProjectionRefs...)
+	// ProjectionRefs and OrderKeys are immutable after binding. Only
+	// Projections can escape to callers as SearchResults.Columns.
 	clone.GraphJoins = make([]optimizer.GraphJoinPlan, len(plan.GraphJoins))
 	for i, join := range plan.GraphJoins {
 		clone.GraphJoins[i] = join
