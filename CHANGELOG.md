@@ -2,6 +2,14 @@
 
 All releases follow [Go module versioning](https://go.dev/doc/modules/version-numbers). The Go module path is `github.com/xDarkicex/libravdb` (major version 1). Human release numbers are mapped to Go module versions below.
 
+## 1.6.60 - 2026-12-30
+
+### SQL predicate safety and visibility across handles
+
+- Reject unsupported relational filter and sort expressions during planning. Previously, an UPDATE or DELETE with a supported condition and an unsupported function joined by AND could modify every row matching the supported condition.
+- Refresh committed row changes before live SQL queries on other handles to the same store in this process, including cached plans. Unchanged reads skip filesystem checks. Pinned epochs retain their original view.
+- Add regression tests for compound filters, joins, indexed lookups, scans, concurrent readers and snapshots. No storage migration is required.
+
 ## 1.6.59 - 2026-12-29
 
 ### Integer properties in Cypher MATCH

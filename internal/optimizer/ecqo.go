@@ -1033,13 +1033,20 @@ func (o *Optimizer) optimize(doc *parser.QueryDoc, src []byte, legacyParams map[
 			jp.RightAlias = jp.CollectionName
 		}
 		if jc.OnExpr.Kind != parser.NodeKindUnknown {
-			o.extractJoinConditions(doc, src, &jp, jc.OnExpr)
+			if err := o.extractJoinConditions(doc, src, &jp, jc.OnExpr); err != nil {
+				return nil, err
+			}
 		}
 		plan.Joins = append(plan.Joins, jp)
 		plan.Kind = QueryKindJoin
 	}
 
 	// 4. Map ORDER BY (now step 4 after JOIN)
+	for i, term := range stmt.OrderTerms {
+		if i > 0 && term.Expr.Kind != parser.NodeKindIdentifier {
+			return nil, fmt.Errorf("unsupported ORDER BY expression")
+		}
+	}
 	if stmt.OrderBy.Kind == parser.NodeKindBinaryExpr && stmt.OrderBy.ID >= 0 && int(stmt.OrderBy.ID) < len(doc.BinaryExprs) &&
 		isPgVectorOp(doc.BinaryExprs[stmt.OrderBy.ID].Operator) {
 		info, err := o.lowerVectorOperator(doc, src, stmt.OrderBy)
@@ -1070,6 +1077,8 @@ func (o *Optimizer) optimize(doc *parser.QueryDoc, src []byte, legacyParams map[
 		id := &doc.Identifiers[stmt.OrderBy.ID]
 		plan.OrderBy = string(src[id.Start:id.End])
 		plan.IsDesc = stmt.IsDesc
+	} else if stmt.OrderBy.Kind != parser.NodeKindUnknown {
+		return nil, fmt.Errorf("unsupported ORDER BY expression")
 	}
 
 	// If WHERE/JOIN/ORDER BY never triggered a vector search (e.g., WHERE 1 = 1
@@ -2593,6 +2602,8 @@ func (o *Optimizer) extractRelationalPredicates(doc *parser.QueryDoc, src []byte
 			}
 			return
 		}
+		plan.PredicateError = "unsupported OR predicate"
+		return
 	}
 	switch node.Kind {
 	case parser.NodeKindBinaryExpr:
@@ -2617,22 +2628,37 @@ func (o *Optimizer) extractRelationalPredicates(doc *parser.QueryDoc, src []byte
 			return
 		}
 		if be.Left.Kind != parser.NodeKindIdentifier {
+			// Vector filters are lowered separately by SELECT. A numeric
+			// identity such as WHERE 1 = 1 needs no row filter.
+			if be.Left.Kind == parser.NodeKindVectorFunc && plan.Kind != QueryKindUpdate && plan.Kind != QueryKindDelete {
+				return
+			}
+			if be.Left.Kind == parser.NodeKindNumber && be.Right.Kind == parser.NodeKindNumber && be.Operator == uint8(lexer.KindEquals) {
+				l, r := doc.Numbers[be.Left.ID], doc.Numbers[be.Right.ID]
+				if string(src[l.Start:l.End]) == string(src[r.Start:r.End]) {
+					return
+				}
+			}
+			plan.PredicateError = "unsupported left operand in WHERE"
 			return
 		}
 		o.appendScalarPredicate(doc, src, plan, be.Left, be.Operator, be.Right, be.NullTest)
 	case parser.NodeKindBetweenExpr:
 		bw := &doc.BetweenExprs[node.ID]
 		if bw.Expr.Kind != parser.NodeKindIdentifier {
+			plan.PredicateError = "unsupported WHERE operand"
 			return
 		}
 		id := &doc.Identifiers[bw.Expr.ID]
 		if id.ResolvedKind != parser.ResolvedKindColumn {
+			plan.PredicateError = "unsupported WHERE operand"
 			return
 		}
 		o.setRelationalKind(plan)
 		lower, lowerOK := o.scalarForRef(doc, src, bw.Lower)
 		upper, upperOK := o.scalarForRef(doc, src, bw.Upper)
 		if !lowerOK || !upperOK {
+			plan.PredicateError = "unsupported WHERE operand"
 			return
 		}
 		alias := ""
@@ -2646,10 +2672,12 @@ func (o *Optimizer) extractRelationalPredicates(doc *parser.QueryDoc, src []byte
 	case parser.NodeKindInExpr:
 		in := &doc.InExprs[node.ID]
 		if in.Expr.Kind != parser.NodeKindIdentifier {
+			plan.PredicateError = "unsupported WHERE operand"
 			return
 		}
 		id := &doc.Identifiers[in.Expr.ID]
 		if id.ResolvedKind != parser.ResolvedKindColumn {
+			plan.PredicateError = "unsupported WHERE operand"
 			return
 		}
 		o.setRelationalKind(plan)
@@ -2670,6 +2698,9 @@ func (o *Optimizer) extractRelationalPredicates(doc *parser.QueryDoc, src []byte
 			for i := int32(0); i < in.ListCount; i++ {
 				if value, ok := o.scalarForRef(doc, src, doc.Nodes[in.ListStart+i]); ok {
 					values = append(values, value)
+				} else {
+					plan.PredicateError = "unsupported IN operand"
+					return
 				}
 			}
 		}
@@ -2680,6 +2711,12 @@ func (o *Optimizer) extractRelationalPredicates(doc *parser.QueryDoc, src []byte
 		plan.Predicates = append(plan.Predicates, RelationalPredicate{
 			Alias: alias, Column: string(src[id.Start:id.End]), Operator: uint8(lexer.KindEquals), InValues: values, InList: true, Not: in.Not,
 		})
+	case parser.NodeKindMatchPath, parser.NodeKindVectorFunc:
+		if plan.Kind == QueryKindUpdate || plan.Kind == QueryKindDelete {
+			plan.PredicateError = "unsupported mutation predicate"
+		}
+	default:
+		plan.PredicateError = "unsupported WHERE expression"
 	}
 }
 
@@ -2733,7 +2770,7 @@ func (o *Optimizer) lowerPredicateAlternatives(doc *parser.QueryDoc, src []byte,
 	// legacy Predicates field untouched for OR expressions.
 	tmp := &PhysicalPlan{}
 	o.extractRelationalPredicates(doc, src, tmp, node)
-	if len(tmp.PredicateAlternatives) > 0 || len(tmp.FTSPredicates) > 0 || len(tmp.Predicates) == 0 {
+	if tmp.PredicateError != "" || len(tmp.PredicateAlternatives) > 0 || len(tmp.FTSPredicates) > 0 || len(tmp.Predicates) == 0 {
 		return nil, false
 	}
 	return PredicateAlternatives{append([]RelationalPredicate(nil), tmp.Predicates...)}, true
@@ -2742,6 +2779,7 @@ func (o *Optimizer) lowerPredicateAlternatives(doc *parser.QueryDoc, src []byte,
 func (o *Optimizer) appendScalarPredicate(doc *parser.QueryDoc, src []byte, plan *PhysicalPlan, left parser.NodeRef, op uint8, right parser.NodeRef, nullTest uint8) {
 	id := &doc.Identifiers[left.ID]
 	if id.ResolvedKind != parser.ResolvedKindColumn {
+		plan.PredicateError = "unsupported WHERE operand"
 		return
 	}
 	if plan.Kind == QueryKindKNN && !plan.HasVectorSearch {
@@ -2758,6 +2796,9 @@ func (o *Optimizer) appendScalarPredicate(doc *parser.QueryDoc, src []byte, plan
 		if value, ok := o.scalarForRef(doc, src, right); ok {
 			pred.TypedValue = value
 			pred.ValueIsNull = value.IsNull()
+		} else {
+			plan.PredicateError = "unsupported or unbound right operand in WHERE"
+			return
 		}
 	}
 	plan.Predicates = append(plan.Predicates, pred)
@@ -2788,19 +2829,20 @@ func (o *Optimizer) scalarForRef(doc *parser.QueryDoc, src []byte, ref parser.No
 // column-to-column equality is the join key, while column-to-literal clauses
 // are predicates that can be pushed into the appropriate input.  The legacy
 // RelationalPredicate representation alone cannot express s.owner_id = t.id.
-func (o *Optimizer) extractJoinConditions(doc *parser.QueryDoc, src []byte, join *JoinPlan, node parser.NodeRef) {
+func (o *Optimizer) extractJoinConditions(doc *parser.QueryDoc, src []byte, join *JoinPlan, node parser.NodeRef) error {
 	if node.Kind != parser.NodeKindBinaryExpr {
-		return
+		return fmt.Errorf("unsupported JOIN ON expression")
 	}
 	be := &doc.BinaryExprs[node.ID]
 	if be.Operator == uint8(lexer.KindAnd) {
-		o.extractJoinConditions(doc, src, join, be.Left)
-		o.extractJoinConditions(doc, src, join, be.Right)
-		return
+		if err := o.extractJoinConditions(doc, src, join, be.Left); err != nil {
+			return err
+		}
+		return o.extractJoinConditions(doc, src, join, be.Right)
 	}
 
 	if be.Left.Kind != parser.NodeKindIdentifier {
-		return
+		return fmt.Errorf("unsupported JOIN ON expression")
 	}
 	left := &doc.Identifiers[be.Left.ID]
 	leftColumn := string(src[left.Start:left.End])
@@ -2809,7 +2851,7 @@ func (o *Optimizer) extractJoinConditions(doc *parser.QueryDoc, src []byte, join
 		leftQualifier = string(src[left.QualStart:left.QualEnd])
 	}
 
-	if be.Operator == uint8(lexer.KindEquals) && be.Right.Kind == parser.NodeKindIdentifier {
+	if be.Operator == uint8(lexer.KindEquals) && be.Right.Kind == parser.NodeKindIdentifier && doc.Identifiers[be.Right.ID].ResolvedKind == parser.ResolvedKindColumn {
 		right := &doc.Identifiers[be.Right.ID]
 		rightColumn := string(src[right.Start:right.End])
 		rightQualifier := ""
@@ -2826,32 +2868,27 @@ func (o *Optimizer) extractJoinConditions(doc *parser.QueryDoc, src []byte, join
 		case rightQualifier != "" && strings.EqualFold(leftQualifier, join.RightAlias):
 			join.LeftAlias = rightQualifier
 			join.LeftColumn, join.RightColumn = rightColumn, leftColumn
+		default:
+			return fmt.Errorf("unsupported JOIN ON columns")
 		}
-		return
+		return nil
 	}
 
 	predicate := RelationalPredicate{Column: leftColumn, Operator: be.Operator}
-	switch be.Right.Kind {
-	case parser.NodeKindNumber:
-		n := &doc.Numbers[be.Right.ID]
-		predicate.TypedValue = ScalarFromLiteralBytes(src[n.Start:n.End])
-	case parser.NodeKindString:
-		s := &doc.Strings[be.Right.ID]
-		predicate.TypedValue = BytesValue(decodeSQLStringLiteral(src, *s))
-	case parser.NodeKindIdentifier:
-		if value, found := o.resolveParamScalar(doc, src, be.Right); found {
-			predicate.TypedValue = value
-			predicate.ValueIsNull = value.IsNull()
-		}
-	default:
-		return
+	value, ok := o.scalarForRef(doc, src, be.Right)
+	if !ok {
+		return fmt.Errorf("unsupported JOIN ON operand")
 	}
+	predicate.TypedValue = value
+	predicate.ValueIsNull = value.IsNull()
 	// The unqualified form is accepted as a right-side filter only when there
 	// is no ambiguous left relation. Qualified t.sla_status is the normal form.
-	if leftQualifier == join.RightAlias || leftQualifier == "" {
+	if strings.EqualFold(leftQualifier, join.RightAlias) || leftQualifier == "" {
 		join.RightPredicates = append(join.RightPredicates, predicate)
 		join.OnPredicates = append(join.OnPredicates, predicate)
+		return nil
 	}
+	return fmt.Errorf("unsupported JOIN ON filter on %s", leftQualifier)
 }
 
 // isPgVectorOp returns true if the operator is a pgvector distance operator.
@@ -3364,6 +3401,19 @@ func (o *Optimizer) lowerEdge(doc *parser.QueryDoc, src []byte, b *GraphEdgeBatc
 	return nil
 }
 
+// UPDATE and DELETE resolve IDs with scalar predicates only. Never send
+// a partial filter to the executor, even if another AND term succeeded.
+func (o *Optimizer) lowerMutationWhere(doc *parser.QueryDoc, src []byte, plan *PhysicalPlan, where parser.NodeRef) error {
+	o.extractRelationalPredicates(doc, src, plan, where)
+	if plan.PredicateError != "" {
+		return fmt.Errorf("predicate: %s", plan.PredicateError)
+	}
+	if plan.FTSError != "" || len(plan.FTSPredicates) > 0 {
+		return fmt.Errorf("unsupported full-text mutation predicate")
+	}
+	return nil
+}
+
 func (o *Optimizer) optimizeUpdate(doc *parser.QueryDoc, src []byte) (*PhysicalPlan, error) {
 	stmt := &doc.UpdateStmts[0]
 	plan := &PhysicalPlan{
@@ -3399,7 +3449,9 @@ func (o *Optimizer) optimizeUpdate(doc *parser.QueryDoc, src []byte) (*PhysicalP
 	}
 	// Extract WHERE predicates for ID resolution
 	if stmt.WhereExpr.Kind != parser.NodeKindUnknown {
-		o.extractRelationalPredicates(doc, src, plan, stmt.WhereExpr)
+		if err := o.lowerMutationWhere(doc, src, plan, stmt.WhereExpr); err != nil {
+			return nil, err
+		}
 	}
 	if err := lowerReturning(stmt.Returning, stmt.ReturningStar, doc, src, &plan.ReturningColumns, &plan.ReturningStar); err != nil {
 		return nil, err
@@ -3415,7 +3467,9 @@ func (o *Optimizer) optimizeDelete(doc *parser.QueryDoc, src []byte) (*PhysicalP
 	}
 	plan.GraphEdgeDelete = strings.EqualFold(plan.CollectionName, "GRAPH_EDGES")
 	if stmt.WhereExpr.Kind != parser.NodeKindUnknown {
-		o.extractRelationalPredicates(doc, src, plan, stmt.WhereExpr)
+		if err := o.lowerMutationWhere(doc, src, plan, stmt.WhereExpr); err != nil {
+			return nil, err
+		}
 	}
 	if err := lowerReturning(stmt.Returning, stmt.ReturningStar, doc, src, &plan.ReturningColumns, &plan.ReturningStar); err != nil {
 		return nil, err

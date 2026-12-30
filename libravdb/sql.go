@@ -101,6 +101,12 @@ func (db *Database) queryWithBoundParamsAndConfig(ctx context.Context, sql strin
 		}
 	}()
 	if root {
+		// Catch up before even a cached plan can resolve rows for a read or write.
+		if peer, ok := db.storage.(interface{ RefreshLocalCommits() error }); ok {
+			if err := peer.RefreshLocalCommits(); err != nil {
+				return nil, fmt.Errorf("refresh SQL reader: %w", err)
+			}
+		}
 		tracker = &sqlQueryTracker{}
 		ctx = context.WithValue(ctx, sqlQueryTrackerContextKey{}, tracker)
 		defer func() {
@@ -499,6 +505,10 @@ func (db *Database) executeVirtualJSONUpdate(ctx context.Context, src []byte, do
 	if err := binder.Bind(doc); err != nil {
 		return nil, fmt.Errorf("bind error: %w", err)
 	}
+	// This path resolves rows below using the complete virtual predicate.
+	// Only lower assignments and RETURNING through the scalar planner.
+	where := doc.UpdateStmts[0].WhereExpr
+	doc.UpdateStmts[0].WhereExpr = parser.NodeRef{}
 	opt := optimizer.NewOptimizer(cat)
 	var (
 		plan *optimizer.PhysicalPlan
@@ -509,6 +519,7 @@ func (db *Database) executeVirtualJSONUpdate(ctx context.Context, src []byte, do
 	} else {
 		plan, err = opt.OptimizeWithParams(doc, src, legacyParams)
 	}
+	doc.UpdateStmts[0].WhereExpr = where
 	if err != nil {
 		return nil, fmt.Errorf("optimize error: %w", err)
 	}

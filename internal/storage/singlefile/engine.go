@@ -437,6 +437,8 @@ type indexBlockEntry struct {
 
 // Engine is the single-file storage engine.
 type Engine struct {
+	peers             *peerGroup
+	seenGeneration    atomic.Uint64
 	syncedFile        *os.File
 	syncedEnd         int64
 	seal              baseSeal
@@ -905,7 +907,12 @@ func New(path string, opts ...Option) (storage.Engine, error) {
 			_ = engine.file.Close()
 		}
 	}()
-	finishOpen := func() { engine.commitDepth = 0; engine.unlockFile(); openingLocked = false }
+	finishOpen := func() {
+		engine.joinPeers()
+		engine.commitDepth = 0
+		engine.unlockFile()
+		openingLocked = false
+	}
 
 	// Check format version early before applying options or starting goroutines
 	stat, err := file.Stat()
@@ -5408,6 +5415,9 @@ func (e *Engine) makeTxCommitFrame(commitLSN, txID, prevLSN uint64) walRecord {
 // recordPendingCommitLocked publishes the buffered commit timestamp to the
 // in-memory catalog. Must be called after syncWALLocked succeeds.
 func (e *Engine) recordPendingCommitLocked() {
+	if e.peers != nil && (len(e.pendingChanges) > 0 || e.pendingCommitLSN != 0) {
+		e.seenGeneration.Store(e.peers.generation.Add(1))
+	}
 	for _, commit := range e.pendingChanges {
 		e.publishChanges(commit)
 		e.recordCommitLocked(commit.LSN, commit.Timestamp)
@@ -5477,6 +5487,9 @@ func (e *Engine) commitTimestampForLSN(lsn uint64) (int64, bool) {
 // ErrRetentionExpired is returned. If t is after the latest commit, the
 // latest commit is returned.
 func (e *Engine) ResolveTimestamp(t time.Time) (uint64, time.Time, error) {
+	if err := e.RefreshLocalCommits(); err != nil {
+		return 0, time.Time{}, err
+	}
 	if e.paged.Load() {
 		if c, ok, err := e.pagedCommit(0, &t); err != nil {
 			return 0, time.Time{}, err
@@ -5533,6 +5546,9 @@ func (e *Engine) resolveTimestampLocked(t time.Time) (uint64, time.Time, error) 
 
 // ResolveLSN returns the commit timestamp for an exact LSN.
 func (e *Engine) ResolveLSN(lsn uint64) (time.Time, error) {
+	if err := e.RefreshLocalCommits(); err != nil {
+		return time.Time{}, err
+	}
 	if e.paged.Load() {
 		if c, ok, err := e.pagedCommit(lsn, nil); err != nil {
 			return time.Time{}, err
@@ -7419,6 +7435,7 @@ func (e *Engine) closeWALBuffers() error {
 }
 
 func (e *Engine) releaseOnClose() error {
+	e.leavePeers()
 	e.historyImage.release()
 	// Free all off-heap vector storage. Individual slot deallocation is
 	// unnecessary: Free() releases all mmap'd slabs at once.
