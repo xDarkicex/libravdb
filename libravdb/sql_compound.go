@@ -70,7 +70,7 @@ func partialGuard(idx SQLIndexDefinition, preds []optimizer.RelationalPredicate)
 }
 
 func indexCovers(idx SQLIndexDefinition, p *optimizer.PhysicalPlan) bool {
-	if p.Kind != optimizer.QueryKindRelational || len(p.Projections) == 0 || len(p.FTSPredicates)+len(p.FTSProjections)+len(p.FTSRankProjections)+len(p.VectorFuncProjections)+len(p.VectorOperatorProjections) > 0 {
+	if p.Kind != optimizer.QueryKindRelational || len(p.Projections) == 0 || len(p.Passages)+len(p.FTSPredicates)+len(p.FTSProjections)+len(p.FTSRankProjections)+len(p.VectorFuncProjections)+len(p.VectorOperatorProjections) > 0 {
 		return false
 	}
 	has := func(name string) bool {

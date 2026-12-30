@@ -184,6 +184,9 @@ func projectRRF(plan *optimizer.PhysicalPlan, id string, score float64, source m
 			metadata[column] = value
 		}
 	}
+	if len(plan.Passages) > 0 {
+		projectPassages(plan, id, source, metadata)
+	}
 	if plan.RRFAlias != "" {
 		metadata[plan.RRFAlias] = score
 	}

@@ -2,6 +2,14 @@
 
 All releases follow [Go module versioning](https://go.dev/doc/modules/version-numbers). The Go module path is `github.com/xDarkicex/libravdb` (major version 1). Human release numbers are mapped to Go module versions below.
 
+## 1.6.78 - 2026-12-30
+
+### Native SQL highlighting and snippets
+
+- Use `HIGHLIGHT` for full text, `SNIPPET` for a dense passage and `MATCH_OFFSETS` for Unicode code point ranges. Bind queries, passage lengths and custom markers as SQL parameters.
+- Match positive Boolean clauses, prefixes, phrases and proximity expressions with the native BM25 tokenizer. Standalone projections recognize identifier components. BM25 and hybrid RRF queries use the index tokenizer.
+- Return offsets as JSON arrays through the C ABI and PostgreSQL wire protocol. No changes to the single-file format.
+
 ## 1.6.77 - 2026-12-30
 
 ### Streaming SDK cursors and cancellation

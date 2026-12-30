@@ -367,3 +367,16 @@ test('cursor batches, early return, cancellation and owner close', async t => {
     await assert.rejects(orphan.fetch(), SQLError);
     orphan.close();
 });
+
+test('native passage projections return Unicode offsets and bound markers', t => {
+    const { db } = fixture(t);
+    db.query('CREATE TABLE docs (id TEXT PRIMARY KEY, body TEXT)');
+    db.query("INSERT INTO docs (id,body) VALUES ('a','😀 café noir')");
+    db.query('CREATE INDEX words ON docs USING BM25 (body)');
+    const result = db.query("SELECT HIGHLIGHT(body,$q,$l,$r) AS hit, SNIPPET(body,$q,4) AS excerpt, MATCH_OFFSETS(body,$q) AS spans, BM25('words',$q) AS score FROM docs",
+        { q: 'CAFÉ', l: '[', r: ']' });
+    const row = result.results?.[0].metadata;
+    assert.equal(row?.hit, '😀 [café] noir');
+    assert.equal(row?.excerpt, '…<mark>café</mark>…');
+    assert.deepEqual(row?.spans, [[2, 6]]);
+});

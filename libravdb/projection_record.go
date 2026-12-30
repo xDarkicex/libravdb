@@ -37,6 +37,9 @@ func (e *Executor) attachRecordMetadata(col *Collection, sr *SearchResult, plan 
 			projected[plan.OrderBy] = value
 		}
 	}
+	if len(plan.Passages) > 0 {
+		projectPassages(plan, rec.ID, rec.Metadata, projected)
+	}
 	sr.Metadata = projected
 	return sr
 }

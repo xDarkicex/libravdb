@@ -480,6 +480,7 @@ type PhysicalPlan struct {
 	RRFK               float64
 	RRFComponents      []RRFComponent
 	HybridCandidates   int
+	Passages           []PassageProjection
 	FTSRankProjections []FTSRankProjection
 	FTSProjections     []FTSProjection
 	FTSPredicates      []FTSPredicate
@@ -1245,6 +1246,14 @@ func (o *Optimizer) optimize(doc *parser.QueryDoc, src []byte, legacyParams map[
 					search.Alias = name
 					plan.BM25 = search
 					plan.Projections = append(plan.Projections, name)
+				} else if passageFunction(src[fn.NameStart:fn.NameEnd]) {
+					alias := ""
+					if proj.AliasEnd > proj.Alias {
+						alias = string(src[proj.Alias:proj.AliasEnd])
+					}
+					if err := o.lowerPassage(doc, src, fn, alias, plan); err != nil {
+						return nil, err
+					}
 				} else if asciiEqualFold(src[fn.NameStart:fn.NameEnd], []byte("FTS_RANK")) {
 					component, err := o.lowerFTSRank(doc, src, proj.Expr)
 					if err != nil {
@@ -1405,6 +1414,27 @@ func (o *Optimizer) optimize(doc *parser.QueryDoc, src []byte, legacyParams map[
 
 	if plan.RandomOrder && (plan.Kind != QueryKindRelational || plan.BM25 != nil || len(plan.GraphJoins) > 0 || catalog.IsSystemTableOID(plan.CollectionOID)) {
 		return nil, fmt.Errorf("ORDER BY RANDOM() requires a relational table")
+	}
+	if len(plan.Passages) > 0 {
+		if (!plan.HasRRF && plan.Kind != QueryKindRelational) || len(plan.Joins)+len(plan.GraphJoins) > 0 || hasAggregate {
+			return nil, fmt.Errorf("text passages require a single-table SELECT")
+		}
+		for _, p := range doc.Projections[stmt.ProjectionsStart : stmt.ProjectionsStart+stmt.ProjectionsCount] {
+			if p.Star {
+				return nil, fmt.Errorf("list explicit columns with text passages")
+			}
+		}
+		for _, p := range plan.Passages {
+			count := 0
+			for _, name := range plan.Projections {
+				if strings.EqualFold(name, p.Name) {
+					count++
+				}
+			}
+			if count != 1 || strings.EqualFold(p.Name, "id") {
+				return nil, fmt.Errorf("use a unique passage alias, got %q", p.Name)
+			}
+		}
 	}
 	if search := plan.BM25; search != nil {
 		if plan.Kind != QueryKindRelational || plan.Distinct || len(plan.GraphJoins) > 0 || len(stmt.OrderTerms) > 1 || len(plan.FTSProjections)+len(plan.FTSRankProjections) > 0 {

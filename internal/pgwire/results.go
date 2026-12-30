@@ -757,7 +757,7 @@ func metadataValueToString(v interface{}) string {
 		return strconv.FormatFloat(float64(t), 'f', -1, 32)
 	case bool:
 		return strconv.FormatBool(t)
-	case map[string]interface{}, []interface{}, map[string]string:
+	case map[string]interface{}, []interface{}, map[string]string, [][2]int:
 		// The JSON-null sentinel encodes as null where it sits, so the
 		// document is encoded as it stands rather than copied first.
 		if s, ok := encodeJSONToString(t); ok {

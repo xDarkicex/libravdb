@@ -404,6 +404,22 @@ func (e *Executor) executeGraphAtLSN(ctx context.Context, plan *optimizer.Physic
 // unknown and retention-expired snapshots use the same storage classification
 // as native SnapshotAtLSN callers.
 func (e *Executor) Execute(ctx context.Context, plan *optimizer.PhysicalPlan) (*SearchResults, error) {
+	if len(plan.Passages) > 0 {
+		col, err := e.db.GetCollection(plan.CollectionName)
+		if err != nil {
+			return nil, err
+		}
+		plan = bindPassages(plan, col)
+		out, err := e.executePage(ctx, plan)
+		if err == nil && out != nil {
+			setPassageTypes(plan, out)
+		}
+		return out, err
+	}
+	return e.executePage(ctx, plan)
+}
+
+func (e *Executor) executePage(ctx context.Context, plan *optimizer.PhysicalPlan) (*SearchResults, error) {
 	// Some specialized executors use zero as an internal default. Preserve
 	// their validation, schema and graph work budgets, but never expose rows
 	// for a SELECT with an explicit zero (including a rebound parameter).
@@ -1306,7 +1322,7 @@ func (e *Executor) executeRelationalAtLSN(ctx context.Context, plan *optimizer.P
 			return true
 		}
 		row := &SearchResult{ID: r.ID, Score: 1.0, Metadata: r.Metadata}
-		if len(plan.OrderKeys) > 0 {
+		if len(plan.OrderKeys) > 0 || len(plan.Passages) > 0 {
 			e.attachRecordMetadata(col, row, plan, *r)
 		}
 		results = append(results, row)
@@ -1333,7 +1349,7 @@ func (e *Executor) executeRelationalAtLSN(ctx context.Context, plan *optimizer.P
 	}
 	trackSQLRowsExamined(ctx, examined)
 	trackSQLPredicateRejection(ctx, examined-len(results))
-	if len(plan.OrderKeys) > 0 {
+	if len(plan.OrderKeys) > 0 || len(plan.Passages) > 0 {
 		return e.finishSelectResults(col, results, plan), nil
 	}
 	columns := plan.Projections

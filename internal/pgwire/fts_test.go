@@ -52,6 +52,16 @@ func TestPostgreSQLFTS_SimpleQuery(t *testing.T) {
 		t.Fatalf("FTS DataRows: %#v", rows)
 	}
 	consumeReadyForQuery(t, conn)
+	sendSimpleQuery(t, conn, "SELECT MATCH_OFFSETS(content,'incident') AS spans,SNIPPET(content,'incident',8) AS excerpt FROM documents WHERE id='d1'")
+	msgType, payload, err = ReadMessage(conn)
+	if err != nil || msgType != msgRowDescription {
+		t.Fatalf("passages: %q %s %v", msgType, payload, err)
+	}
+	rows = readDataRowsUntilComplete(t, conn)
+	if len(rows) != 1 || rows[0][0] != "[[9,17]]" || rows[0][1] != "…<mark>incident</mark>…" {
+		t.Fatalf("passage rows: %#v", rows)
+	}
+	consumeReadyForQuery(t, conn)
 }
 
 func TestDescribeStatement_PostgreSQLFTS(t *testing.T) {
@@ -74,5 +84,14 @@ func TestDescribeStatement_PostgreSQLFTS(t *testing.T) {
 	}
 	if len(params) != 1 || params[0] != OIDText {
 		t.Fatalf("normalized FTS parameter OIDs: got %v, want [%d]", params, OIDText)
+	}
+}
+
+func TestDescribePassage(t *testing.T) {
+	db := openDescribeTestDB(t, "passage")
+	defer db.Close()
+	params, cols, err := describeStatement(db, "SELECT SNIPPET(title,$1,$2) AS excerpt,MATCH_OFFSETS(title,$1) AS spans,BM25('words',$1) AS score FROM docs", 2)
+	if err != nil || len(params) != 2 || params[0] != OIDText || params[1] != OIDInt4 || len(cols) != 3 || cols[0].TypeOID != OIDText || cols[1].TypeOID != OIDJSON || cols[2].TypeOID != OIDFloat8 {
+		t.Fatalf("%v %+v %v", params, cols, err)
 	}
 }

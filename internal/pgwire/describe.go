@@ -501,7 +501,7 @@ func describeSelect(doc *parser.QueryDoc, src []byte, cat *catalog.Catalog, stmt
 				oid = collectionAggregateOID(doc, src, cat, byOID, fn, false)
 			} else if strings.EqualFold(functionName, "string_agg") {
 				oid = OIDText
-			} else if strings.EqualFold(functionName, "RRF") || strings.EqualFold(functionName, "FTS_RANK") || strings.EqualFold(functionName, "ts_rank") || strings.EqualFold(functionName, "ts_rank_cd") {
+			} else if strings.EqualFold(functionName, "BM25") || strings.EqualFold(functionName, "RRF") || strings.EqualFold(functionName, "FTS_RANK") || strings.EqualFold(functionName, "ts_rank") || strings.EqualFold(functionName, "ts_rank_cd") {
 				oid = OIDFloat8
 			}
 			cols = append(cols, ColumnMeta{Name: name, TypeOID: oid})
@@ -1091,7 +1091,7 @@ func describeProjectionsLenient(db *libravdb.Database, doc *parser.QueryDoc, src
 				oid = collectionAggregateOID(doc, src, nil, nil, fn, true)
 			} else if strings.EqualFold(functionName, "string_agg") {
 				oid = OIDText
-			} else if strings.EqualFold(functionName, "RRF") || strings.EqualFold(functionName, "FTS_RANK") || strings.EqualFold(functionName, "ts_rank") || strings.EqualFold(functionName, "ts_rank_cd") {
+			} else if strings.EqualFold(functionName, "BM25") || strings.EqualFold(functionName, "RRF") || strings.EqualFold(functionName, "FTS_RANK") || strings.EqualFold(functionName, "ts_rank") || strings.EqualFold(functionName, "ts_rank_cd") {
 				oid = OIDFloat8
 			}
 			if fn.HasWindow {
@@ -1290,6 +1290,8 @@ func jsonFunctionOID(name string) uint32 {
 		"json_build_array", "jsonb_build_array", "json_build_object", "jsonb_build_object",
 		"json_populate_record", "jsonb_populate_record", "to_json", "to_jsonb":
 		return OIDJSONB
+	case "match_offsets":
+		return OIDJSON
 	case "json_typeof", "jsonb_typeof":
 		return OIDText
 	case "jsonb_array_length":
@@ -1774,6 +1776,21 @@ func inferParamOIDsFromOriginal(doc *parser.QueryDoc, src []byte, cat *catalog.C
 			continue
 		}
 		name := string(src[fn.NameStart:fn.NameEnd])
+		switch strings.ToLower(name) {
+		case "snippet", "highlight", "match_offsets", "bm25":
+			if fn.ArgsStart >= 0 && fn.ArgsStart+fn.ArgsCount <= int32(len(doc.FunctionArgs)) {
+				for j, arg := range doc.FunctionArgs[fn.ArgsStart : fn.ArgsStart+fn.ArgsCount] {
+					if pid, ok := isParam(arg); ok {
+						if j == 2 && strings.EqualFold(name, "snippet") {
+							setOID(pid, OIDInt4)
+						} else {
+							setOID(pid, OIDText)
+						}
+					}
+				}
+			}
+			continue
+		}
 		if !strings.EqualFold(name, "FTS_RANK") && !strings.EqualFold(name, "to_tsvector") && !strings.EqualFold(name, "to_tsquery") && !strings.EqualFold(name, "plainto_tsquery") && !strings.EqualFold(name, "phraseto_tsquery") && !strings.EqualFold(name, "websearch_to_tsquery") && !strings.EqualFold(name, "ts_rank") && !strings.EqualFold(name, "ts_rank_cd") {
 			continue
 		}

@@ -1176,6 +1176,49 @@ persists the positions. No DDL changes are required. If an application
 previously quoted multiple words to find alternatives, remove the quotes
 or use explicit OR to preserve that behavior.
 
+### Highlighting and snippets
+
+Use these projections on a single table with an explicit column list.
+For example, given a BM25 index named `words` on `articles.body`:
+
+```sql
+SELECT id, HIGHLIGHT(body, $q, '[', ']') AS marked,
+       SNIPPET(body, $q, 150) AS excerpt,
+       MATCH_OFFSETS(body, $q) AS spans,
+       BM25('words', $q) AS score
+FROM articles ORDER BY score DESC LIMIT 10;
+```
+
+For the text `π login token today` and query `"login token"`, the marked
+text is `π [login] [token] today`. The offsets are `[[2,7],[8,13]]`.
+
+| Projection | Result |
+| --- | --- |
+| `HIGHLIGHT(column, query [, opening, closing])` | Original text with each matching token wrapped in markers |
+| `SNIPPET(column, query, length [, opening, closing])` | A passage of up to `length` source characters with markers and an ellipsis at each truncated end |
+| `MATCH_OFFSETS(column, query)` | Ordered pairs of zero-based start and exclusive end positions in the original text |
+
+Lengths and positions count Unicode code points. In JavaScript, use
+`Array.from(text)` before slicing by these positions. Length must be a positive
+32-bit integer. The query, length and markers accept literals or bound
+parameters. Both markers default to `<mark>` and `</mark>`. Pass two empty
+strings for plain text. Source text is preserved verbatim, including any
+HTML. For untrusted content, use offsets to create escaped text nodes.
+
+Snippets favor the most complete matching tokens in a window, breaking ties
+by the shortest span and then earliest occurrence. A token longer than the
+window can be clipped. Without matches, highlighting returns the input,
+snippets start at the beginning and offsets are empty. NULL input yields NULL.
+
+These functions also work without a score projection. They do not filter
+rows. Standalone matching recognizes identifiers such as `HTTPAuthHandler`
+and marks the whole identifier for a component match. With BM25 or a BM25
+signal in RRF, the first BM25 index supplies the tokenizer. Using the same
+query allows Boolean conditions to match across indexed fields. Phrases
+and proximity matches stay within one field. Only participating tokens
+in satisfied positive branches receive markers. The engine reads original
+text for rendering and needs no separate file or index rebuild.
+
 ### Hybrid retrieval with BM25
 
 For hybrid retrieval, use BM25 as a signal in reciprocal rank fusion.

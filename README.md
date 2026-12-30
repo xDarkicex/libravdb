@@ -115,6 +115,7 @@ shows how to filter matches and combine text relevance with vector distance.
 | --- | --- |
 | Define tables, join rows, aggregate or use window functions | [Supported SQL](docs/queries/sql.md) |
 | Read SQL in batches and cancel queries | [Streaming SDK cursors](docs/queries/cursors.md) |
+| Highlight text and extract relevant passages | [Highlighting and snippets](docs/queries/sql.md#highlighting-and-snippets) |
 | Shortlist hybrid candidates | [Optional indexed hybrid retrieval](docs/queries/vector.md#optional-indexed-hybrid-retrieval) |
 | Tune hybrid rankings | [Weighted RRF](docs/queries/vector.md#weighted-reciprocal-rank-fusion) |
 | Combine terms and exclude matches | [Boolean BM25](docs/queries/sql.md#persistent-bm25-search) |

@@ -31,7 +31,7 @@ type scanTopK struct {
 
 func (e *Executor) newScanTopK(plan *optimizer.PhysicalPlan) *scanTopK {
 	k := plan.Limit + plan.Offset
-	if plan.Distinct || plan.Limit <= 0 || k <= 0 || k > 65536 {
+	if len(plan.Passages) > 0 || plan.Distinct || plan.Limit <= 0 || k <= 0 || k > 65536 {
 		return nil
 	}
 	selector := &scanTopK{limit: k, descending: plan.IsDesc, allColumns: len(plan.Projections) == 0, needVector: e.scanNeedsVector(plan)}
@@ -102,6 +102,9 @@ func scanProjectionColumns(plan *optimizer.PhysicalPlan) []string {
 	}
 	for _, projection := range plan.FTSRankProjections {
 		columns = append(columns, projection.TextColumn)
+	}
+	for _, p := range plan.Passages {
+		columns = append(columns, p.Column)
 	}
 	return columns
 }
