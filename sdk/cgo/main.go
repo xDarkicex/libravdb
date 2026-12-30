@@ -49,14 +49,21 @@ func sqlErrorJSON(err error) string {
 }
 
 var (
-	mu            sync.RWMutex
-	dbs           = make(map[int]*libravdb.Database)
-	collections   = make(map[int]*libravdb.Collection)
-	sessions      = make(map[int]sessionHandle)
-	nextDBID      = 1
-	nextColID     = 1
-	nextSessionID = 1
+	mu              sync.RWMutex
+	dbs             = make(map[int]*libravdb.Database)
+	collections     = make(map[int]*libravdb.Collection)
+	sessions        = make(map[int]sessionHandle)
+	nextDBID        = 1
+	nextColID       = 1
+	nextSessionID   = 1
+	statements      = make(map[int]statementHandle)
+	nextStatementID = 1
 )
+
+type statementHandle struct {
+	dbID int
+	stmt *libravdb.PreparedStatement
+}
 
 type sessionHandle struct {
 	edges   *edgeColumns
@@ -99,9 +106,19 @@ func CloseDB(dbID C.int) C.int {
 			delete(sessions, sessionID)
 		}
 	}
+	var pending []*libravdb.PreparedStatement
+	for key, h := range statements {
+		if h.dbID == id {
+			pending = append(pending, h.stmt)
+			delete(statements, key)
+		}
+	}
 	delete(dbs, id)
 	mu.Unlock()
 
+	for _, stmt := range pending {
+		_ = stmt.Close()
+	}
 	for _, tx := range active {
 		_ = tx.Close()
 	}
@@ -1022,7 +1039,10 @@ func DatabaseQueryWithParams(dbID C.int, sql *C.char, paramsJSON *C.char) *C.cha
 		return C.CString(sqlErrorJSON(err))
 	}
 
-	results, err := db.QueryWithParams(context.Background(), goSQL, params)
+	return sqlResultsJSON(db.QueryWithParams(context.Background(), goSQL, params))
+}
+
+func sqlResultsJSON(results *libravdb.SearchResults, err error) *C.char {
 	if err != nil {
 		return C.CString(sqlErrorJSON(err))
 	}
@@ -1032,6 +1052,61 @@ func DatabaseQueryWithParams(dbID C.int, sql *C.char, paramsJSON *C.char) *C.cha
 		return C.CString(sqlErrorJSON(fmt.Errorf("failed to marshal results: %w", err)))
 	}
 	return C.CString(string(bytes))
+}
+
+//export DatabasePrepare
+func DatabasePrepare(dbID C.int, sql *C.char) *C.char {
+	mu.RLock()
+	db := dbs[int(dbID)]
+	mu.RUnlock()
+	if db == nil {
+		return C.CString(sqlErrorJSON(fmt.Errorf("database not found")))
+	}
+	stmt, err := db.Prepare(C.GoString(sql))
+	if err != nil {
+		return C.CString(sqlErrorJSON(err))
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if dbs[int(dbID)] != db || nextStatementID > 1<<31-1 {
+		_ = stmt.Close()
+		return C.CString(sqlErrorJSON(fmt.Errorf("cannot register prepared statement")))
+	}
+	id := nextStatementID
+	nextStatementID++
+	statements[id] = statementHandle{dbID: int(dbID), stmt: stmt}
+	return C.CString(fmt.Sprintf(`{"statement_id":%d}`, id))
+}
+
+//export DatabaseExecutePrepared
+func DatabaseExecutePrepared(statementID C.int, paramsJSON *C.char) *C.char {
+	mu.RLock()
+	h := statements[int(statementID)]
+	mu.RUnlock()
+	if h.stmt == nil {
+		return C.CString(sqlErrorJSON(fmt.Errorf("prepared statement not found")))
+	}
+	params, err := queryParamsFromJSON(paramsJSON)
+	if err != nil {
+		return C.CString(sqlErrorJSON(err))
+	}
+	return sqlResultsJSON(h.stmt.Execute(context.Background(), params))
+}
+
+//export DatabaseFinalize
+func DatabaseFinalize(statementID C.int) *C.char {
+	mu.RLock()
+	h := statements[int(statementID)]
+	mu.RUnlock()
+	if h.stmt == nil {
+		return C.CString(sqlErrorJSON(fmt.Errorf("prepared statement not found")))
+	}
+	// Keep it visible to concurrent CloseDB until outstanding executions drain.
+	_ = h.stmt.Close()
+	mu.Lock()
+	delete(statements, int(statementID))
+	mu.Unlock()
+	return nil
 }
 
 //export DatabaseOpenSQLSession

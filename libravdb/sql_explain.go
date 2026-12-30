@@ -96,7 +96,7 @@ func (db *Database) executeSQLExplain(ctx context.Context, src []byte, doc *pars
 	before := sqlTrackerSnapshot(tracker)
 	started := time.Now()
 	innerSQL := string(src[doc.ExplainQueryStart:doc.ExplainQueryEnd])
-	results, err := db.queryWithBoundParamsAndConfigInternal(ctx, innerSQL, boundParams, legacyParams, sessionConfig, tracker)
+	results, err := db.queryWithBoundParamsAndConfigInternal(ctx, innerSQL, boundParams, legacyParams, sessionConfig, tracker, nil)
 	elapsed := time.Since(started)
 	if err != nil {
 		return nil, err

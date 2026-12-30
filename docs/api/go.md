@@ -26,6 +26,7 @@ complete exported surface of your checkout. See the [runnable example](../gettin
 | Task | Go entry point |
 | --- | --- |
 | Execute a statement | `db.Query(ctx, sql)` or `db.QueryWithParams(ctx, sql, params)` returns `(*SearchResults, error)`. Bind `$name` with `QueryParams{"name": value}`. Check `Results[i].ID` for record identity and `Results[i].Metadata` for projected values. See the [example](../getting-started.md). |
+| Reuse a query across calls | [Prepare a statement](#prepared-statements) with `db.Prepare(sql)`, then call `stmt.Execute(ctx, params)`. |
 | Preserve session settings across statements | `db.NewSQLSession(ctx)`, then `session.QueryWithParams(sql, params)` or `session.Exec(sql)`. Close the session when finished. |
 | Stage SQL and graph writes together | `db.BeginEpochTx(ctx)`, then `epoch.Query(ctx, sql, params)`. Finish with `Commit(ctx)` or `Rollback(ctx)`. See [epoch transactions](../queries/sql.md#epoch-transactions). |
 | Read one retained commit | `db.QueryAtLSN(ctx, lsn, sql, params, config)`. Pass nil for default settings. See [commit tokens](../queries/temporal.md#exact-commit-lsn-tokens). |
@@ -35,6 +36,39 @@ complete exported surface of your checkout. See the [runnable example](../gettin
 For PostgreSQL clients, use [`pgwire.NewServer(db, config)`](../../pgwire/api.go)
 from `github.com/xDarkicex/libravdb/pgwire`. Check [client compatibility](../queries/sql.md#client-compatibility)
 before relying on a PostgreSQL feature.
+
+### Prepared statements
+
+Use a handle for a frequently repeated query when other SQL competes for
+space in the shared 256-entry plan cache. For a small set of queries,
+`QueryWithParams` already reuses eligible plans automatically.
+
+```go
+stmt, err := db.Prepare("SELECT id, name FROM nodes WHERE id = $id")
+if err != nil {
+    return err
+}
+defer stmt.Close()
+for _, id := range ids {
+    rows, err := stmt.Execute(ctx, libravdb.QueryParams{"id": id})
+    if err != nil {
+        return err
+    }
+    fmt.Println(id, rows.Total)
+}
+```
+
+Preparation checks syntax. The first execution binds names and parameter
+types. Each handle retains up to one eligible relational or aggregate plan
+outside the shared cache. Schema changes trigger replanning. Writes and
+other ineligible statements follow the regular execution path. Every call
+uses fresh parameters and reads the current database view unless the SQL
+requests a historical snapshot.
+
+Concurrent calls can share a handle. Close it when finished to release the
+plan and SQL text. Closing waits for active executions. A handle belongs
+to its database and cannot be used after that database closes. Use the
+session API for session settings and session transactions.
 
 ## Database Lifecycle
 

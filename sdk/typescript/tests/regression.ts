@@ -1,3 +1,4 @@
+import { sqlResponse, SQLResult } from '../src/session';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -183,4 +184,40 @@ test('weighted BM25 ranks identifier matches through bound SQL', t => {
     ).results;
     assert.deepEqual(rows?.map(row => row.id), ['b', 'a']);
     assert.ok(Number(rows?.[0].metadata?.rank) > Number(rows?.[1].metadata?.rank));
+});
+
+test('prepared statements rebind, recover from errors and release native handles', t => {
+    const { db } = fixture(t);
+    db.query('CREATE TABLE docs (id TEXT PRIMARY KEY, name TEXT)');
+    assert.throws(() => db.prepare('SELECT * FROM ('), SQLError);
+    assert.throws(() => db.prepare('SELECT id FROM docs\0'), TypeError);
+    const insert = db.prepare('INSERT INTO docs (id,name) VALUES ($id,$name)');
+    for (const id of ['a','b']) insert.execute({ id, name: 'λ' + id });
+    insert.finalize();
+    insert.finalize();
+    assert.throws(() => insert.execute(), /closed/);
+    const lookup = db.prepare('SELECT id,name FROM docs WHERE id=$id');
+    assert.equal(lookup.execute({ id: 'a' }).results?.[0].metadata?.name, 'λa');
+    assert.throws(() => lookup.execute(), SQLError);
+    assert.equal(lookup.execute({ id: 'b' }).results?.[0].metadata?.name, 'λb');
+    db.close();
+    assert.throws(() => lookup.execute({ id: 'a' }), /closed/);
+    lookup.finalize();
+});
+
+test('C ABI rejects stale statement IDs after finalize and database close', t => {
+    const { db } = fixture(t);
+    db.query('CREATE TABLE docs (id TEXT PRIMARY KEY)');
+    const sql = 'SELECT id FROM docs';
+    const first = db.prepare(sql);
+    const second = db.prepare(sql);
+    const id = (s: typeof first) => (s as unknown as { id: number }).id;
+    const execute = (s: typeof first, json = '{}') =>
+        sqlResponse<SQLResult>(_lib.DatabaseExecutePrepared(id(s), json), 'native execute');
+    assert.throws(() => execute(first, '{'), SQLError);
+    first.finalize();
+    assert.throws(() => execute(first), SQLError);
+    assert.equal(execute(second).total, 0);
+    db.close();
+    assert.throws(() => execute(second), SQLError);
 });

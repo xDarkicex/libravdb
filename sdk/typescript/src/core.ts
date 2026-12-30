@@ -70,6 +70,9 @@ export const _lib = {
 
     DatabaseQuery: lib.func('DatabaseQuery', CString, ['int', 'str']),
     DatabaseQueryWithParams: lib.func('DatabaseQueryWithParams', CString, ['int', 'str', 'str']),
+    DatabasePrepare: lib.func('DatabasePrepare', CString, ['int', 'str']),
+    DatabaseExecutePrepared: lib.func('DatabaseExecutePrepared', CString, ['int', 'str']),
+    DatabaseFinalize: lib.func('DatabaseFinalize', CString, ['int']),
     DatabaseOpenSQLSession: lib.func('DatabaseOpenSQLSession', CString, ['int']),
     DatabaseSessionQuery: lib.func('DatabaseSessionQuery', CString, ['int', 'str', 'str']),
     DatabaseCloseSQLSession: lib.func('DatabaseCloseSQLSession', CString, ['int']),

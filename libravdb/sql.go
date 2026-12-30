@@ -86,6 +86,10 @@ func (db *Database) queryWithBoundParams(ctx context.Context, sql string, boundP
 }
 
 func (db *Database) queryWithBoundParamsAndConfig(ctx context.Context, sql string, boundParams *optimizer.ParameterSet, legacyParams QueryParams, sessionConfig *SessionConfig) (results *SearchResults, err error) {
+	return db.runSQL(ctx, sql, boundParams, legacyParams, sessionConfig, nil)
+}
+
+func (db *Database) runSQL(ctx context.Context, sql string, boundParams *optimizer.ParameterSet, legacyParams QueryParams, sessionConfig *SessionConfig, prepared *PreparedStatement) (results *SearchResults, err error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -113,21 +117,31 @@ func (db *Database) queryWithBoundParamsAndConfig(ctx context.Context, sql strin
 			db.recordSQLQuery(time.Since(started), results, err, tracker)
 		}()
 	}
-	return db.queryWithBoundParamsAndConfigInternal(ctx, sql, boundParams, legacyParams, sessionConfig, tracker)
+	return db.queryWithBoundParamsAndConfigInternal(ctx, sql, boundParams, legacyParams, sessionConfig, tracker, prepared)
 }
 
-func (db *Database) queryWithBoundParamsAndConfigInternal(ctx context.Context, sql string, boundParams *optimizer.ParameterSet, legacyParams QueryParams, sessionConfig *SessionConfig, tracker *sqlQueryTracker) (*SearchResults, error) {
+func (db *Database) queryWithBoundParamsAndConfigInternal(ctx context.Context, sql string, boundParams *optimizer.ParameterSet, legacyParams QueryParams, sessionConfig *SessionConfig, tracker *sqlQueryTracker, prepared *PreparedStatement) (*SearchResults, error) {
 	// Keep native SQL consistent with pgwire for PostgreSQL catalog names.
 	// The lexer accepts bare system relations (pg_indexes, pg_class, ...), but
 	// does not represent schema-qualified table expressions. Strip only the
 	// pg_catalog qualifier outside quoted SQL text before parsing.
-	sql = rewriteNativePgCatalogPrefix(sql)
-	src := []byte(sql)
+	var src []byte
+	if prepared != nil {
+		src = prepared.src
+	} else {
+		sql = rewriteNativePgCatalogPrefix(sql)
+		src = []byte(sql)
+	}
 
 	// Probe the plan cache before lexing and parsing. A cache hit used to pay a
 	// full parse only to discard the AST and reuse the stored plan.
-	if cached, ok := db.probeSQLPlanCache(sql, src, boundParams, tracker); ok {
+	if cached, ok := db.probeSQLPlanCache(prepared, sql, src, boundParams, tracker); ok {
 		return newExecutor(db).Execute(ctx, cached)
+	}
+
+	// A miss can enter rewrites and execution paths that own mutable bytes.
+	if prepared != nil {
+		src = []byte(sql)
 	}
 
 	// 1 & 2. Lex & Parse
@@ -338,11 +352,13 @@ func (db *Database) queryWithBoundParamsAndConfigInternal(ctx context.Context, s
 	// Cache slots refer to byte offsets in this exact rewritten SQL string.
 	cacheKey := sql
 	if cacheable && db.sqlPlanCache != nil {
-		if cached, ok := db.sqlPlanCache.get(cacheKey, generation, cat, boundParams, src); ok {
-			if tracker != nil {
-				tracker.planCacheHits++
+		if prepared == nil {
+			if cached, ok := db.sqlPlanCache.get(cacheKey, generation, cat, boundParams, src); ok {
+				if tracker != nil {
+					tracker.planCacheHits++
+				}
+				return newExecutor(db).Execute(ctx, cached)
 			}
-			return newExecutor(db).Execute(ctx, cached)
 		}
 		if tracker != nil {
 			tracker.planCacheMisses++
@@ -367,8 +383,13 @@ func (db *Database) queryWithBoundParamsAndConfigInternal(ctx context.Context, s
 	if err != nil {
 		return nil, fmt.Errorf("optimize error: %w", err)
 	}
-	if cacheable && (plan.Kind == optimizer.QueryKindRelational || plan.Kind == optimizer.QueryKindAggregate) && db.sqlPlanCache != nil {
-		db.sqlPlanCache.put(cacheKey, generation, cat, plan, parameterSlots)
+	if cacheable && (plan.Kind == optimizer.QueryKindRelational || plan.Kind == optimizer.QueryKindAggregate) {
+		if prepared != nil {
+			entry := newSQLPlanEntry(generation, cat, plan, parameterSlots)
+			prepared.plan.Store(&entry)
+		} else {
+			db.sqlPlanCache.put(cacheKey, generation, cat, plan, parameterSlots)
+		}
 	}
 
 	// 5. Execute Physical Plan
@@ -388,8 +409,8 @@ func (db *Database) queryWithBoundParamsAndConfigInternal(ctx context.Context, s
 //
 // Misses are not counted here: the caller falls through to the ordinary
 // post-parse probe, which owns the miss accounting.
-func (db *Database) probeSQLPlanCache(sql string, src []byte, params *optimizer.ParameterSet, tracker *sqlQueryTracker) (*optimizer.PhysicalPlan, bool) {
-	if db.sqlPlanCache == nil {
+func (db *Database) probeSQLPlanCache(prepared *PreparedStatement, sql string, src []byte, params *optimizer.ParameterSet, tracker *sqlQueryTracker) (*optimizer.PhysicalPlan, bool) {
+	if prepared == nil && db.sqlPlanCache == nil {
 		return nil, false
 	}
 	db.mu.RLock()
@@ -399,7 +420,19 @@ func (db *Database) probeSQLPlanCache(sql string, src []byte, params *optimizer.
 	if cat == nil {
 		return nil, false
 	}
-	cached, ok := db.sqlPlanCache.get(sql, generation, cat, params, src)
+	var cached *optimizer.PhysicalPlan
+	var ok bool
+	if prepared != nil {
+		// A handle owns one immutable plan. Validate it against the same
+		// catalog snapshot as a shared hit before binding caller values.
+		entry := prepared.plan.Load()
+		if entry == nil || entry.generation != generation || entry.catalog != cat {
+			return nil, false
+		}
+		cached, ok = entry.bind(params, src)
+	} else {
+		cached, ok = db.sqlPlanCache.get(sql, generation, cat, params, src)
+	}
 	if ok && tracker != nil {
 		tracker.planCacheHits++
 	}
@@ -408,6 +441,9 @@ func (db *Database) probeSQLPlanCache(sql string, src []byte, params *optimizer.
 
 func rewriteNativePgCatalogPrefix(query string) string {
 	const prefix = "pg_catalog."
+	if !strings.Contains(query, ".") {
+		return query
+	}
 	var rewritten strings.Builder
 	rewritten.Grow(len(query))
 	inSingleQuote := false

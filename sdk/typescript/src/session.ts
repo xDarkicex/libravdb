@@ -125,3 +125,21 @@ export class SQLSession {
         checkStatus(_lib.DatabaseCloseSQLSession(this.id), 'Close SQL session');
     }
 }
+
+export class PreparedStatement {
+    private closed = false;
+
+    /** @internal Use LibraVDB.prepare(). */
+    constructor(private readonly id: number, private readonly ownerClosed: () => boolean) {}
+
+    execute(params: QueryParams = {}): SQLResult {
+        if (this.closed || this.ownerClosed()) throw new Error('Prepared statement is closed');
+        return sqlResponse(_lib.DatabaseExecutePrepared(this.id, JSON.stringify(params)), 'Execute prepared');
+    }
+
+    finalize(): void {
+        if (this.closed || this.ownerClosed()) return;
+        checkStatus(_lib.DatabaseFinalize(this.id), 'Finalize');
+        this.closed = true;
+    }
+}

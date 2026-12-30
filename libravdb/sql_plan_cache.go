@@ -70,6 +70,10 @@ func (c *sqlPlanCache) get(key string, generation uint64, cat *catalog.Catalog, 
 		}
 		return nil, false
 	}
+	return entry.bind(params, src)
+}
+
+func (entry *sqlPlanCacheEntry) bind(params *optimizer.ParameterSet, src []byte) (*optimizer.PhysicalPlan, bool) {
 	clone := cloneCachedSQLPlan(entry.plan)
 	for _, slot := range entry.parameterSlots {
 		if params == nil {
@@ -126,7 +130,11 @@ func (c *sqlPlanCache) put(key string, generation uint64, cat *catalog.Catalog, 
 			break
 		}
 	}
-	c.entries[key] = sqlPlanCacheEntry{
+	c.entries[key] = newSQLPlanEntry(generation, cat, plan, parameterSlots)
+}
+
+func newSQLPlanEntry(generation uint64, cat *catalog.Catalog, plan *optimizer.PhysicalPlan, parameterSlots []sqlPlanParameterSlot) sqlPlanCacheEntry {
+	return sqlPlanCacheEntry{
 		catalog:        cat,
 		generation:     generation,
 		parameterSlots: append([]sqlPlanParameterSlot(nil), parameterSlots...),

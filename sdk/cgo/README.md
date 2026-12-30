@@ -30,3 +30,12 @@ The bridge exports functions covering 100% of the public LibraVDB API, categoriz
 - **Optimistic Concurrency Control (OCC)**: `UpdateVectorIfVersion`, `DeleteVectorIfVersion`
 - **Query & Scan**: `QueryVector` (with JSON AST filtering), `ScanCollection`
 - **Advanced Collection Storage**: `EnableMemoryMapping`, `DisableMemoryMapping`, `SaveIndex`, `LoadIndex`
+
+## Prepared statements
+
+1. Call `DatabasePrepare(dbID, sql)` and read the integer `statement_id` from the returned JSON.
+2. Call `DatabaseExecutePrepared(statementID, paramsJSON)` for each execution. The parameter object, results and SQL error envelope follow `DatabaseQueryWithParams`.
+3. Call `DatabaseFinalize(statementID)` once. Success returns NULL. Invalid IDs return a JSON error. `CloseDB` releases any remaining handles for that database.
+
+Release every non-NULL response with `FreeString`, including errors.
+[Plan reuse and lifecycle](../../docs/api/go.md#prepared-statements) follow the Go API.

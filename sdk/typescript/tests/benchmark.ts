@@ -46,6 +46,30 @@ try {
                 assert.equal(hits, size);
             });
         }
+        for (const count of [193, 512]) {
+            const queries = Array.from({length: count}, (_, i) =>
+                `SELECT id, name AS field${i} FROM docs WHERE id=$id`);
+            const statements = queries.map(sql => db.prepare(sql));
+            try {
+                for (const prepared of [false, true]) {
+                    let offset = 0;
+                    const batch = () => {
+                        let hits = 0;
+                        for (const id of ids) {
+                            const i = offset++ % count;
+                            hits += (prepared ? statements[i].execute({id}) :
+                                db.queryWithParams(queries[i], {id})).total;
+                        }
+                        assert.equal(hits, size);
+                    };
+                    batch();
+                    batch();
+                    measure((prepared ? 'Prepared ' : 'Query ') + count + ' statements', batch);
+                }
+            } finally {
+                for (const stmt of statements) stmt.finalize();
+            }
+        }
         // Compare the same upsert and commit semantics on existing rows.
         const sql = 'INSERT INTO docs (id,name) VALUES ($id,$name) ON CONFLICT (id) DO UPDATE SET name=EXCLUDED.name';
         measure('SQL upsert + commit', () => db.transaction(s => {

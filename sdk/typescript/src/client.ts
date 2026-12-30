@@ -1,5 +1,5 @@
 import { _lib, _from_c_string } from './core';
-import { SQLSession, SQLResult, QueryParams, cString, sqlResponse } from './session';
+import { PreparedStatement, SQLSession, SQLResult, QueryParams, cString, sqlResponse } from './session';
 import { Filter } from './filters';
 
 function version(value: number | bigint): number | bigint {
@@ -354,6 +354,12 @@ export class LibraVDB {
 
     queryWithParams(sql: string, params: QueryParams): SQLResult {
         return sqlResponse(_lib.DatabaseQueryWithParams(this.handle, cString(sql), JSON.stringify(params)), 'QueryWithParams');
+    }
+
+    prepare(sql: string): PreparedStatement {
+        const { statement_id } = sqlResponse<{ statement_id: number }>(
+            _lib.DatabasePrepare(this.handle, cString(sql)), 'Prepare');
+        return new PreparedStatement(statement_id, () => this.handle < 0);
     }
 
     openSQLSession(): SQLSession {

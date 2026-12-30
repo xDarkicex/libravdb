@@ -2,6 +2,15 @@
 
 All releases follow [Go module versioning](https://go.dev/doc/modules/version-numbers). The Go module path is `github.com/xDarkicex/libravdb` (major version 1). Human release numbers are mapped to Go module versions below.
 
+## 1.6.65 - 2026-12-30
+
+### Native prepared statements
+
+- Add [Go prepared statements](docs/api/go.md#prepared-statements), C `DatabasePrepare`, `DatabaseExecutePrepared` and `DatabaseFinalize`, and TypeScript `db.prepare(sql)`, `stmt.execute(params)` and `stmt.finalize()`. Rebind on every execution and replan after schema changes. Each handle can retain one eligible read plan outside the shared 256-entry cache.
+- Skip catalog qualifier rewriting for SQL without a dot. Ordinary point, file and filtered lookups took 10–22% less time than v1.6.64 on an Apple M2.
+- With 512 rotating SQL strings, prepared lookups took 2.58 µs versus 4.04 µs for ordinary calls in this release. At 193 strings both were about 2.2 µs. These are medians of five warm Go runs, excluding preparation. Run `go test ./libravdb -run '^$' -bench '^Benchmark(NativeStatement|StatementWorkingSet)$' -benchmem -count=5` or `npm run bench` in `sdk/typescript` for the SDK comparison.
+- Cover concurrent execution, cache eviction, schema and snapshot changes, peer writes, hybrid ranking, errors and closed handles in regression tests.
+
 ## 1.6.64 - 2026-12-30
 
 ### Exact BM25 and vector retrieval

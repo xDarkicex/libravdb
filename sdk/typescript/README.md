@@ -46,6 +46,27 @@ For manual control, open `const session = db.openSQLSession()`. Call `session.be
 
 `total` reports affected rows for ordinary DML. `latestCommitLSN()` returns a bigint. Query parameters use JSON, so numeric inputs must fit JavaScript's precision. Conditional vector updates and deletes accept a bigint for the full uint64 version range.
 
+## Prepared statements
+
+Call `prepare` once and send fresh named parameters on each execution.
+The handle belongs to the database. Use a session for transaction work.
+
+```ts
+const lookup = db.prepare('SELECT id FROM docs WHERE id = $id');
+try {
+    for (const id of ['a', 'b']) {
+        console.log(lookup.execute({ id }).results);
+    }
+} finally {
+    lookup.finalize();
+}
+```
+
+The first execution plans the query. Eligible reads keep a private plan
+across shared cache evictions. Writes and complex queries still use normal
+execution. Finalize each handle to release native memory. Closing the
+database also releases outstanding handles.
+
 ## Batch writers
 
 All three writers require an active epoch. `upsertRows` accepts uniform objects for metadata tables with an explicit string `id` primary key. Use `null` for SQL NULL. On conflict only supplied fields change.
@@ -81,4 +102,4 @@ Use `containsAny`, `containsAll` or `exactMatch` for array fields. `contains` ch
 
 ## Benchmark
 
-`npm run bench` reports medians for 11 samples of 256 items after two warmups. It compares database and session lookups, then individual SQL upserts and one batch upsert with the same commit boundary. Graph measurements include staging and rollback so repeated samples start with no edges. They exclude durable commit time.
+`npm run bench` reports medians for 11 samples of 256 items after two warmups. It compares database and session lookups, ordinary and prepared reads across 193 and 512 SQL strings, then individual SQL upserts and one batch upsert with the same commit boundary. Graph measurements include staging and rollback so repeated samples start with no edges. They exclude durable commit time.
