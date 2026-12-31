@@ -311,3 +311,24 @@ func TestLiteralGraphEdgesFallback(t *testing.T) {
 		t.Fatalf("fallback %+v", r.Results)
 	}
 }
+
+func BenchmarkGraphPropertyBatch(b *testing.B) {
+	db := conflictScaleDB(b, 0)
+	const n = 4096
+	batch, _ := benchEdgeRows(n)
+	s, err := db.NewSQLSession(context.Background())
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer s.Close()
+	conflictSQL(b, db, "CREATE GRAPH TABLE bench_graph (id TEXT PRIMARY KEY)")
+	conflictSQL(b, db, "CREATE EDGE TYPE IF NOT EXISTS BENCH_EDGE")
+	for i := 0; i < n; i += 256 {
+		conflictSQL(b, db, "INSERT INTO bench_graph (id) VALUES ('"+strings.Join(batch.Targets[i:i+256], "'),('")+"')")
+	}
+	for i := range batch.Targets {
+		batch.Sources[i] = batch.Targets[i/8]
+		batch.Properties = append(batch.Properties, []byte(`{"sites":[{"line":42,"site":"s19384","ord":`+strconv.Itoa(i)+`}]}`))
+	}
+	b.Run("stage", func(b *testing.B) { benchEdgeStage(b, s, func() error { return s.AddGraphEdges(batch) }) })
+}

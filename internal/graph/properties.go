@@ -63,6 +63,12 @@ type EdgePropertyValue struct {
 // be a canonical JSON object: graph predicates bind to top-level object
 // properties. Top-level arrays/scalars are rejected so r.field is unambiguous.
 func NormalizeEdgeProperties(raw []byte) ([]byte, error) {
+	return NormalizeEdgePropertiesInto(nil, raw)
+}
+
+// NormalizeEdgePropertiesInto reuses empty caller-owned storage. The caller
+// must keep the result alive and disjoint from raw and other envelopes.
+func NormalizeEdgePropertiesInto(dst, raw []byte) ([]byte, error) {
 	raw = bytes.TrimSpace(raw)
 	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
 		return nil, nil
@@ -82,13 +88,24 @@ func NormalizeEdgeProperties(raw []byte) ([]byte, error) {
 	if root.Type() != apexjson.TypeObject {
 		return nil, fmt.Errorf("edge properties must be a JSON object")
 	}
+	return encodePropertyObject(dst, root, len(raw)+1)
+}
+
+func encodePropertyObject(dst []byte, root apexjson.Value, size int) ([]byte, error) {
+	if cap(dst) < size {
+		dst = make([]byte, 0, size)
+	}
+	out := append(dst[:0], EdgePropertyEncodingVersion)
+	if encoded, ok := appendSmallProperty(out, root, 0); ok {
+		return encoded, nil
+	}
+	// Wide or duplicate-key objects use the original last-key-wins codec.
 	object, ok := edgePropertyNative(root)
 	if !ok {
 		return nil, fmt.Errorf("edge properties contain an unsupported value")
 	}
-	out := make([]byte, 1, len(raw)+1)
-	out[0] = EdgePropertyEncodingVersion
-	out, err = apexjson.AppendMarshal(out, object)
+
+	out, err := apexjson.AppendMarshal(out, object)
 	if err != nil {
 		return nil, fmt.Errorf("encode edge properties: %w", err)
 	}

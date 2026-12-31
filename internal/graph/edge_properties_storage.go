@@ -54,6 +54,18 @@ func (g *graphStore) appendPropertyBytes(head *EdgeTablePage, properties []byte,
 	if head.PropertyTail != 0 && last == nil {
 		return 0, fmt.Errorf("missing edge property tail page %d", head.PropertyTail)
 	}
+	if last != nil && len(properties)+4 <= EdgePropertyPageDataSize-int(last.Used) {
+		ref := makePropertyRef(head.PropertyTail, last.Used)
+		dst := last.Data[last.Used:]
+		binary.LittleEndian.PutUint32(dst, uint32(len(properties)))
+		copy(dst[4:], properties)
+		last.Used += uint32(4 + len(properties))
+		return ref, nil
+	}
+	return g.appendSpanningProperty(head, last, properties, pool, shard)
+}
+
+func (g *graphStore) appendSpanningProperty(head *EdgeTablePage, last *EdgePropertyPage, properties []byte, pool *memory.ShardedFreeList, shard int) (uint64, error) {
 	var prefix [4]byte
 	binary.LittleEndian.PutUint32(prefix[:], uint32(len(properties)))
 	var ref uint64

@@ -35,3 +35,35 @@ func TestOrderedAddsTransition(t *testing.T) {
 		t.Fatalf("remaining adds %+v", adds)
 	}
 }
+
+func TestTakePreparedEdgesOwnership(t *testing.T) {
+	tx := &Txn{collection: "test"}
+	rows := []storage.GraphEdgeOp{
+		{Collection: "test", Src: 1, Tgt: 2, Kind: 1},
+		{Collection: "test", Src: 2, Tgt: 3, Kind: 1, Properties: []byte{0}},
+	}
+	if err := tx.TakePreparedEdges(rows); err == nil || tx.StagedLen() != 0 {
+		t.Fatal("invalid envelope published a prefix")
+	}
+	rows[1].Properties = nil
+	if err := tx.TakePreparedEdges(rows); err != nil {
+		t.Fatal(err)
+	}
+	if &tx.adds[0] != &rows[0] {
+		t.Fatal("first batch was copied")
+	}
+	checkTakenEdgeOrder(t, tx)
+}
+
+func checkTakenEdgeOrder(t *testing.T, tx *Txn) {
+	if err := tx.RemoveEdge(1, 2, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.TakePreparedEdges([]storage.GraphEdgeOp{{Collection: "test", Src: 3, Tgt: 4, Kind: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	ops := tx.OrderedStagedOps()
+	if len(ops) != 4 || ops[2].Kind != StagedGraphEdgeRemove || ops[3].Src != 3 {
+		t.Fatalf("mixed transaction lost order: %+v", ops)
+	}
+}

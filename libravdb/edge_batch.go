@@ -94,12 +94,15 @@ type edgeEndpoint struct {
 }
 
 type edgeScratch struct {
-	mu    sync.Mutex
-	nodes map[endpointKey]edgeEndpoint
-	kinds map[string]uint8
-	rows  []storage.GraphEdgeOp
-	names []string
-	owner *Collection
+	mu         sync.Mutex
+	nodes      map[endpointKey]edgeEndpoint
+	single     map[string]edgeEndpoint
+	kinds      map[string]uint8
+	rows       []storage.GraphEdgeOp
+	names      []string
+	owner      *Collection
+	lastSource endpointKey
+	source     edgeEndpoint
 }
 
 // SQLSession holds its lock while transferring empty buffers at epoch
@@ -112,10 +115,20 @@ func (w *edgeScratch) moveBuffers(dst *edgeScratch) {
 }
 
 func (w *edgeScratch) reset() {
+	w.single = nil
+	if len(w.nodes) > 65536 {
+		w.nodes = nil
+	}
+	w.lastSource = endpointKey{}
+	w.source = edgeEndpoint{}
 	clear(w.nodes)
 	clear(w.kinds)
-	clear(w.rows)
-	w.rows = w.rows[:0]
+	if cap(w.rows) > 1024 {
+		w.rows = nil
+	} else {
+		clear(w.rows)
+		w.rows = w.rows[:0]
+	}
 	w.owner = nil
 	w.names = nil
 	w.mu.Unlock()
@@ -137,39 +150,53 @@ func (e *Executor) insertEdges(ctx context.Context, b edgeInput) error {
 	}
 	w.mu.Lock()
 	defer w.reset()
-	if w.nodes == nil {
-		w.nodes = make(map[endpointKey]edgeEndpoint, min(len(b.Targets)+1, 1024))
-		w.kinds = make(map[string]uint8)
-	}
-	if b.SourceTables == nil && b.fanout == nil {
-		w.names = e.db.graphCollectionNames("")
-	}
+	w.initLookup(e.db, b)
 	if err := w.prepare(ctx, e.db, b); err != nil {
 		return err
 	}
 	return w.publish(ctx, ep)
 }
 
+func (w *edgeScratch) initLookup(db *Database, b edgeInput) {
+	if w.kinds == nil {
+		w.kinds = make(map[string]uint8)
+	}
+	if b.SourceTables == nil && b.fanout == nil {
+		w.names = db.graphCollectionNames("")
+	}
+	// A single candidate table makes the ID alone an unambiguous key.
+	if len(w.names) == 1 && len(b.Targets) >= 1024 {
+		w.single = make(map[string]edgeEndpoint, min(len(b.Targets), 65536))
+		return
+	}
+	if w.nodes == nil {
+		w.nodes = make(map[endpointKey]edgeEndpoint, min(len(b.Targets)+1, 1024))
+	}
+}
+
 func (w *edgeScratch) prepare(ctx context.Context, db *Database, b edgeInput) error {
-	w.rows = slices.Grow(w.rows, len(b.Targets))
-	for i, target := range b.Targets {
+	n := len(b.Targets)
+	w.rows = slices.Grow(w.rows, n)[:n]
+	if len(b.Properties) >= parallelPropertyThreshold {
+		return w.prepareLarge(ctx, db, b)
+	}
+	for i := range b.Targets {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		var raw []byte
-		if b.Properties != nil {
-			raw = b.Properties[i]
+		row, err := w.resolveRow(ctx, db, b.fields(i), b.Targets[i])
+		if err == nil && b.Properties != nil {
+			row.Properties, err = graph.NormalizeEdgeProperties(b.Properties[i])
 		}
-		row, err := w.resolveRow(ctx, db, b.fields(i), target, raw)
 		if err != nil {
 			return fmt.Errorf("GRAPH_EDGES row %d: %w", i+1, err)
 		}
-		w.rows = append(w.rows, row)
+		w.rows[i] = row
 	}
 	return ctx.Err()
 }
 
-func (w *edgeScratch) resolveRow(ctx context.Context, db *Database, f edgeFields, target string, raw []byte) (storage.GraphEdgeOp, error) {
+func (w *edgeScratch) resolveRow(ctx context.Context, db *Database, f edgeFields, target string) (storage.GraphEdgeOp, error) {
 	var r storage.GraphEdgeOp
 	if !f.valid(target, w.names != nil) {
 		return r, fmt.Errorf("empty graph endpoint or table")
@@ -178,7 +205,7 @@ func (w *edgeScratch) resolveRow(ctx context.Context, db *Database, f edgeFields
 	if r.Kind == 0 {
 		return r, fmt.Errorf("unknown edge kind %q", f.kind)
 	}
-	a, err := w.lookup(ctx, db, endpointKey{f.st, f.src})
+	a, err := w.lookupSource(ctx, db, endpointKey{f.st, f.src})
 	if err != nil {
 		return r, fmt.Errorf("resolving source node %q: %w", f.src, err)
 	}
@@ -196,8 +223,18 @@ func (w *edgeScratch) resolveRow(ctx context.Context, db *Database, f edgeFields
 	r.Src = a.id
 	r.Tgt = z.id
 	r.Weight = 1
-	r.Properties, err = graph.NormalizeEdgeProperties(raw)
-	return r, err
+	return r, nil
+}
+
+func (w *edgeScratch) lookupSource(ctx context.Context, db *Database, key endpointKey) (edgeEndpoint, error) {
+	if w.lastSource == key {
+		return w.source, nil
+	}
+	v, err := w.lookup(ctx, db, key)
+	if err == nil {
+		w.lastSource, w.source = key, v
+	}
+	return v, err
 }
 
 func sameEdgeGraph(a, b *Collection) bool {
@@ -210,6 +247,23 @@ func sameEdgeGraph(a, b *Collection) bool {
 }
 
 func (w *edgeScratch) lookup(ctx context.Context, db *Database, key endpointKey) (edgeEndpoint, error) {
+	if w.single != nil {
+		if v, ok := w.single[key.id]; ok {
+			return v, nil
+		}
+		v, err := lookupEdgeNode(ctx, db, w.names[0], key.id)
+		if errors.Is(err, ErrRecordNotFound) {
+			return edgeEndpoint{}, fmt.Errorf("%w: %s", ErrRecordNotFound, key.id)
+		}
+		if err == nil {
+			w.single[key.id] = v
+		}
+		return v, err
+	}
+	return w.lookupQualified(ctx, db, key)
+}
+
+func (w *edgeScratch) lookupQualified(ctx context.Context, db *Database, key endpointKey) (edgeEndpoint, error) {
 	if v, ok := w.nodes[key]; ok {
 		return v, nil
 	}
@@ -275,10 +329,19 @@ func (w *edgeScratch) publish(ctx context.Context, ep *EpochTx) error {
 		if err != nil {
 			return err
 		}
-		if err = tx.AppendPreparedEdges(w.rows); err != nil {
+		n := len(w.rows)
+		if n > 1024 {
+			err = tx.TakePreparedEdges(w.rows)
+			if err == nil {
+				w.rows = nil
+			}
+		} else {
+			err = tx.AppendPreparedEdges(w.rows)
+		}
+		if err != nil {
 			return err
 		}
-		ep.generation += uint64(len(w.rows))
+		ep.generation += uint64(n)
 		return nil
 	}
 	tx := w.owner.GetGraph().BeginTxn()

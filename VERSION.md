@@ -1,7 +1,7 @@
-# LibraVDB 1.6.80
+# LibraVDB 1.6.81
 
-The Go module tag is `v1.6.80`. The TypeScript and Python SDKs use version `1.6.80` and the same native engine.
+The Go module tag is `v1.6.81`. The TypeScript and Python SDKs use version `1.6.81` and the same native engine.
 
-[Transaction-bound prepared handles](docs/api/go.md#transaction-bound-prepared-handles) let Go, Python and TypeScript applications prepare SQL inside an active epoch. Handles see staged changes and expire when the transaction ends. Rebuild native SDK libraries when upgrading from source.
+Large graph edge batches now resolve endpoints while up to eight workers normalize JSON properties. Existing `SQLSession.AddGraphEdges` callers receive the improvements automatically. Each relationship remains available to Cypher `MATCH` in both directions. No database migration is required.
 
-See the [changelog](CHANGELOG.md) and [Python installation instructions](sdk/python/README.md).
+Rebuild native SDK libraries when upgrading from source. See the [changelog](CHANGELOG.md) and [Python installation instructions](sdk/python/README.md).

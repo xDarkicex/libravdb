@@ -2,6 +2,15 @@
 
 All releases follow [Go module versioning](https://go.dev/doc/modules/version-numbers). The Go module path is `github.com/xDarkicex/libravdb` (major version 1). Human release numbers are mapped to Go module versions below.
 
+## 1.6.81 - 2026-12-30
+
+### Faster staging for native graph edge batches
+
+- Normalize JSON properties concurrently with endpoint resolution for batches of at least 1,024 edges with a property column. Validation preserves input order, reports the first invalid row and stages the whole batch atomically.
+- Reuse consecutive source lookups and skip snapshot reads when an epoch mutation determines endpoint visibility. Large unqualified batches with one graph table use a smaller ID cache.
+- Encode small property objects directly from parsed JSON, reuse property storage across rows and transfer large batches into empty transaction logs. Existing property envelopes, WAL records and graph pages remain compatible.
+- Added the 4,096-edge `BenchmarkGraphPropertyBatch` staging benchmark and regression tests for canonical bytes, error ordering, rollback and bidirectional Cypher traversal after reopen.
+
 ## 1.6.80 - 2026-12-30
 
 ### Transaction-bound prepared handles

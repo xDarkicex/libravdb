@@ -259,8 +259,7 @@ func (e *EpochTx) rewindGraphs(sp epochSavepoint) error {
 	// in original append order. Never replay grouped by kind — edge
 	// add/remove sequences are semantically observable.
 	for colName, gtx := range e.graphs {
-		orderedOps := gtx.OrderedStagedOps()
-		survivingLen := min(sp.graphOpLen[colName], len(orderedOps))
+		survivingLen := min(sp.graphOpLen[colName], gtx.StagedLen())
 
 		// If no operations survive and no graph transaction existed at
 		// the savepoint, remove the graph transaction entirely.
@@ -269,7 +268,7 @@ func (e *EpochTx) rewindGraphs(sp epochSavepoint) error {
 			continue
 		}
 
-		surviving := orderedOps[:survivingLen]
+		surviving := gtx.OrderedStagedOps()[:survivingLen]
 
 		col, cerr := e.db.GetCollection(colName)
 		if cerr != nil {
@@ -663,14 +662,17 @@ func (e *EpochTx) recordVisible(ctx context.Context, collection, id string) (boo
 }
 
 func (col *Collection) visibleEndpoint(ctx context.Context, id string, snapshotLSN uint64, recordTx *transaction) (bool, error) {
-	visible, err := col.endpointAt(ctx, id, snapshotLSN)
-	if err != nil {
+	// A staged mutation already determines visibility, including deletes
+	// and both sides of a rename. Only unchanged keys need a snapshot read.
+	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	if recordTx == nil {
-		return visible, nil
+	if recordTx != nil {
+		if visible, known := recordTx.stagedEndpoint(col.name, id); known {
+			return visible, nil
+		}
 	}
-	return recordTx.endpointVisible(col.name, id, visible), nil
+	return col.endpointAt(ctx, id, snapshotLSN)
 }
 
 func (col *Collection) endpointAt(ctx context.Context, id string, lsn uint64) (bool, error) {
@@ -697,11 +699,11 @@ func (col *Collection) endpointAt(ctx context.Context, id string, lsn uint64) (b
 // Replay each new mutation once, even when both endpoints of every edge
 // are checked. Updates cannot create or remove an endpoint. A savepoint
 // rollback invalidates the index if it discards already indexed mutations.
-func (tx *transaction) endpointVisible(collection, id string, base bool) bool {
+func (tx *transaction) stagedEndpoint(collection, id string) (bool, bool) {
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
 	if len(tx.ops) == 0 {
-		return base
+		return false, false
 	}
 	if tx.endpoints == nil {
 		tx.endpoints = make(map[endpointKey]bool, len(tx.ops))
@@ -719,10 +721,8 @@ func (tx *transaction) endpointVisible(collection, id string, base bool) bool {
 			tx.endpoints[key] = true
 		}
 	}
-	if visible, ok := tx.endpoints[endpointKey{collection, id}]; ok {
-		return visible
-	}
-	return base
+	visible, ok := tx.endpoints[endpointKey{collection, id}]
+	return visible, ok
 }
 
 // Query executes a SQL statement against this epoch context. Graph traversal

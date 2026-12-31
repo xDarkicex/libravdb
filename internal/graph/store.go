@@ -2609,6 +2609,16 @@ func (t *Txn) claimEdge(owners map[edgeTemporalKey]*Txn, op storage.GraphEdgeOp)
 // AppendPreparedEdges takes ownership of normalized property buffers. Check
 // everything before extending the log, so a rejected batch stages no prefix.
 func (t *Txn) AppendPreparedEdges(rows []storage.GraphEdgeOp) error {
+	return t.appendPrepared(rows, false)
+}
+
+// TakePreparedEdges transfers exclusive ownership of rows on success.
+// The first large batch can serve directly as the transaction log.
+func (t *Txn) TakePreparedEdges(rows []storage.GraphEdgeOp) error {
+	return t.appendPrepared(rows, true)
+}
+
+func (t *Txn) appendPrepared(rows []storage.GraphEdgeOp, take bool) error {
 	if t.isClosed() {
 		return fmt.Errorf("graph transaction is closed")
 	}
@@ -2617,7 +2627,11 @@ func (t *Txn) AppendPreparedEdges(rows []storage.GraphEdgeOp) error {
 			return fmt.Errorf("invalid edge property envelope")
 		}
 	}
-	t.adds = append(t.adds, rows...)
+	if take && len(t.adds) == 0 && cap(t.adds) < len(rows) {
+		t.adds = rows
+	} else {
+		t.adds = append(t.adds, rows...)
+	}
 	if t.orderedOps != nil {
 		t.orderedOps = appendOrderedAdds(t.orderedOps, rows)
 	}
