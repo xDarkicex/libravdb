@@ -32,6 +32,9 @@ func (q *cypherMultiPathQuery) tableAnchorLookup(c *Collection, epoch *EpochTx) 
 		return nil, nil
 	}
 	p := s.paths[0]
+	if p.named != nil && p.named.shortest {
+		return q.shortestAnchor(engine, c, epoch, p)
+	}
 	if len(p.edges) > 0 {
 		lookup, err := q.chainAnchor(engine, c, epoch, s)
 		if lookup != nil || err != nil || len(p.edges) > 1 {
@@ -148,4 +151,32 @@ func (q *cypherMultiPathQuery) tableEndpoint(node uint64, t *tableAnchor) (Recor
 	r := q.rememberGraphRecord(node, tr)
 	q.nodeOwners[node] = t.target
 	return r, true, nil
+}
+
+// Intermediate vertices can cross table boundaries even when both labels
+// agree. Only a single graph owner makes every hop and destination ID local.
+func (q *cypherMultiPathQuery) shortestAnchor(engine *singlefile.Engine, c *Collection, epoch *EpochTx, p cypherMultiPathPlan) (*anchoredGraphRead, error) {
+	if len(p.vertices) != 2 || q.stages[0].where.Kind != parser.NodeKindUnknown {
+		return nil, nil
+	}
+	_, shared := c.GetGraph().(*collectionGraph)
+	if !shared || len(q.db.graphCollectionNames(c.name)) != 1 {
+		return nil, nil
+	}
+	id, source := shortestKey(p.vertices[0], c.name)
+	_, target := shortestKey(p.vertices[1], c.name)
+	if !source || !target {
+		return nil, nil
+	}
+	snapshot := epoch.SnapshotLSN()
+	rec, node, count, current, err := engine.CurrentGraphPoint(c.name, id, 0, snapshot, "", "")
+	if err != nil || !current {
+		return nil, err
+	}
+	return &anchoredGraphRead{table: &tableAnchor{engine: engine, target: c.name}, reader: engine, snapshot: snapshot, count: count, node: node, anchor: rec}, nil
+}
+
+func shortestKey(v cypherMultiPathVertex, table string) (string, bool) {
+	id, ok := v.properties["id"].(string)
+	return id, ok && len(v.labels) == 1 && v.labels[0] == table && len(v.dynamic) == 0
 }

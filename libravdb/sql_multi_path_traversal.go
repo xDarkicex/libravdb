@@ -81,7 +81,11 @@ func (q *cypherMultiPathQuery) forEachCypherHop(stage, path int, node uint64, ed
 				continue
 			}
 			target, kind := view.Edge.Target, view.Edge.GetKind()
-			if _, visible := q.records[target]; !visible {
+			_, visible, err := q.graphRecord(target)
+			if err != nil {
+				return err
+			}
+			if !visible {
 				continue
 			}
 			undirected := q.graph.IsEdgeKindUndirected(kind)
@@ -300,7 +304,8 @@ func (q *cypherMultiPathQuery) searchShortestFrom(stageIndex, pathIndex int, sta
 				return err
 			}
 			if passes {
-				if err := q.emitShortestPath(stageIndex, pathIndex, endVertex.alias, endBound, steps, i, used); err != nil || endBound {
+				// A point-anchored shortest path has one unique destination.
+				if err := q.emitShortestPath(stageIndex, pathIndex, endVertex.alias, endBound, steps, i, used); err != nil || endBound || q.lookup != nil {
 					return err
 				}
 			} else if endBound {

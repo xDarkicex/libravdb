@@ -2,6 +2,14 @@
 
 All releases follow [Go module versioning](https://go.dev/doc/modules/version-numbers). The Go module path is `github.com/xDarkicex/libravdb` (major version 1). Human release numbers are mapped to Go module versions below.
 
+## 1.6.84 - 2026-12-30
+
+### Lower memory use for keyed shortest paths
+
+- Use an indexed source lookup for eligible `shortestPath` queries with two labeled string IDs in a single graph table. Read visible neighbors on demand and stop when breadth-first search finds the unique destination.
+- Preserve the scan for historical snapshots, transaction overlays, finite work budgets and graphs with multiple owners. Retry against the pinned snapshot if a concurrent commit invalidates a point read.
+- Add snapshot parity and allocation regression tests. In six paired one-hop Libra Code runs on 1,084,401 vertices, median peak RSS fell from 4,254 MiB to 128 MiB and median wall time fell from 4.56 s to 145 ms. The returned path was identical in every run.
+
 ## 1.6.83 - 2026-12-30
 
 ### Compact record storage
