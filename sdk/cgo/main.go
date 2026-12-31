@@ -66,9 +66,10 @@ type statementHandle struct {
 }
 
 type sessionHandle struct {
-	edges   *edgeColumns
-	dbID    int
-	session *libravdb.SQLSession
+	prepared map[int]*libravdb.SessionStatement
+	edges    *edgeColumns
+	dbID     int
+	session  *libravdb.SQLSession
 }
 
 //export OpenDB
@@ -1136,9 +1137,14 @@ func DatabaseOpenSQLSession(dbID C.int) *C.char {
 		return C.CString(sqlErrorJSON(err))
 	}
 	mu.Lock()
+	if dbs[int(dbID)] != db || nextSessionID > 1<<31-1 {
+		mu.Unlock()
+		_ = session.Close()
+		return C.CString(sqlErrorJSON(fmt.Errorf("cannot register session")))
+	}
 	id := nextSessionID
 	nextSessionID++
-	sessions[id] = sessionHandle{dbID: int(dbID), session: session, edges: new(edgeColumns)}
+	sessions[id] = sessionHandle{dbID: int(dbID), session: session, edges: new(edgeColumns), prepared: make(map[int]*libravdb.SessionStatement)}
 	mu.Unlock()
 
 	payload, marshalErr := apexjson.Marshal(map[string]interface{}{
@@ -1149,6 +1155,58 @@ func DatabaseOpenSQLSession(dbID C.int) *C.char {
 		return C.CString(sqlErrorJSON(fmt.Errorf("failed to marshal epoch response: %w", marshalErr)))
 	}
 	return C.CString(string(payload))
+}
+
+//export DatabaseSessionPrepare
+func DatabaseSessionPrepare(sessionID C.int, sql *C.char) *C.char {
+	mu.RLock()
+	h := sessions[int(sessionID)]
+	mu.RUnlock()
+	if h.session == nil {
+		return C.CString(sqlErrorJSON(fmt.Errorf("SQL session not found")))
+	}
+	stmt, err := h.session.Prepare(C.GoString(sql))
+	if err != nil {
+		return C.CString(sqlErrorJSON(err))
+	}
+	mu.Lock()
+	if sessions[int(sessionID)].session != h.session || stmt.Closed() || nextStatementID > 1<<31-1 {
+		mu.Unlock()
+		_ = stmt.Close()
+		return C.CString(sqlErrorJSON(fmt.Errorf("cannot register session statement")))
+	}
+	id := nextStatementID
+	nextStatementID++
+	h.prepared[id] = stmt
+	mu.Unlock()
+	return C.CString(fmt.Sprintf(`{"statement_id":%d}`, id))
+}
+
+//export DatabaseSessionExecutePrepared
+func DatabaseSessionExecutePrepared(sessionID, statementID C.int, paramsJSON *C.char) *C.char {
+	mu.RLock()
+	stmt := sessions[int(sessionID)].prepared[int(statementID)]
+	mu.RUnlock()
+	if stmt == nil {
+		return C.CString(sqlErrorJSON(libravdb.ErrStatementExpired))
+	}
+	params, err := queryParamsFromJSON(paramsJSON)
+	if err != nil {
+		return C.CString(sqlErrorJSON(err))
+	}
+	return sqlResultsJSON(stmt.Execute(params))
+}
+
+//export DatabaseSessionFinalize
+func DatabaseSessionFinalize(sessionID, statementID C.int) {
+	mu.Lock()
+	m := sessions[int(sessionID)].prepared
+	stmt := m[int(statementID)]
+	delete(m, int(statementID))
+	mu.Unlock()
+	if stmt != nil {
+		_ = stmt.Close()
+	}
 }
 
 //export DatabaseSessionQuery
@@ -1164,6 +1222,23 @@ func DatabaseSessionQuery(sessionID C.int, sql *C.char, paramsJSON *C.char) *C.c
 		return C.CString(sqlErrorJSON(err))
 	}
 	results, err := handle.session.QueryWithParams(C.GoString(sql), params)
+	// Reclaim IDs even when ending the transaction returned a commit error.
+	// Closed reads an atomic pointer and never takes the session lock.
+	mu.RLock()
+	var expired []int
+	for id, stmt := range handle.prepared {
+		if stmt.Closed() {
+			expired = append(expired, id)
+		}
+	}
+	mu.RUnlock()
+	if len(expired) > 0 {
+		mu.Lock()
+		for _, id := range expired {
+			delete(handle.prepared, id)
+		}
+		mu.Unlock()
+	}
 	if err != nil {
 		return C.CString(sqlErrorJSON(err))
 	}

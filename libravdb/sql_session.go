@@ -43,6 +43,7 @@ type SQLSession struct {
 	graphSlots  map[string]*graph.Txn
 	literals    sqlparse.LiteralEdges
 	prepared    map[string]string
+	handles     map[*SessionStatement]*PreparedStatement
 	config      SessionConfig
 	closed      bool
 }
@@ -274,6 +275,7 @@ func (s *SQLSession) Close() error {
 		return nil
 	}
 	s.closed = true
+	s.invalidateHandles()
 	if s.rowDecoder != nil {
 		s.rowDecoder.Free()
 		s.rowDecoder = nil
@@ -320,7 +322,9 @@ func (s *SQLSession) handleTransactionStmts(stmts []parser.TransactionStmt, para
 			if s.epoch == nil {
 				return ErrNoActiveEpoch
 			}
+			s.invalidateHandles()
 			if err := s.epoch.Commit(context.Background()); err != nil {
+				s.discardFailedEpoch()
 				return fmt.Errorf("COMMIT: %w", err)
 			}
 			s.finishEpoch()
@@ -329,7 +333,9 @@ func (s *SQLSession) handleTransactionStmts(stmts []parser.TransactionStmt, para
 			if s.epoch == nil {
 				return ErrNoActiveEpoch
 			}
+			s.invalidateHandles()
 			if err := s.epoch.Rollback(context.Background()); err != nil {
+				s.discardFailedEpoch()
 				return fmt.Errorf("ROLLBACK: %w", err)
 			}
 			s.finishEpoch()

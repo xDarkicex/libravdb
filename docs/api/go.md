@@ -70,6 +70,56 @@ plan and SQL text. Closing waits for active executions. A handle belongs
 to its database and cannot be used after that database closes. Use the
 session API for session settings and session transactions.
 
+### Transaction-bound prepared handles
+
+Use `SQLSession.Prepare` to repeat a query or write within one active
+epoch. For example, given `docs(id TEXT PRIMARY KEY, name TEXT)`:
+
+```go
+s, err := db.NewSQLSession(ctx)
+if err != nil {
+    return err
+}
+defer s.Close() // rolls back an unfinished epoch
+if err := s.Exec("BEGIN EPOCH TRANSACTION"); err != nil {
+    return err
+}
+put, err := s.Prepare("INSERT INTO docs (id,name) VALUES ($id,$name)")
+if err != nil {
+    return err
+}
+defer put.Close()
+for _, id := range ids {
+    if _, err := put.ExecuteContext(ctx, libravdb.QueryParams{
+        "id": id, "name": "document " + id,
+    }); err != nil {
+        return err
+    }
+}
+return s.Exec("COMMIT")
+```
+
+`stmt.Execute(params)` uses the session timeout. `ExecuteContext(ctx, params)`
+also respects the caller's cancellation and deadline. Bind every parameter on
+each call. Use an explicit nil value for SQL NULL. Handles read the session's
+staged records and graph changes. Other sessions see committed data.
+
+A session serializes execution, close and transaction control. Rolling back
+to a savepoint rewinds data and keeps handles valid. Commit, full rollback,
+a failed commit or session close invalidates every handle for that epoch.
+A later epoch cannot revive them. `stmt.Closed()` reports invalidation and
+`Execute` returns `ErrStatementExpired`. Explicit `Close` is idempotent.
+
+Prepare one SELECT, INSERT, UPDATE, DELETE or supported graph statement.
+Use the session directly for transaction control, DDL and settings.
+SQL-level named PREPARE statements retain their separate session lifetime.
+Eligible reads and fully parameterized VALUES inserts without conflict
+clauses or RETURNING reuse a private plan. Other statements use normal
+planning. For uniform metadata upserts consider `UpsertRowsJSON` to stage
+a whole batch in one call. Run `go test ./libravdb -run '^$' -bench
+'^BenchmarkSessionStatement$' -benchmem` to compare 32-row staging and
+rollback, excluding durable commit time.
+
 ## Database Lifecycle
 
 ### func Open

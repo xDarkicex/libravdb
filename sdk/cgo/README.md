@@ -39,3 +39,13 @@ The bridge exports functions covering 100% of the public LibraVDB API, categoriz
 
 Release every non-NULL response with `FreeString`, including errors.
 [Plan reuse and lifecycle](../../docs/api/go.md#prepared-statements) follow the Go API.
+
+## Transaction-bound statements
+
+In an active epoch, call `DatabaseSessionPrepare(sessionID, sql)` and
+read `statement_id` from the returned JSON. Execute with
+`DatabaseSessionExecutePrepared(sessionID, statementID, paramsJSON)`.
+Both calls return the usual SQL error envelope on failure. Release each
+response with `FreeString`. The void function
+`DatabaseSessionFinalize(sessionID, statementID)` is idempotent.
+IDs are valid only on the original session until that epoch ends.

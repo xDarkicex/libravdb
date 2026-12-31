@@ -4,6 +4,19 @@ The LibraVDB Python SDK provides a native, high-performance interface to the Lib
 
 Use [SQL cursors](../../docs/queries/cursors.md#python) to read batches with `with db.cursor(...) as pages` and interrupt reads with `pages.cancel()`.
 
+## Transaction-bound prepared statements
+
+```python
+with db.begin_epoch() as session:
+    with session.prepare("INSERT INTO docs (id,title) VALUES ($id,$title)") as put:
+        for key in ("a", "b"):
+            put.execute({"id": key, "title": "Document " + key})
+```
+
+A handle sees staged changes and expires at commit, full rollback or
+session close. The outer context commits on success and rolls back on
+exceptions. Rebuild the native library when upgrading from source.
+
 ## Unified SQL Engine
 
 This SDK natively integrates with the LibraVDB Unified SQL Engine. You can execute expressive queries seamlessly across multiple paradigms:
@@ -15,7 +28,7 @@ This SDK natively integrates with the LibraVDB Unified SQL Engine. You can execu
 ## Installation
 
 ```sh
-python -m pip install libravdb==1.6.79
+python -m pip install libravdb==1.6.80
 ```
 
 From the repository root, rebuild the native library and test the Python wrapper together.

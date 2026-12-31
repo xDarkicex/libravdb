@@ -1,7 +1,7 @@
-# LibraVDB 1.6.79
+# LibraVDB 1.6.80
 
-The Go module tag is `v1.6.79`. The TypeScript and Python SDKs use version `1.6.79` and the same native engine.
+The Go module tag is `v1.6.80`. The TypeScript and Python SDKs use version `1.6.80` and the same native engine.
 
-[Repeatable SQL sampling](docs/queries/sql.md#repeatable-sampling) adds `ORDER BY RANDOM(seed)` for stable samples and pagination over unchanged row IDs. `RANDOM()` continues to produce fresh draws. Rebuild native SDK libraries when upgrading from source.
+[Transaction-bound prepared handles](docs/api/go.md#transaction-bound-prepared-handles) let Go, Python and TypeScript applications prepare SQL inside an active epoch. Handles see staged changes and expire when the transaction ends. Rebuild native SDK libraries when upgrading from source.
 
 See the [changelog](CHANGELOG.md) and [Python installation instructions](sdk/python/README.md).

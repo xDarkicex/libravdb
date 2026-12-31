@@ -51,7 +51,7 @@ For manual control, open `const session = db.openSQLSession()`. Call `session.be
 ## Prepared statements
 
 Call `prepare` once and send fresh named parameters on each execution.
-The handle belongs to the database. Use a session for transaction work.
+`db.prepare` creates a database handle. Inside a transaction, use `session.prepare`.
 
 ```ts
 const lookup = db.prepare('SELECT id FROM docs WHERE id = $id');
@@ -68,6 +68,21 @@ The first execution plans the query. Eligible reads keep a private plan
 across shared cache evictions. Writes and complex queries still use normal
 execution. Finalize each handle to release native memory. Closing the
 database also releases outstanding handles.
+
+```ts
+db.transaction(session => {
+    const put = session.prepare('INSERT INTO docs (id,title) VALUES ($id,$title)');
+    try {
+        for (const id of ['a', 'b']) put.execute({ id, title: 'Document ' + id });
+    } finally {
+        put.finalize();
+    }
+});
+```
+
+Session handles see staged changes and expire at commit, full rollback or
+session close. Simple parameterized VALUES inserts can reuse a private plan.
+Keep the callback synchronous.
 
 ## Batch writers
 

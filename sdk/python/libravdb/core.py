@@ -201,6 +201,14 @@ if hasattr(_lib, "DatabaseSessionAddOutgoingEdges"):
     _lib.DatabaseSessionAddOutgoingEdges.argtypes = [c_int, c_char_p]
     _lib.DatabaseSessionAddOutgoingEdges.restype = ctypes.POINTER(ctypes.c_char)
 
+if hasattr(_lib, "DatabaseSessionPrepare"):
+    _lib.DatabaseSessionPrepare.argtypes = [c_int, c_char_p]
+    _lib.DatabaseSessionPrepare.restype = ctypes.POINTER(ctypes.c_char)
+    _lib.DatabaseSessionExecutePrepared.argtypes = [c_int, c_int, c_char_p]
+    _lib.DatabaseSessionExecutePrepared.restype = ctypes.POINTER(ctypes.c_char)
+    _lib.DatabaseSessionFinalize.argtypes = [c_int, c_int]
+    _lib.DatabaseSessionFinalize.restype = None
+
 # char* DatabaseSessionQuery(int sessionID, char* sql, char* paramsJSON)
 _lib.DatabaseSessionQuery.argtypes = [c_int, c_char_p, c_char_p]
 _lib.DatabaseSessionQuery.restype = ctypes.POINTER(ctypes.c_char)

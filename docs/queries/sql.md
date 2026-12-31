@@ -499,6 +499,8 @@ WHERE category = 'archived';
 
 The source query is evaluated before the target writes are applied.
 
+For a native handle scoped to one epoch, see [transaction-bound prepared handles](../api/go.md#transaction-bound-prepared-handles).
+
 ### SQL prepared statements
 
 SQL-level prepared statements are connection-local and are separate from the

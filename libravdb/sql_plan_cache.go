@@ -41,6 +41,7 @@ const (
 	sqlPlanParameterLimit
 	sqlPlanParameterOffset
 	sqlPlanParameterSeed
+	sqlPlanParameterInsert
 )
 
 func newSQLPlanCache(maxEntries int) *sqlPlanCache {
@@ -91,6 +92,9 @@ func (entry *sqlPlanCacheEntry) bind(params *optimizer.ParameterSet, src []byte)
 				return nil, false
 			}
 			clone.SnapshotLSN = lsn
+		case sqlPlanParameterInsert:
+			clone.InsertValues[slot.predicateIndex] = value.Bytes()
+			clone.InsertValueNull[slot.predicateIndex] = value.IsNull()
 		case sqlPlanParameterSeed:
 			seed, ok := optimizer.SampleSeedValue(value)
 			if !ok {
@@ -157,6 +161,13 @@ func newSQLPlanEntry(generation uint64, cat *catalog.Catalog, plan *optimizer.Ph
 // never stores execution cursors or snapshot pins; those remain query-local.
 func cloneCachedSQLPlan(plan *optimizer.PhysicalPlan) *optimizer.PhysicalPlan {
 	clone := *plan
+	if plan.Kind == optimizer.QueryKindInsert {
+		// Only fully parameterized VALUES lists use this path. Never retain
+		// the first execution's data or share a writable parameter slice.
+		clone.InsertValues = make([][]byte, len(plan.InsertValues))
+		clone.InsertValueNull = make([]bool, len(plan.InsertValues))
+		return &clone
+	}
 	clone.QueryVector = append([]float32(nil), plan.QueryVector...)
 	clone.GraphAnchorVector = append([]float32(nil), plan.GraphAnchorVector...)
 	clone.GraphEdges = cloneCachedGraphEdges(plan.GraphEdges)
@@ -367,4 +378,23 @@ func sqlPlanIntegerValue(value optimizer.ScalarValue) (int, bool) {
 		return int(value.Int), true
 	}
 	return 0, false
+}
+
+// preparedInsertSlots is private to epoch handles. More complex DML uses
+// normal lowering so expressions and conflict actions keep fresh bindings.
+func preparedInsertSlots(src []byte, doc *parser.QueryDoc) (bool, []sqlPlanParameterSlot) {
+	stmt := &doc.InsertStmts[0]
+	if stmt.HasSelect || stmt.ConflictAction != 0 || stmt.ReturningStar || len(stmt.Returning) > 0 || len(stmt.Values) == 0 {
+		return false, nil
+	}
+	slots := make([]sqlPlanParameterSlot, len(stmt.Values))
+	for i, arg := range stmt.Values {
+		slot, ok := sqlPlanParameterRef(src, doc, arg, sqlPlanParameterInsert)
+		if !ok {
+			return false, nil
+		}
+		slot.predicateIndex = i
+		slots[i] = slot
+	}
+	return true, slots
 }

@@ -105,6 +105,34 @@ class SQLCursor:
         self.close()
 
 
+class SessionStatement:
+    """Prepared handle for a single active epoch."""
+
+    def __init__(self, session_id: int, statement_id: int):
+        self._session_id = session_id
+        self._id = statement_id
+
+    def execute(self, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        if not self._id:
+            raise RuntimeError("Session statement is closed")
+        payload = json.dumps(params or {}, allow_nan=False)
+        text = _from_c_string(_lib.DatabaseSessionExecutePrepared(
+            self._session_id, self._id, _to_c_string(payload)))
+        _raise_query_error(text, "SessionExecutePrepared")
+        return json.loads(text)
+
+    def close(self):
+        if self._id:
+            _lib.DatabaseSessionFinalize(self._session_id, self._id)
+            self._id = 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
+
+
 class SQLSession:
     """Connection-local SQL session, including epoch transactions."""
 
@@ -126,6 +154,18 @@ class SQLSession:
             return {}
         _raise_query_error(res_json, "SessionQuery")
         return json.loads(res_json)
+
+    def prepare(self, sql: str) -> SessionStatement:
+        if self._closed:
+            raise RuntimeError("SQL session is closed")
+        if not hasattr(_lib, "DatabaseSessionPrepare"):
+            raise RuntimeError("Native library lacks session prepare support")
+        if "\x00" in sql:
+            raise ValueError("Invalid SQL string")
+        text = _from_c_string(_lib.DatabaseSessionPrepare(
+            self._session_id, _to_c_string(sql)))
+        _raise_query_error(text, "SessionPrepare")
+        return SessionStatement(self._session_id, int(json.loads(text)["statement_id"]))
 
     def upsert_rows(self, table: str, rows: List[Dict[str, Any]]) -> None:
         """Stage uniform rows by string id in an epoch. None means SQL NULL.

@@ -2,6 +2,14 @@
 
 All releases follow [Go module versioning](https://go.dev/doc/modules/version-numbers). The Go module path is `github.com/xDarkicex/libravdb` (major version 1). Human release numbers are mapped to Go module versions below.
 
+## 1.6.80 - 2026-12-30
+
+### Transaction-bound prepared handles
+
+- Call `SQLSession.Prepare` in Go or `session.prepare` in Python and TypeScript. Execute against the same epoch with fresh parameters, session settings and read-your-own-writes visibility.
+- Reuse private plans for eligible reads and fully parameterized `INSERT ... VALUES` statements. Missing bindings fail before execution. Other supported statements use normal SQL planning.
+- Invalidate handles on commit, full rollback, failed commit or session close. Savepoint rollback preserves handles. Added session-scoped C ABI calls, lifecycle and concurrency regressions, and a 32-row staging benchmark.
+
 ## 1.6.79 - 2026-12-30
 
 ### Repeatable SQL sampling

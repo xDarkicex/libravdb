@@ -397,3 +397,43 @@ test('prepared samples rebind the seed and page a stable order', t => {
         sample.finalize();
     }
 });
+
+test('session prepared handles stay in one transaction and one session', t => {
+    const { db } = fixture(t);
+    db.query('CREATE TABLE docs (id TEXT PRIMARY KEY, title TEXT)');
+    const session = db.openSQLSession();
+    const other = db.openSQLSession();
+    assert.throws(() => session.prepare('SELECT id FROM docs'), SQLError);
+    session.begin();
+    other.begin();
+    const put = session.prepare('INSERT INTO docs (id,title) VALUES ($id,$title)');
+    const get = session.prepare('SELECT title FROM docs WHERE id=$id');
+    const statementID = (get as unknown as { id: number }).id;
+    const otherID = (other as unknown as { id: number }).id;
+    assert.throws(() => sqlResponse(_lib.DatabaseSessionExecutePrepared(
+        otherID, statementID, '{"id":"a"}'), 'Cross-session execute'), SQLError);
+    assert.throws(() => put.execute({ id: 'missing' }), SQLError);
+    for (const id of ['a', 'b']) {
+        put.execute({ id, title: 'λ' + id });
+        assert.equal(get.execute({ id }).results?.[0].metadata?.title, 'λ' + id);
+    }
+    assert.equal(other.query('SELECT id FROM docs').total, 0);
+    other.close();
+    put.finalize();
+    put.finalize();
+    session.commit();
+    session.begin();
+    assert.throws(() => get.execute({ id: 'a' }), SQLError);
+    get.finalize();
+    const del = session.prepare('DELETE FROM docs WHERE id=$id');
+    del.execute({ id: 'a' });
+    session.rollback();
+    assert.throws(() => del.execute({ id: 'b' }), SQLError);
+    assert.equal(db.query('SELECT id FROM docs').total, 2);
+    session.begin();
+    const stale = session.prepare('SELECT id FROM docs');
+    session.close();
+    assert.throws(() => stale.execute(), /closed/);
+    const escaped = db.transaction(s => s.prepare('SELECT id FROM docs'));
+    assert.throws(() => escaped.execute(), /closed/);
+});

@@ -1,6 +1,6 @@
 {
   "name": "libravdb-ts",
-  "version": "1.6.79",
+  "version": "1.6.80",
   "description": "LibraVDB TypeScript SDK",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",

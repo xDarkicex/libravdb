@@ -16,11 +16,12 @@ import (
 // PreparedStatement belongs to one database. Concurrent executions bind
 // independently. Close releases the private plan and waits for active calls.
 type PreparedStatement struct {
-	mu   sync.RWMutex
-	db   *Database
-	sql  string
-	src  []byte
-	plan atomic.Pointer[sqlPlanCacheEntry]
+	mu       sync.RWMutex
+	db       *Database
+	sql      string
+	src      []byte
+	plan     atomic.Pointer[sqlPlanCacheEntry]
+	required []parser.Identifier
 }
 
 // Prepare checks SQL syntax without executing it. Binding and optimization
@@ -54,6 +55,10 @@ func (db *Database) Prepare(sql string) (*PreparedStatement, error) {
 
 // Execute runs the statement with fresh bindings and the current database view.
 func (s *PreparedStatement) Execute(ctx context.Context, params QueryParams) (*SearchResults, error) {
+	return s.execute(ctx, params, nil)
+}
+
+func (s *PreparedStatement) execute(ctx context.Context, params QueryParams, config *SessionConfig) (*SearchResults, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.db == nil {
@@ -68,7 +73,13 @@ func (s *PreparedStatement) Execute(ctx context.Context, params QueryParams) (*S
 	if closed {
 		return nil, ErrDatabaseClosed
 	}
-	return s.db.runSQL(ctx, s.sql, optimizer.NewParameterSet(params), params, nil, s)
+	bound := optimizer.NewParameterSet(params)
+	for _, id := range s.required {
+		if _, ok := bound.Lookup(s.src, id.Start, id.End); !ok {
+			return nil, newSQLError(SQLErrorInvalidParameter, "22023", fmt.Errorf("missing parameter %s", s.src[id.Start:id.End]))
+		}
+	}
+	return s.db.runSQL(ctx, s.sql, bound, params, config, s)
 }
 
 // Close is idempotent.

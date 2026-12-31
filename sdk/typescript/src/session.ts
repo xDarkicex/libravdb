@@ -83,6 +83,14 @@ export class SQLSession {
         return this.query(sql, params);
     }
 
+    /** Prepare a statement for this active transaction only. */
+    prepare(sql: string): PreparedStatement {
+        const session = this.handle;
+        const { statement_id } = sqlResponse<{ statement_id: number }>(
+            _lib.DatabaseSessionPrepare(session, cString(sql)), 'Session prepare');
+        return new PreparedStatement(statement_id, () => this.closed || this.ownerClosed(), session);
+    }
+
     begin(): void { this.query('BEGIN EPOCH TRANSACTION'); }
     commit(): void { this.query('COMMIT'); }
     rollback(): void { this.query('ROLLBACK'); }
@@ -129,17 +137,22 @@ export class SQLSession {
 export class PreparedStatement {
     private closed = false;
 
-    /** @internal Use LibraVDB.prepare(). */
-    constructor(private readonly id: number, private readonly ownerClosed: () => boolean) {}
+    /** @internal Use LibraVDB.prepare() or SQLSession.prepare(). */
+    constructor(private readonly id: number, private readonly ownerClosed: () => boolean,
+                private readonly session?: number) {}
 
     execute(params: QueryParams = {}): SQLResult {
         if (this.closed || this.ownerClosed()) throw new Error('Prepared statement is closed');
-        return sqlResponse(_lib.DatabaseExecutePrepared(this.id, JSON.stringify(params)), 'Execute prepared');
+        const json = JSON.stringify(params);
+        return sqlResponse(this.session === undefined
+            ? _lib.DatabaseExecutePrepared(this.id, json)
+            : _lib.DatabaseSessionExecutePrepared(this.session, this.id, json), 'Execute prepared');
     }
 
     finalize(): void {
         if (this.closed || this.ownerClosed()) return;
-        checkStatus(_lib.DatabaseFinalize(this.id), 'Finalize');
+        if (this.session === undefined) checkStatus(_lib.DatabaseFinalize(this.id), 'Finalize');
+        else _lib.DatabaseSessionFinalize(this.session, this.id);
         this.closed = true;
     }
 }

@@ -115,6 +115,7 @@ shows how to filter matches and combine text relevance with vector distance.
 | --- | --- |
 | Define tables, join rows, aggregate or use window functions | [Supported SQL](docs/queries/sql.md) |
 | Read SQL in batches and cancel queries | [Streaming SDK cursors](docs/queries/cursors.md) |
+| Reuse SQL within one transaction | [Transaction-bound prepared handles](docs/api/go.md#transaction-bound-prepared-handles) |
 | Reproduce samples and page a random order | [Repeatable sampling](docs/queries/sql.md#repeatable-sampling) |
 | Highlight text and extract relevant passages | [Highlighting and snippets](docs/queries/sql.md#highlighting-and-snippets) |
 | Shortlist hybrid candidates | [Optional indexed hybrid retrieval](docs/queries/vector.md#optional-indexed-hybrid-retrieval) |

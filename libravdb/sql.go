@@ -366,6 +366,9 @@ func (db *Database) queryWithBoundParamsAndConfigInternal(ctx context.Context, s
 	}
 
 	cacheable, parameterSlots := sqlPlanCacheEligible(src, doc)
+	if prepared != nil && epochFromContext(ctx) != nil && len(doc.InsertStmts) == 1 {
+		cacheable, parameterSlots = preparedInsertSlots(src, doc)
+	}
 	// Cache slots refer to byte offsets in this exact rewritten SQL string.
 	cacheKey := sql
 	if cacheable && db.sqlPlanCache != nil {
@@ -400,7 +403,8 @@ func (db *Database) queryWithBoundParamsAndConfigInternal(ctx context.Context, s
 	if err != nil {
 		return nil, fmt.Errorf("optimize error: %w", err)
 	}
-	if cacheable && (plan.Kind == optimizer.QueryKindRelational || plan.Kind == optimizer.QueryKindAggregate) {
+	if cacheable && (plan.Kind == optimizer.QueryKindRelational || plan.Kind == optimizer.QueryKindAggregate ||
+		(prepared != nil && plan.Kind == optimizer.QueryKindInsert && len(plan.InsertValues) == len(parameterSlots))) {
 		if prepared != nil {
 			entry := newSQLPlanEntry(generation, cat, plan, parameterSlots)
 			prepared.plan.Store(&entry)
