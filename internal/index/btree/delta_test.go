@@ -579,3 +579,37 @@ func TestPreparedMutationAdjacentOverwriteIsolation(t *testing.T) {
 	commitDelta(t, tree, changes, nil)
 	assertTreeMatchesMap(t, tree, after)
 }
+
+func TestOrdinalInsertsScratch(t *testing.T) {
+	tree := newTestTree(t)
+	const n = 4097
+	want := make(map[string][]byte, n)
+	at := func(i int) (string, uint32) {
+		return fmt.Sprintf("ordinal-%07d", i), uint32(13 + i*7)
+	}
+	for i := range n {
+		id, ord := at(i)
+		want[id] = EncodeValue(ord, 0, 0)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	if _, err := tree.PrepareOrdinalInserts(ctx, n, func(i int) (string, uint32) {
+		if i == 1024 {
+			cancel()
+		}
+		return at(i)
+	}); !errors.Is(err, context.Canceled) || tree.Len() != 0 {
+		t.Fatalf("cancel: %v, len %d", err, tree.Len())
+	}
+	d, err := tree.PrepareOrdinalInserts(t.Context(), n, at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tree.Len() != 0 {
+		t.Fatal("published before commit")
+	}
+	if err = d.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	assertTreeMatchesMap(t, tree, want)
+}

@@ -2,6 +2,14 @@
 
 All releases follow [Go module versioning](https://go.dev/doc/modules/version-numbers). The Go module path is `github.com/xDarkicex/libravdb` (major version 1). Human release numbers are mapped to Go module versions below.
 
+## 1.6.83 - 2026-12-30
+
+### Compact record storage
+
+- Store eligible fresh metadata inserts in immutable segments backed by `github.com/xDarkicex/memory`. Resolve ordinals directly and promote individual rows to mutable storage on update or delete.
+- Reuse transaction and packed-row buffers, stream primary B-tree inserts from a compact directory, and keep large homogeneous change-feed blocks in native arenas. Preserve WAL and snapshot encoding.
+- Add regressions for concurrent snapshots, hash-table growth, rollback, indexed updates, change-feed pagination, history and reopen. In a [synthetic 1,066,981-row benchmark](docs/benchmarks/checkpoint-allocations.md#compact-record-storage-in-v1683), median Go heap traffic fell from 1.43 GB to 39.9 MB and peak working set fell from 955 MB to 638 MB.
+
 ## 1.6.82 - 2026-12-30
 
 ### Lower heap usage for bulk ingestion and graph checkpoints

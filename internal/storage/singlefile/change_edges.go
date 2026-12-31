@@ -66,6 +66,10 @@ func (s *stagedChangeCommit) addRun(p *edgeChanges, b edgeColumns, lsn uint64) {
 }
 
 func (rows *changeColumns) appendStaged(s stagedChangeCommit) {
+	if s.puts != nil {
+		rows.appendPuts(s.puts)
+		return
+	}
 	pos := 0
 	for _, r := range s.runs {
 		rows.appendMutations(s.Rows[pos:r.before])

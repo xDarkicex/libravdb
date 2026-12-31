@@ -1,5 +1,76 @@
 # Native graph checkpoint allocations
 
+## Compact record storage in v1.6.83
+
+This focused comparison isolates fresh metadata inserts. It uses the
+same number of rows and transactions as the symbol windows below, with
+synthetic three-column JSON and sequential IDs. It does not include the
+libra-code frontend, edge ingestion or the original symbol payloads.
+Use the v1.6.82 column here as the control for these measurements.
+
+| Median of three fresh processes | v1.6.82 (2b52be3a) | Scratch reuse only | v1.6.83 |
+| --- | ---: | ---: | ---: |
+| Go heap traffic, BEGIN through COMMIT | 1,428,890,688 B | 355,060,968 B | 39,869,008 B |
+| Go allocations | 2,274,630 | 119,147 | 107,492 |
+| Time in transaction windows | 2.770 s | 2.362 s | 2.002 s |
+| Peak process working set | 955.0 MB | 814.2 MB | 637.6 MB |
+| CPU samples in background marking | 4.42% | 2.52% | 0.33% |
+
+Go 1.27.5 on Windows amd64, Core Ultra 5 236V, eight logical CPUs.
+Each process used a new file, 260 batches of 4,096 rows and a final
+batch of 2,021 rows. The Go benchmark timer excludes input generation,
+DDL and close. The CPU and allocation profiles cover the entire test
+including setup and close. Background marking is the inclusive share
+of `runtime.gcBgMarkWorker.func2`. Each v1.6.83 profile recorded only
+one 10 ms sample there, so the percentage is approximate. The Windows process peak
+includes resident native pages. Heap counters exclude native allocations.
+The original full-index GC share needs a separate full CLI run.
+
+Copy `libravdb/packed_bench_test.go` into the control checkout to run
+the same harness. Run once per fresh process and keep separate profiles.
+
+```sh
+go test ./libravdb -run '^$' -bench '^BenchmarkPackedSymbolVolume$' -benchtime=1x -benchmem -count=1 -memprofile puts.mem -cpuprofile puts.cpu
+go tool pprof -top -alloc_space puts.mem
+go tool pprof -top -cum puts.cpu
+```
+
+An initial control profile attributed about 200 MiB to storage operations,
+156 MiB to the prepared directory and 80 MiB to staging feed mutations.
+Windows environment lookups for per-row tracing also cost about 248 MiB
+inclusive. Transaction preparation now reads the trace setting once.
+After scratch reuse, record headers, map growth and the ordinal-to-ID
+slice dominated ingestion. The final build replaces those allocations
+for eligible batches. Its remaining allocations include the Go ID string
+and B-tree page bookkeeping. The full profile also includes JSON generation,
+B-tree serialization and the sorted ID slice at close.
+
+* After WAL sync, consecutive fresh ordinals share an immutable record
+  segment. Numeric headers and a growing hash table use
+  `github.com/xDarkicex/memory` arenas. Each segment shares one commit LSN,
+  page region and immutable key string. Ordinals resolve to positions
+  within a segment. Updates and deletes move individual rows into the
+  mutable map and retain prior versions. Mixed writes, nonconsecutive
+  ordinals or failed arena reservations use ordinary publication.
+* Snapshots pin a fixed prefix of segments. The shared hash table checks
+  both the prefix and the full ID. Rehashing releases the previous arena
+  under the index lock. Readers keep immutable segments alive until the
+  last reference disappears. A segment can remain resident after some
+  of its rows have been updated or deleted.
+* A transaction owns a sorted arena of 32-bit row positions and ordinals.
+  The B-tree copies one key and value at a time from this directory into
+  private pages. Rebuilds can still materialize independent entries.
+* Mutation headers, maps and storage operations contain Go pointers.
+  Sessions clear and reuse staging memory. Four Go pool sizes from 1,024
+  through 8,192 rows recycle cleared storage views after publication or
+  abort. Larger batches bypass these pools.
+* Consecutive single-collection puts of at least 1,024 rows use an
+  immutable arena for ID bytes and offsets. Full feed blocks share it.
+  Boundary fragments and IDs returned to callers are copied. Snapshots
+  retain the owner until the last reader is gone. Checkpoints write
+  the original reference format directly from the arena. Sparse,
+  mixed and oversized runs retain the general path.
+
 ## Packed native IR ingestion
 
 The saved pre-change binary and the final build indexed the same source

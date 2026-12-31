@@ -310,3 +310,95 @@ func TestUpsertRowsJSONPacked(t *testing.T) {
 		t.Fatalf("edge %#v %v", result, err)
 	}
 }
+
+func TestUpsertRowsJSONScratchReuse(t *testing.T) {
+	s := edgeSession(t)
+	edgeSQL(t, s, "CREATE GRAPH TABLE batches (id TEXT PRIMARY KEY, title TEXT NOT NULL)")
+	c, err := s.db.GetCollection("batches")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for j, n := range []int{2049, 1024, 1025, 4096, 1024} {
+		var b strings.Builder
+		b.WriteByte('[')
+		for i := range n {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			fmt.Fprintf(&b, `{"id":"k%d-%d","title":"record%d"}`, j, n-i, i)
+		}
+		b.WriteByte(']')
+		edgeSQL(t, s, "BEGIN EPOCH TRANSACTION")
+		data := []byte(b.String())
+		if err = s.UpsertRowsJSON("batches", data); err != nil {
+			t.Fatal(err)
+		}
+		clear(data)
+		if j == 2 {
+			edgeSQL(t, s, "ROLLBACK")
+			continue
+		}
+		edgeSQL(t, s, "COMMIT")
+		if len(s.batchScratch.nodes) != 0 || len(s.batchScratch.seen) != 0 || cap(s.batchScratch.mutations) < n {
+			t.Fatal("bad recycled buffers")
+		}
+		for _, op := range s.batchScratch.mutations[:n] {
+			if op.id != "" || op.packed != nil {
+				t.Fatal("retained row")
+			}
+		}
+	}
+	runtime.GC()
+	for j, n := range []int{2049, 1024, 1025, 4096, 1024} {
+		for _, i := range []int{0, 1, n / 2, n - 1} {
+			row, err := c.Get(t.Context(), fmt.Sprintf("k%d-%d", j, n-i))
+			if j == 2 {
+				if err == nil {
+					t.Fatal("rollback visible")
+				}
+				continue
+			}
+			if err != nil || row.Metadata["title"] != fmt.Sprintf("record%d", i) {
+				t.Fatalf("batch %d row %d: %#v %v", j, i, row, err)
+			}
+		}
+	}
+}
+
+func TestUpsertRowsJSONIndexedRun(t *testing.T) {
+	s := edgeSession(t)
+	edgeSQL(t, s, "CREATE GRAPH TABLE docs_run (id TEXT PRIMARY KEY, title TEXT NOT NULL)")
+	edgeSQL(t, s, "CREATE INDEX docs_run_title ON docs_run (title)")
+	edgeSQL(t, s, "INSERT INTO docs_run (id,title) VALUES ('seed','one')")
+	var b strings.Builder
+	b.WriteByte('[')
+	for i := range 1024 {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, `{"title":"row%d","id":"doc%d"}`, i, i)
+	}
+	b.WriteByte(']')
+	edgeSQL(t, s, "BEGIN EPOCH TRANSACTION")
+	if err := s.UpsertRowsJSON("docs_run", []byte(b.String())); err != nil {
+		t.Fatal(err)
+	}
+	edgeSQL(t, s, "COMMIT")
+	check := func(title string, want int) {
+		t.Helper()
+		rows, err := s.QueryWithParams("SELECT id FROM docs_run WHERE title=$title", QueryParams{"title": title})
+		if err != nil || len(rows.Results) != want {
+			t.Fatalf("title %q: %#v %v", title, rows, err)
+		}
+	}
+	check("one", 1)
+	check("row91", 1)
+	edgeSQL(t, s, "BEGIN EPOCH TRANSACTION")
+	edgeSQL(t, s, "UPDATE docs_run SET title='one' WHERE id='doc91'")
+	edgeSQL(t, s, "DELETE FROM docs_run WHERE id='doc51'")
+	edgeSQL(t, s, "COMMIT")
+	check("row91", 0)
+	check("row51", 0)
+	check("one", 2)
+	check("row1000", 1)
+}

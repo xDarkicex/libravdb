@@ -178,10 +178,10 @@ func (e *Engine) refreshReplacementIndexesLocked(old *persistedState) error {
 		if current.Deleted {
 			continue
 		}
-		for id, record := range current.Records {
+		for id, record := range current.allRecords {
 			var before *recordValue
 			if previous != nil {
-				before = previous.Records[id]
+				before = previous.record(id, &recordValue{})
 			}
 			if before != nil && before.UpdatedLSN == record.UpdatedLSN && before.Deleted == record.Deleted && before.Ordinal == record.Ordinal {
 				continue
@@ -216,8 +216,8 @@ func (e *Engine) refreshReplacementIndexesLocked(old *persistedState) error {
 			}
 			continue
 		}
-		for id, before := range previous.Records {
-			if _, exists := current.Records[id]; exists || before.Deleted {
+		for id, before := range previous.allRecords {
+			if current.record(id, &recordValue{}) != nil || before.Deleted {
 				continue
 			}
 			if !canApply(name, current) {

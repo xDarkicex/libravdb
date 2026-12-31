@@ -58,14 +58,15 @@ func (v SecondaryView) EachMetadata(ctx context.Context, fn func(uint32, string,
 	if v.col.demand != nil {
 		return errMaterializeSecondary
 	}
-	for ord, id := range v.col.ordinalToID {
+	for ord := 0; ord < v.col.ordinalLimit(); ord++ {
+		id := v.col.ordinalID(uint32(ord))
 		if id == "" {
 			continue
 		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		row := v.col.Records[id]
+		row := v.col.record(id, &recordValue{})
 		if row != nil && !row.Deleted {
 			fn(uint32(ord), id, row.readMetadata())
 		}
@@ -75,7 +76,7 @@ func (v SecondaryView) EachMetadata(ctx context.Context, fn func(uint32, string,
 
 func (v SecondaryView) Visit(ord uint32, fn func(string, uint32, uint64, []float32, map[string]any) error) error {
 	if v.col.demand == nil {
-		if int(ord) >= len(v.col.ordinalToID) {
+		if int(ord) >= v.col.ordinalLimit() {
 			return ErrPageCorrupt
 		}
 		return visitReadOnlyOrdinal(v.col, ord, fn)
@@ -84,7 +85,7 @@ func (v SecondaryView) Visit(ord uint32, fn func(string, uint32, uint64, []float
 	if err != nil {
 		return err
 	}
-	row := v.col.Records[id]
+	row := v.col.record(id, &recordValue{})
 	if row == nil {
 		row, err = v.col.demand.lookup(v.c.name, id)
 		if err != nil {
@@ -130,9 +131,9 @@ func (v SecondaryView) ChangesSince(lsn uint64, fn func(uint32, map[string]any))
 	for i := len(log) - 1; i >= 0 && log[i].lsn > lsn; i-- {
 		ord := log[i].ord
 		var metadata map[string]any
-		if int(ord) < len(col.ordinalToID) {
-			if id := col.ordinalToID[ord]; id != "" {
-				if row := col.Records[id]; row != nil && !row.Deleted {
+		if int(ord) < col.ordinalLimit() {
+			if id := col.ordinalID(ord); id != "" {
+				if row := col.record(id, &recordValue{}); row != nil && !row.Deleted {
 					metadata = row.readMetadata()
 				}
 			}

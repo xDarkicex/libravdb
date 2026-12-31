@@ -48,6 +48,40 @@ type PreparedMutation struct {
 // concurrent readers and checkpoint serialization (SerializeToBytes) remain
 // unblocked while the caller commits storage/WAL.
 func (t *BTree) PrepareMutations(ctx context.Context, puts []KVPair, deletes [][]byte) (*PreparedMutation, error) {
+	return t.prepareDelta(ctx, func(p *PreparedMutation) error { return p.applyPuts(ctx, puts) }, deletes)
+}
+
+// PrepareOrdinalInserts streams fresh metadata IDs directly from the
+// transaction directory. Each private page copies its key and value before
+// the scratch space is reused. Fresh entries have zero version and graph
+// fields in the primary index, just like the ordinary VectorEntry path.
+func (t *BTree) PrepareOrdinalInserts(ctx context.Context, n int, at func(int) (string, uint32)) (*PreparedMutation, error) {
+	return t.prepareDelta(ctx, func(p *PreparedMutation) error {
+		var key [MaxKeyLen]byte
+		var value [ValueEncodedLen]byte
+		for i := range n {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			id, ord := at(i)
+			if len(id) > len(key) {
+				return errKeyTooLarge
+			}
+			k := key[:copy(key[:], id)]
+			v := AppendValue(value[:0], ord, 0, 0)
+			if err := validateKV(k, v); err != nil {
+				return err
+			}
+			if err := p.applyPut(k, v); err != nil {
+				return err
+			}
+		}
+		p.nextLeaf = nil
+		return nil
+	}, nil)
+}
+
+func (t *BTree) prepareDelta(ctx context.Context, apply func(*PreparedMutation) error, deletes [][]byte) (*PreparedMutation, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -70,7 +104,7 @@ func (t *BTree) PrepareMutations(ctx context.Context, puts []KVPair, deletes [][
 	if err := p.ensureRootPage(); err != nil {
 		return nil, errors.Join(err, p.abortUnlocked())
 	}
-	if err := p.applyPuts(ctx, puts); err != nil {
+	if err := apply(p); err != nil {
 		return nil, p.abortAfterPrepareError(err)
 	}
 	p.leaf = nil

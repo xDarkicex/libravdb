@@ -41,6 +41,7 @@ type stagedChangeCommit struct {
 	Rows      []changeMutation
 	runs      []changeRun
 	edgeCount int
+	puts      *putChanges
 }
 
 // prepareChanges runs before append releases pooled WAL payloads. Only small
@@ -54,6 +55,11 @@ func prepareChanges(frames []walRecord) (stagedChangeCommit, error) {
 // identifiers from the WAL and retain independent copies.
 func prepareLiveChanges(frames []walRecord, ops []storage.TxOperation, puts []pendingPut) (stagedChangeCommit, error) {
 	var result stagedChangeCommit
+	if p := packLivePuts(frames, ops); p != nil {
+		// Reuse the scalar commit decoder, including nonce validation.
+		result.puts = p
+		frames, ops, puts = frames[len(frames)-1:], nil, nil
+	}
 	var edges *edgeChanges
 	if len(ops) > 0 {
 		n := 0
@@ -153,7 +159,7 @@ func (e *Engine) publishChanges(staged stagedChangeCommit) {
 		LSN:       staged.LSN,
 		Nonce:     staged.Nonce,
 		RowStart:  uint64(e.state.ChangeRows.count()),
-		RowCount:  uint32(len(staged.Rows) + staged.edgeCount),
+		RowCount:  uint32(len(staged.Rows) + staged.edgeCount + staged.puts.count()),
 	}
 	if len(commits) > 0 {
 		commit.BeforeLSN = commits[len(commits)-1].LSN

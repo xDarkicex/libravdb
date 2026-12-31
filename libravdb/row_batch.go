@@ -9,9 +9,7 @@ import (
 
 	apexjson "github.com/xDarkicex/apexJSON/v2"
 	"github.com/xDarkicex/libravdb/internal/catalog"
-	"github.com/xDarkicex/libravdb/internal/index"
 	"github.com/xDarkicex/libravdb/internal/optimizer"
-	"github.com/xDarkicex/libravdb/internal/storage"
 	"github.com/xDarkicex/libravdb/internal/storage/singlefile"
 )
 
@@ -187,8 +185,22 @@ func (s *SQLSession) stagePacked(ctx context.Context, tx *transaction, c *Collec
 		return false, nil
 	}
 	slices.SortFunc(order, func(a, b int) int { return strings.Compare(p.InsertColumns[a], p.InsertColumns[b]) })
-	ids := make([]string, len(p.InsertValues)/len(pos))
-	seen := make(map[string]struct{}, len(ids))
+	n := len(p.InsertValues) / len(pos)
+	var ids []string
+	var seen map[string]struct{}
+	if n <= maxBatchScratch {
+		scratch := &s.batchScratch
+		scratch.ids = slices.Grow(scratch.ids[:0], n)[:n]
+		if scratch.seen == nil {
+			scratch.seen = make(map[string]struct{}, n)
+		}
+		ids, seen = scratch.ids, scratch.seen
+		defer clear(ids)
+		defer clear(seen)
+	} else {
+		ids = make([]string, n)
+		seen = make(map[string]struct{}, n)
+	}
 	var keys strings.Builder
 	size := len(ids) * (len(p.CollectionName) + 1)
 	for i := range ids {
@@ -218,16 +230,27 @@ func (s *SQLSession) stagePacked(ctx context.Context, tx *transaction, c *Collec
 	if len(tx.ops) != 0 || tx.closed || e.closed {
 		return false, nil
 	}
-	rows := singlefile.PackRows(p.InsertColumns, order, p.InsertValues)
+	rows := singlefile.PackRowsInto(s.batchScratch.rows, p.InsertColumns, order, p.InsertValues, keys.String(), len(p.CollectionName)+1, pos["id"])
 	if rows == nil {
 		return false, nil
 	}
 	if err := ctx.Err(); err != nil {
+		clear(rows)
 		return false, err
+	}
+	if len(rows) <= maxBatchScratch {
+		s.batchScratch.rows = rows
+	}
+	if cap(s.batchScratch.mutations) >= len(ids) {
+		tx.ops, s.batchScratch.mutations = s.batchScratch.mutations, nil
 	}
 	tx.ops = slices.Grow(tx.ops, len(ids))
 	if len(e.provisionalNodes) == 0 {
-		e.provisionalNodes = make(map[string]uint64, len(ids))
+		if s.batchScratch.nodes != nil && len(ids) <= maxBatchScratch {
+			e.provisionalNodes, s.batchScratch.nodes = s.batchScratch.nodes, nil
+		} else {
+			e.provisionalNodes = make(map[string]uint64, len(ids))
+		}
 	}
 	start := 0
 	for i, id := range ids {
@@ -254,29 +277,22 @@ func packedInserts(c *Collection, name string, ops []txMutation) *flatTxCollecti
 	if !ok {
 		return nil
 	}
-	ids := make([]string, len(ops))
-	for i, op := range ops {
+	if uint64(len(ops)) > 1<<32 {
+		return nil
+	}
+	for i := range ops {
+		op := &ops[i]
 		if op.collection != name || op.packed == nil || op.kind != txMutationUpsert {
 			return nil
 		}
-		ids[i] = op.id
 	}
-	if !native.FreshIDs(ids) {
+	p := borrowInserts(len(ops))
+	for i := range ops {
+		p.ids[i] = ops[i].id
+	}
+	if !native.FreshIDs(p.ids[:len(ops)]) {
+		p.release()
 		return nil
 	}
-	rows := make([]index.VectorEntry, len(ops))
-	flat := &flatTxCollectionState{bulk: true, entries: make([]flatTxEntry, len(ops))}
-	for i, op := range ops {
-		rows[i].ID = op.id
-		flat.entries[i] = flatTxEntry{id: op.id, current: &rows[i], packed: op.packed}
-	}
-	slices.SortFunc(flat.entries, func(a, b flatTxEntry) int { return strings.Compare(a.id, b.id) })
-	return flat
-}
-
-func (e *flatTxEntry) wire() storage.PackedMetadata {
-	if e.packed == nil {
-		return nil
-	}
-	return e.packed
+	return newInsertDirectory(ops, p)
 }

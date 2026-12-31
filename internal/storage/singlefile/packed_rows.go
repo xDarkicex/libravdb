@@ -11,8 +11,9 @@ import (
 // PackedRow references one immutable, vectorless page slot. The directory
 // stays GC-visible. Only the wire bytes are owned by the arena.
 type PackedRow struct {
-	region *pageRegion
-	offset uint32
+	region   *pageRegion
+	offset   uint32
+	keyStart uint32
 }
 
 func (p *PackedRow) MetadataBytes() []byte {
@@ -32,6 +33,13 @@ func (p *PackedRow) Fields() map[string]any {
 
 // PackRows takes sorted non-ID column positions and a flat non-null string tape.
 func PackRows(cols []string, order []int, values [][]byte) []PackedRow {
+	return PackRowsInto(nil, cols, order, values, "", 0, 0)
+}
+
+// PackRowsInto borrows row headers through synchronous commit. The key tape
+// is the epoch's immutable concatenation of collection-NUL-ID strings.
+// Retain only the tape and numeric ID offsets when publishing fresh rows.
+func PackRowsInto(rows []PackedRow, cols []string, order []int, values [][]byte, keys string, prefix, idColumn int) []PackedRow {
 	if len(cols) == 0 || len(values)%len(cols) != 0 || len(order) > util.MaxMetadataFields {
 		return nil
 	}
@@ -63,10 +71,21 @@ func PackRows(cols []string, order []int, values [][]byte) []PackedRow {
 	}
 	enc := util.BinaryEncoder{Buf: buf[:0]}
 	region := &pageRegion{}
-	rows := make([]PackedRow, n)
+	if uint64(len(keys)) <= uint64(^uint32(0)) {
+		region.keys = keys
+	}
+	if cap(rows) < n {
+		rows = make([]PackedRow, n)
+	} else {
+		rows = rows[:n]
+	}
+	key := prefix
 	for i := range rows {
 		start := len(enc.Buf)
-		rows[i] = PackedRow{region, uint32(start)}
+		rows[i] = PackedRow{region: region, offset: uint32(start), keyStart: uint32(key)}
+		if region.keys != "" {
+			key += len(values[i*len(cols)+idColumn]) + prefix
+		}
 		enc.WriteUint32(0)
 		enc.WriteUint32(0)
 		enc.WriteUint32(uint32(len(order)))
@@ -90,7 +109,7 @@ func (c *Collection) FreshIDs(ids []string) bool {
 		return false
 	}
 	for _, id := range ids {
-		if col.Records[id] != nil || len(col.HistoricalVersions[id]) != 0 {
+		if col.record(id, &recordValue{}) != nil || len(col.HistoricalVersions[id]) != 0 {
 			return false
 		}
 	}

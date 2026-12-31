@@ -29,7 +29,7 @@ func (e *Engine) CurrentGraphSeeds(ctx context.Context, name string, snapshot ui
 		}
 	}
 	if d := c.demand; d != nil {
-		if len(d.directories) != 0 || len(c.Records) != 0 {
+		if len(d.directories) != 0 || c.recordCount() != 0 {
 			return nil, false, nil
 		}
 		for _, page := range d.Collections[name].Primary {
@@ -55,7 +55,7 @@ func (e *Engine) CurrentGraphSeeds(ctx context.Context, name string, snapshot ui
 			}
 		}
 	} else {
-		for id, r := range c.Records {
+		for id, r := range c.allRecords {
 			if err := ctx.Err(); err != nil {
 				return nil, false, err
 			}

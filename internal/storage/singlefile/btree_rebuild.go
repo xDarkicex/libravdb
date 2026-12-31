@@ -23,8 +23,8 @@ func (e *Engine) WithCurrentBTreeEntries(name string, publish func([]*index.Vect
 	if collection == nil || collection.Deleted {
 		return fmt.Errorf("collection %s not found", name)
 	}
-	entries := make([]*index.VectorEntry, 0, len(collection.Records))
-	for id, record := range collection.Records {
+	entries := make([]*index.VectorEntry, 0, collection.recordCount())
+	for id, record := range collection.allRecords {
 		if id == "" || record.Deleted {
 			continue
 		}

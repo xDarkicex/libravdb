@@ -139,7 +139,7 @@ func (e *Engine) repeatBase(op *storage.TxOperation) *recordValue {
 	if col == nil || col.Deleted || col.Config.Dimension != 0 {
 		return nil
 	}
-	r := col.Records[op.ID]
+	r := col.record(op.ID, &recordValue{})
 	if r == nil || r.Deleted || r.UpdatedLSN == 0 || r.Version == 0 || r.Ordinal != op.Ordinal || r.GraphNodeID != op.GraphNodeID || len(r.readVector()) != 0 {
 		return nil
 	}
@@ -199,7 +199,7 @@ func (e *Engine) replayPut(data []byte) (recordPutPayload, error) {
 	if dec.Off != len(data) || version == 0 || lsn == 0 || col == nil || col.Deleted || col.Config.Dimension != 0 {
 		return p, fmt.Errorf("invalid repeat put for %s/%s", p.Collection, p.ID)
 	}
-	r := col.Records[p.ID]
+	r := col.record(p.ID, &recordValue{})
 	if r == nil || r.Deleted || r.Version != version || r.UpdatedLSN != lsn || r.Ordinal != p.Ordinal || r.GraphNodeID != p.GraphNodeID || len(r.readVector()) != 0 {
 		return p, fmt.Errorf("repeat put base mismatch for %s/%s", p.Collection, p.ID)
 	}
@@ -279,7 +279,7 @@ func (c *Collection) MergeMetadataRows(rows []index.VectorEntry) bool {
 		wg.Go(func() {
 			for j := i * len(rows) / n; j < (i+1)*len(rows)/n; j++ {
 				row := &rows[j]
-				r := col.Records[row.ID]
+				r := col.record(row.ID, &recordValue{})
 				if r == nil || r.Deleted || len(r.readVector()) != 0 {
 					failed[i] = true
 					return

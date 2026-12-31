@@ -102,14 +102,14 @@ func encodeSecondary(buffers *checkpointBuffers, name, field string, col *persis
 	defer runtime.KeepAlive(col)
 	var scratch checkpointBuffers
 	defer scratch.release()
-	keys := make([]string, 0, len(col.Records))
-	order := reserveColumn[uint64](&scratch, len(col.Records))
+	keys := make([]string, 0, col.recordCount())
+	order := reserveColumn[uint64](&scratch, col.recordCount())
 	// A column of direct text values has one common prefix. Borrow the
 	// immutable strings and write the prefix once per distinct value.
 	prefix := ""
 	if text, ok := provider.(interface{ SecondaryTextPrefix() string }); ok {
 		prefix = text.SecondaryTextPrefix()
-		for _, row := range col.Records {
+		for _, row := range col.allRecords {
 			if row.Deleted {
 				continue
 			}
@@ -138,7 +138,7 @@ func encodeSecondary(buffers *checkpointBuffers, name, field string, col *persis
 	}
 	if prefix == "" {
 		keys, order = keys[:0], order[:0]
-		for _, row := range col.Records {
+		for _, row := range col.allRecords {
 			if row.Deleted {
 				continue
 			}
@@ -340,7 +340,7 @@ func (c *Collection) secondaryPostings(ctx context.Context, col *persistedCollec
 			if id == "" {
 				continue
 			}
-			row := col.Records[id]
+			row := col.record(id, &recordValue{})
 			if row == nil {
 				row, err = rows[id].record()
 				if err != nil {
@@ -376,10 +376,10 @@ func (col *persistedCollection) resolveSecondary(ctx context.Context, postings o
 				ids = append(ids, id)
 				continue
 			}
-			if int(ord) >= len(col.ordinalToID) || col.ordinalToID[ord] == "" {
+			if int(ord) >= col.ordinalLimit() || col.ordinalID(ord) == "" {
 				return nil, false, nil
 			}
-			ids = append(ids, col.ordinalToID[ord])
+			ids = append(ids, col.ordinalID(ord))
 		}
 	}
 	return ids, true, nil

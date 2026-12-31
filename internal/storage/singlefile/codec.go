@@ -71,7 +71,7 @@ func encodeIndexedState(state *persistedState, enc *util.BinaryEncoder, layout s
 
 func usePageCodec(state *persistedState) bool {
 	for _, c := range state.Collections {
-		if len(c.Records) >= 4096 {
+		if c.recordCount() >= 4096 {
 			return true
 		}
 	}
@@ -1013,8 +1013,8 @@ func decodeCollectionDeclarations(data []byte) (map[string]uint8, []string, []st
 }
 
 func sortedRecordIDs(collection *persistedCollection) []string {
-	ids := make([]string, 0, len(collection.Records))
-	for id := range collection.Records {
+	ids := make([]string, 0, collection.recordCount())
+	for id := range collection.allRecords {
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)
@@ -1039,7 +1039,7 @@ func writeCollection(enc *util.BinaryEncoder, collection *persistedCollection, p
 	}
 	enc.WriteUint32(uint32(len(ids)))
 	for _, id := range ids {
-		record := collection.Records[id]
+		record := collection.record(id, &recordValue{})
 		enc.WriteString(id)
 		enc.WriteUint64(record.Version)
 		enc.WriteUint64(record.CreatedLSN)
@@ -1109,6 +1109,10 @@ func estimateStateSize(state *persistedState) int {
 		size += len(p.data) - 32*p.commits
 	}
 	for j, b := range state.ChangeRows.blocks {
+		if b.run != nil {
+			size += b.run.blockSize(b.start)
+			continue
+		}
 		if r := b.edges; r != nil {
 			size += changeBlockRows * (len(r.name) + 17)
 			continue
@@ -1170,7 +1174,7 @@ func estimateCollectionSize(collection *persistedCollection) int {
 		return 0
 	}
 	size := 8 + estimateCollectionConfigSize(collection.Config) + 8 + 8 + 1 + 8 + 4 + 4
-	for id, record := range collection.Records {
+	for id, record := range collection.allRecords {
 		size += 4 + len(id)
 		size += 8 + 8 + 8 + 1 + 4 + 8 // version, createdLSN, updatedLSN, deleted, ordinal, graphNodeID
 		// Allow for the address, slot length and amortized page checksum.

@@ -247,7 +247,7 @@ func (e *Engine) prepareDenseDirectory() {
 	}
 	var count uint64
 	for _, col := range e.state.Collections {
-		count += uint64(len(col.Records))
+		count += uint64(col.recordCount())
 	}
 	if n > count+16 {
 		return

@@ -962,6 +962,19 @@ func (w *btreeWrapper) PrepareMutations(ctx context.Context, puts []*VectorEntry
 	return &btreePreparedMutation{prepared: prepared}, nil
 }
 
+// OrdinalInserter consumes the sorted fresh ID directory synchronously.
+type OrdinalInserter interface {
+	PrepareOrdinalInserts(context.Context, int, func(int) (string, uint32)) (PreparedMutation, error)
+}
+
+func (w *btreeWrapper) PrepareOrdinalInserts(ctx context.Context, n int, at func(int) (string, uint32)) (PreparedMutation, error) {
+	prepared, err := w.index.Tree.PrepareOrdinalInserts(ctx, n, at)
+	if err != nil {
+		return nil, err
+	}
+	return &btreePreparedMutation{prepared: prepared}, nil
+}
+
 // Tree returns the underlying B-tree for direct cursor/key access.
 func (w *btreeWrapper) Tree() *btree.BTree { return w.index.Tree }
 

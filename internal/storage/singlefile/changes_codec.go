@@ -43,8 +43,15 @@ func encodeChangeCommitTo(commit changeCommit, slab changeColumns, enc *util.Bin
 	if out == nil && slab.frozen.copyRows(enc, commit.RowStart, commit.RowCount) {
 		return nil
 	}
+	base := uint64(slab.prefixCount() + len(slab.Operations))
 	for i := uint32(0); i < commit.RowCount; i++ {
-		encodeChangeReference(enc, slab.at(commit.RowStart+uint64(i)))
+		pos := commit.RowStart + uint64(i)
+		if pos >= base && slab.blocks[(pos-base)/changeBlockRows].run != nil {
+			block := slab.blocks[(pos-base)/changeBlockRows]
+			block.run.encode(enc, block.start+int((pos-base)%changeBlockRows))
+		} else {
+			encodeChangeReference(enc, slab.at(pos))
+		}
 		if err := out.flush(enc); err != nil {
 			return err
 		}

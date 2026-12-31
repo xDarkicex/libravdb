@@ -143,7 +143,7 @@ func (b *demandBuilder) records(s *persistedState, snapshot []byte, layout snaps
 	var off uint32
 	for _, name := range slices.Sorted(maps.Keys(s.Collections)) {
 		c := s.Collections[name]
-		if c.Deleted || c.ID == 0 || c.ID > 65535 || uint64(c.NextOrdinal) > uint64(len(c.Records))*4+4096 || c.Config.IndexType != demandBTree {
+		if c.Deleted || c.ID == 0 || c.ID > 65535 || uint64(c.NextOrdinal) > uint64(c.recordCount())*4+4096 || c.Config.IndexType != demandBTree {
 			return false
 		}
 		pc := &pagedCollection{Config: c.Config, ID: c.ID, Created: c.CreatedLSN, Updated: c.UpdatedLSN, Next: c.NextOrdinal, Count: c.LiveCount}
@@ -159,11 +159,11 @@ func (b *demandBuilder) records(s *persistedState, snapshot []byte, layout snaps
 			}
 		}
 		part, ok := layout[c]
-		if !ok || len(part.ids) != len(c.Records) {
+		if !ok || len(part.ids) != c.recordCount() {
 			return false
 		}
 		for _, id := range part.ids {
-			r := c.Records[id]
+			r := c.record(id, &recordValue{})
 			external := r.externalPayload()
 			ref := off
 			if external {

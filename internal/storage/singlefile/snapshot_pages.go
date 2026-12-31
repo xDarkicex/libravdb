@@ -55,7 +55,7 @@ func encodePagedState(state *persistedState, enc *util.BinaryEncoder, layout sna
 		ids := sortedRecordIDs(c)
 		layout[c] = collectionLayout{ids: ids}
 		for _, id := range ids {
-			r := c.Records[id]
+			r := c.record(id, &recordValue{})
 			if r.externalPayload() {
 				if err := w.slot(r); err != nil {
 					return nil, err
@@ -127,6 +127,7 @@ func (w *pageWriter) slot(r *recordValue) error {
 }
 
 type pageRegion struct {
+	keys  string // immutable ID tape for fresh packed rows
 	data  []byte
 	cache sync.Map
 }

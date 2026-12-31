@@ -1670,11 +1670,17 @@ func (s *txCommitState) prepareIndexDeltas(ctx context.Context, names []string) 
 			continue
 		}
 		deltaCollections[name] = true
-		puts, deletes := state.indexDeltaEntries()
-		if len(puts) == 0 && len(deletes) == 0 {
-			continue
+		var candidate index.PreparedMutation
+		var err error
+		if direct, ok := deltaIndex.(index.OrdinalInserter); ok && state.flat != nil && state.flat.inserts != nil {
+			candidate, err = direct.PrepareOrdinalInserts(ctx, len(state.flat.directory), state.flat.insertAt)
+		} else {
+			puts, deletes := state.indexDeltaEntries()
+			if len(puts) == 0 && len(deletes) == 0 {
+				continue
+			}
+			candidate, err = deltaIndex.PrepareMutations(ctx, puts, deletes)
 		}
-		candidate, err := deltaIndex.PrepareMutations(ctx, puts, deletes)
 		if errors.Is(err, btree.ErrDeltaNeedsRebuild) {
 			// The old rebuild path accepts wider keys than some delta layouts.
 			delete(deltaCollections, name)
@@ -1698,6 +1704,9 @@ func abortIndexDeltas(prepared map[string]index.PreparedMutation, cause error) e
 func (state *txCollectionState) indexDeltaEntries() ([]*index.VectorEntry, []string) {
 	if state.flat == nil {
 		return state.workingIndexDeltaEntries()
+	}
+	if state.flat.inserts != nil {
+		return state.flat.insertEntries(), nil
 	}
 	state.flat.sortEntries()
 	puts := make([]*index.VectorEntry, 0, len(state.flat.entries))
@@ -1805,7 +1814,6 @@ type flatTxSlot struct {
 // Unlike the historical base/working maps, its cardinality is the number of
 // transaction IDs, never the collection size.
 type flatTxEntry struct {
-	packed             *singlefile.PackedRow
 	base               *index.VectorEntry
 	current            *index.VectorEntry
 	id                 string
@@ -1815,12 +1823,14 @@ type flatTxEntry struct {
 }
 
 type flatTxCollectionState struct {
-	lookup  *memory.TypedIDMap[flatTxSlot]
-	arena   *memory.Arena
-	slots   []flatTxSlot
-	entries []flatTxEntry
-	headers []index.VectorEntry
-	bulk    bool
+	inserts   *insertScratch
+	directory []insertSlot
+	lookup    *memory.TypedIDMap[flatTxSlot]
+	arena     *memory.Arena
+	slots     []flatTxSlot
+	entries   []flatTxEntry
+	headers   []index.VectorEntry
+	bulk      bool
 }
 
 func alignUp8(n uint64) uint64 {
@@ -1892,6 +1902,11 @@ func (s *flatTxCollectionState) close() {
 	if s.arena != nil {
 		_ = s.arena.Free()
 		s.arena = nil
+	}
+	if s.inserts != nil {
+		s.inserts.release()
+		s.inserts = nil
+		s.directory = nil
 	}
 	s.slots = nil
 	s.headers = nil
@@ -2308,6 +2323,11 @@ func (s *txCommitState) storageOps() []storage.TxOperation {
 	count := 0
 	for _, state := range s.collections {
 		if state.flat != nil {
+			// packedInserts admits only a single collection of fresh puts.
+			if f := state.flat; f.inserts != nil {
+				n := len(f.directory)
+				return f.inserts.ops[:n:n]
+			}
 			count += len(state.flat.entries)
 		} else {
 			count += len(state.touched)
@@ -2334,12 +2354,12 @@ func (s *txCommitState) storageOps() []storage.TxOperation {
 						graphNodeID = ids[entry.id]
 					}
 					ops = append(ops, storage.TxOperation{
-						Type:       storage.TxOperationPut,
-						Collection: collectionName,
-						ID:         entry.id,
-						Ordinal:    entry.current.Ordinal,
-						Vector:     entry.current.Vector,
-						Metadata:   entry.current.Metadata, Packed: entry.wire(),
+						Type:               storage.TxOperationPut,
+						Collection:         collectionName,
+						ID:                 entry.id,
+						Ordinal:            entry.current.Ordinal,
+						Vector:             entry.current.Vector,
+						Metadata:           entry.current.Metadata,
 						GraphNodeID:        graphNodeID,
 						ExpectedVersion:    entry.expectedVersion,
 						HasExpectedVersion: entry.hasExpectedVersion,
@@ -2431,6 +2451,15 @@ func (s *txCommitState) validateCAS() error {
 }
 
 func (s *txCommitState) applyPreparedOrdinals(ops []storage.TxOperation) {
+	// Native PrepareOwnedTx assigns ordinals in place without reordering.
+	if len(ops) > 0 {
+		if state := s.collections[ops[0].Collection]; state != nil && state.flat != nil && state.flat.inserts != nil {
+			for i := range ops {
+				state.flat.directory[i].ordinal = ops[i].Ordinal
+			}
+			return
+		}
+	}
 	var last *flatTxCollectionState
 	next := 0
 	for _, op := range ops {
@@ -2544,6 +2573,10 @@ func (state *txCollectionState) overlayIndexRebuildEntries(ctx context.Context) 
 	}
 	// The overlay already contains the final record mutations and the ordinals
 	// assigned by storage preparation. Reuse them without staging a second write.
+	if state.flat.inserts != nil {
+		// Fresh IDs cannot overlap the locked base.
+		return append(base, state.flat.insertEntries()...), nil
+	}
 	entries := base[:0]
 	for _, entry := range base {
 		if state.flat.bulk {

@@ -15,7 +15,7 @@ const bm25Type = 252
 
 func (col *persistedCollection) buildTextIndex(def storage.SQLIndexDefinition) *bm25.Index {
 	x := bm25.New(def.Columns, *def.BM25)
-	for id, row := range col.Records {
+	for id, row := range col.allRecords {
 		if !row.Deleted {
 			x.Add(row.Ordinal, id, row.readMetadata())
 		}
@@ -72,7 +72,7 @@ func (e *Engine) restoreTextIndex(entry indexBlockEntry, lsn uint64) {
 			continue
 		}
 		x := bm25.Decode(&d, def.Columns, *def.BM25, col.LiveCount, func(ord uint32) bool {
-			return int(ord) < len(col.ordinalToID) && col.ordinalToID[ord] != ""
+			return int(ord) < col.ordinalLimit() && col.ordinalID(ord) != ""
 		})
 		if x != nil {
 			if col.textIndexes == nil {
@@ -116,9 +116,10 @@ func (v BM25View) Len() int { return int(v.col.LiveCount) }
 // LiveOrdinal resolves a vector index hit against the pinned text view.
 func (v BM25View) LiveOrdinal(id string, ordinal uint32) (uint32, bool) {
 	if id == "" {
-		return ordinal, uint64(ordinal) < uint64(len(v.col.ordinalToID)) && v.col.ordinalToID[ordinal] != ""
+		return ordinal, uint64(ordinal) < uint64(v.col.ordinalLimit()) && v.col.ordinalID(ordinal) != ""
 	}
-	row, ok := v.col.Records[id]
+	row := v.col.record(id, &recordValue{})
+	ok := row != nil
 	if !ok || row.Deleted {
 		return 0, false
 	}
@@ -126,7 +127,8 @@ func (v BM25View) LiveOrdinal(id string, ordinal uint32) (uint32, bool) {
 }
 
 func (v BM25View) Ordinals(yield func(uint32) bool) {
-	for ord, id := range v.col.ordinalToID {
+	for ord := 0; ord < v.col.ordinalLimit(); ord++ {
+		id := v.col.ordinalID(uint32(ord))
 		if id != "" && !yield(uint32(ord)) {
 			return
 		}
@@ -134,10 +136,10 @@ func (v BM25View) Ordinals(yield func(uint32) bool) {
 }
 
 func (v BM25View) Read(ord uint32, fields BM25Fields) BM25Row {
-	id := v.col.ordinalToID[ord]
+	id := v.col.ordinalID(ord)
 	row := BM25Row{ID: id, Ordinal: ord}
 	if fields != BM25ID {
-		r := v.col.Records[id]
+		r := v.col.record(id, &recordValue{})
 		row.Version = r.Version
 		if fields&BM25Metadata != 0 {
 			row.Metadata = r.readMetadata()

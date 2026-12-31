@@ -285,6 +285,7 @@ func (e *Engine) NarrowNumericGraphRows(collection string, snapshot uint64) bool
 }
 
 type persistedCollection struct {
+	runs recordRuns
 	// Pointer-bearing records live in bounded GC-visible blocks.
 	recordTail       []recordValue
 	changedOrdinals  map[uint32]string
@@ -486,6 +487,7 @@ type Engine struct {
 	changeGeneration     uint64
 	packedFrames         []walRecord
 	packedPuts           []pendingPut
+	packedSizes          []uint32
 	packedIngest         bool
 	bulkGeneration       uint64 // synced owned metadata batches only, under mu
 	dirtyOps             int
@@ -1445,7 +1447,7 @@ func (e *Engine) rebuildReverseDirectoryFromRecords() error {
 		col := e.state.Collections[name]
 		if col.Deleted {
 			// Still publish tombstones for records in deleted collections.
-			for _, rec := range col.Records {
+			for _, rec := range col.allRecords {
 				if rec == nil || rec.GraphNodeID == 0 {
 					continue
 				}
@@ -1459,7 +1461,7 @@ func (e *Engine) rebuildReverseDirectoryFromRecords() error {
 			}
 			continue
 		}
-		for id, rec := range col.Records {
+		for id, rec := range col.allRecords {
 			if rec == nil || rec.GraphNodeID == 0 {
 				continue
 			}
@@ -1610,10 +1612,10 @@ func (e *Engine) resolveNodeIDLocked(id uint64) (string, string, error) {
 		key, err := col.pagedID(entry.ordinal)
 		return name, key, err
 	}
-	if int(entry.ordinal) >= len(col.ordinalToID) {
+	if int(entry.ordinal) >= col.ordinalLimit() {
 		return "", "", storage.ErrUnknownGraphNodeID
 	}
-	recordID := col.ordinalToID[entry.ordinal]
+	recordID := col.ordinalID(entry.ordinal)
 	if recordID == "" {
 		return "", "", storage.ErrUnknownGraphNodeID
 	}
@@ -1657,7 +1659,7 @@ func (e *Engine) CurrentGraphPoint(collection, id string, node, snapshot uint64,
 
 		id = key
 	}
-	r := col.Records[id]
+	r := col.record(id, &recordValue{})
 	if r == nil && col.demand != nil {
 		var err error
 		r, err = col.demand.lookup(collection, id)
@@ -1684,14 +1686,14 @@ func (e *Engine) GetNodeID(ctx context.Context, collection, id string) (uint64, 
 	if col == nil || col.Deleted {
 		return 0, fmt.Errorf("collection %s not found", collection)
 	}
-	if d := e.demand; d != nil && col.Records[id] == nil {
+	if d := e.demand; d != nil && col.record(id, &recordValue{}) == nil {
 		r, err := d.primary(collection, id)
 		if err != nil {
 			return 0, err
 		}
 		return r.node, nil
 	}
-	rec := col.Records[id]
+	rec := col.record(id, &recordValue{})
 	if rec == nil || rec.Deleted {
 		return 0, fmt.Errorf("%w: %s", storage.ErrRecordNotFound, id)
 	}
@@ -1714,7 +1716,7 @@ func (e *Engine) GraphNodeIDForRecordVersion(collection, id string, ordinal uint
 	if col == nil || col.Deleted {
 		return 0, storage.ErrUnknownGraphNodeID
 	}
-	record := col.Records[id]
+	record := col.record(id, &recordValue{})
 	if record == nil || record.Ordinal != ordinal || record.GraphNodeID == 0 {
 		return 0, storage.ErrUnknownGraphNodeID
 	}
@@ -2609,7 +2611,7 @@ func (e *Engine) applyCommittedFrames(
 			if collection == nil || collection.Deleted {
 				return fmt.Errorf("collection %s not found during index delta replay", payload.Collection)
 			}
-			previous := collection.Records[payload.ID]
+			previous := collection.record(payload.ID, &recordValue{})
 			replace := previous != nil && !previous.Deleted
 			var previousOrdinal uint32
 			if replace {
@@ -2630,7 +2632,7 @@ func (e *Engine) applyCommittedFrames(
 			if _, rebuilding := touchedCollections[payload.Collection]; rebuilding {
 				continue
 			}
-			current := collection.Records[payload.ID]
+			current := collection.record(payload.ID, &recordValue{})
 			entry := &index.VectorEntry{
 				ID:       payload.ID,
 				Vector:   current.readVector(),
@@ -2655,7 +2657,7 @@ func (e *Engine) applyCommittedFrames(
 				present bool
 			)
 			if collection != nil && !collection.Deleted {
-				current := collection.Records[payload.ID]
+				current := collection.record(payload.ID, &recordValue{})
 				if current != nil && !current.Deleted {
 					ordinal = current.Ordinal
 					present = true
@@ -2760,7 +2762,7 @@ func (e *Engine) applyDeleteCollection(name string, lsn uint64) {
 		collection.UpdatedLSN = lsn
 		// Tombstone all GraphNodeIDs in the deleted collection.
 		if e.reverseDir != nil {
-			for _, rec := range collection.Records {
+			for _, rec := range collection.allRecords {
 				if rec != nil && rec.GraphNodeID != 0 {
 					e.rememberTombstonedGraphNodeID(rec.GraphNodeID)
 					_ = e.reverseDir.tombstone(rec.GraphNodeID)
@@ -3034,7 +3036,7 @@ func (e *Engine) applyRecordPutFields(collectionName, id string, ordinal uint32,
 	// in the same replay path, so recovered databases cannot use a snapshot
 	// known to predate a committed write.
 	collection.Config.CostModelStats = nil
-	current := collection.Records[id]
+	current := collection.mutableRecord(id)
 	if current == nil {
 		if len(collection.recordTail) > 0 {
 			current = &collection.recordTail[0]
@@ -3116,7 +3118,7 @@ func (e *Engine) applyRecordPutFields(collectionName, id string, ordinal uint32,
 }
 
 func ensureOrdinalSlot(collection *persistedCollection, ordinal uint32, id string) {
-	if collection.demand != nil {
+	if collection.demand != nil || collection.runs.count != 0 {
 		collection.changedOrdinals[ordinal] = id
 		return
 	}
@@ -3133,6 +3135,10 @@ func ensureOrdinalSlot(collection *persistedCollection, ordinal uint32, id strin
 // atomic CAS is the serialization point shared by concurrent transactions and
 // direct writes. Aborted reservations intentionally leave gaps.
 func reserveOrdinal(collection *persistedCollection) (uint32, error) {
+	return reserveOrdinalWithTrace(collection, traceEnabled())
+}
+
+func reserveOrdinalWithTrace(collection *persistedCollection, trace bool) (uint32, error) {
 	if collection == nil {
 		return 0, fmt.Errorf("collection is nil")
 	}
@@ -3142,7 +3148,7 @@ func reserveOrdinal(collection *persistedCollection) (uint32, error) {
 			return 0, fmt.Errorf("ordinal space exhausted")
 		}
 		if collection.reservedNextOrdinal.CompareAndSwap(current, current+1) {
-			if traceEnabled() {
+			if trace {
 				log.Printf("singlefile: reserved ordinal %d (frontier was %d)", current, current)
 			}
 			return current, nil
@@ -3170,7 +3176,7 @@ func advanceReservedOrdinal(collection *persistedCollection, ordinal uint32) {
 }
 
 func ensureOrdinalCapacity(collection *persistedCollection, minSize int) {
-	if collection == nil || collection.demand != nil || minSize <= len(collection.ordinalToID) {
+	if collection == nil || collection.demand != nil || collection.runs.count != 0 || minSize <= len(collection.ordinalToID) {
 		return
 	}
 	grown := make([]string, nextOrdinalCapacity(len(collection.ordinalToID), minSize))
@@ -3284,7 +3290,7 @@ func (e *Engine) readRecordAtLSN(collectionName, id string, snapshotLSN uint64, 
 		return true, nil
 	}
 	// Check current (live) version.
-	current := collection.Records[id]
+	current := collection.record(id, &recordValue{})
 	if current != nil && !current.Deleted && current.CreatedLSN <= snapshotLSN {
 		if dst != nil {
 			*dst = storage.TemporalRecord{
@@ -3334,7 +3340,7 @@ func (e *Engine) listVisibleAtLSN(collectionName string, snapshotLSN uint64, fn 
 		return fmt.Errorf("%w: LSN %d < oldest retained %d", ErrRetentionExpired, snapshotLSN, e.oldestRetainedLSN)
 	}
 
-	for id, current := range collection.Records {
+	for id, current := range collection.allRecords {
 		found := false
 		if versions, ok := collection.HistoricalVersions[id]; ok {
 			for i := len(versions) - 1; i >= 0; i-- {
@@ -3399,12 +3405,12 @@ func (e *Engine) ListOwnedVersionsBetween(collectionName string, startLSN, endLS
 	if opts.ID != nil {
 		ids = []string{*opts.ID}
 	} else {
-		ids = make([]string, 0, len(collection.Records)+len(collection.HistoricalVersions))
-		for id := range collection.Records {
+		ids = make([]string, 0, collection.recordCount()+len(collection.HistoricalVersions))
+		for id := range collection.allRecords {
 			ids = append(ids, id)
 		}
 		for id := range collection.HistoricalVersions {
-			if _, ok := collection.Records[id]; !ok {
+			if collection.record(id, &recordValue{}) == nil {
 				ids = append(ids, id)
 			}
 		}
@@ -3442,7 +3448,7 @@ func (e *Engine) ListOwnedVersionsBetween(collectionName string, startLSN, endLS
 				return nil
 			}
 		}
-		if current := collection.Records[id]; current != nil && !current.Deleted && current.CreatedLSN <= endLSN {
+		if current := collection.record(id, &recordValue{}); current != nil && !current.Deleted && current.CreatedLSN <= endLSN {
 			row := &storage.TemporalVersion{
 				ID: id, Ordinal: current.Ordinal, Version: current.Version, BeginLSN: current.CreatedLSN, BeginTime: toTime(current.CreatedLSN),
 			}
@@ -3466,7 +3472,7 @@ func (e *Engine) applyRecordDelete(collectionName, id string, lsn uint64) {
 		return
 	}
 	collection.Config.CostModelStats = nil
-	current := collection.Records[id]
+	current := collection.mutableRecord(id)
 	if current == nil || current.Deleted {
 		return
 	}
@@ -3498,7 +3504,9 @@ func (e *Engine) applyRecordDelete(collectionName, id string, lsn uint64) {
 		collection.changedOrdinals[current.Ordinal] = ""
 		collection.demand.noteDeletion(collectionName, current.Ordinal)
 	}
-	if int(current.Ordinal) < len(collection.ordinalToID) {
+	if collection.runs.count != 0 {
+		collection.changedOrdinals[current.Ordinal] = ""
+	} else if int(current.Ordinal) < len(collection.ordinalToID) {
 		collection.ordinalToID[current.Ordinal] = ""
 	}
 	if current.GraphNodeID != 0 {
@@ -4427,6 +4435,7 @@ func captureSnapshot(e *Engine, immutable bool) *persistedState {
 	}
 	for name, coll := range e.state.Collections {
 		c := &persistedCollection{
+			runs:             coll.runs,
 			complexGraphRows: coll.complexGraphRows,
 			ID:               coll.ID,
 			Config:           coll.Config,
@@ -6063,7 +6072,7 @@ func (e *Engine) appendBatchRunWALLocked(batches []batchEntry) (uint64, uint64, 
 			if err := e.seedRow(batches[i].collection, entry.ID); err != nil {
 				return 0, 0, 0, err
 			}
-			if current := collection.Records[entry.ID]; current != nil {
+			if current := collection.record(entry.ID, &recordValue{}); current != nil {
 				entry.Ordinal = current.Ordinal
 			} else if !entry.OrdinalReserved && entry.Ordinal < collection.NextOrdinal {
 				ordinal, err := reserveOrdinal(collection)
@@ -6124,7 +6133,7 @@ func (e *Engine) appendBatchRunWALLocked(batches []batchEntry) (uint64, uint64, 
 			var graphNodeID uint64
 			mapKey := recordKey{id: entry.ID}
 
-			current := collection.Records[entry.ID]
+			current := collection.record(entry.ID, &recordValue{})
 			if assigned, ok := assignedIDs[mapKey]; ok {
 				graphNodeID = assigned
 			} else if current != nil && !current.Deleted && current.GraphNodeID != 0 {
@@ -6387,7 +6396,7 @@ func (e *Engine) deleteRecord(name, id string) error {
 	if err := e.seedRow(name, id); err != nil {
 		return err
 	}
-	record := collection.Records[id]
+	record := collection.record(id, &recordValue{})
 	if record == nil || record.Deleted {
 		return fmt.Errorf("entry %s does not exist", id)
 	}
@@ -6469,6 +6478,7 @@ func (e *Engine) prepareTx(ctx context.Context, ops []storage.TxOperation, owned
 		prepared = make([]storage.TxOperation, len(ops))
 	}
 	frontiers := make(map[string]uint32)
+	trace := traceEnabled()
 	for i, op := range ops {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -6501,7 +6511,7 @@ func (e *Engine) prepareTx(ctx context.Context, ops []storage.TxOperation, owned
 			continue
 		}
 
-		if current := collection.Records[op.ID]; current != nil {
+		if current := collection.record(op.ID, &recordValue{}); current != nil {
 			prepared[i].Ordinal = current.Ordinal
 			// Preserve identity before the epoch reserves IDs for new rows.
 			// Otherwise an update can encode a fresh ID in the WAL while
@@ -6512,7 +6522,7 @@ func (e *Engine) prepareTx(ctx context.Context, ops []storage.TxOperation, owned
 			continue
 		}
 
-		ordinal, err := reserveOrdinal(collection)
+		ordinal, err := reserveOrdinalWithTrace(collection, trace)
 		if err != nil {
 			return nil, fmt.Errorf("reserve ordinal for %s/%s: %w", op.Collection, op.ID, err)
 		}
@@ -6744,8 +6754,13 @@ func (e *Engine) commitTx(ctx context.Context, ops []storage.TxOperation, receip
 	// Keep only lengths from bulk put frames. The WAL arena is reused as
 	// soon as the append completes, so no record may retain a slice into it.
 	var sizes []uint32
-	if len(ops) >= 128 {
-		sizes = make([]uint32, len(ops))
+	if reuse && len(ops) >= 128 {
+		e.packedSizes = slices.Grow(e.packedSizes[:0], len(ops))[:len(ops)]
+		sizes = e.packedSizes
+		clear(sizes)
+	} else if len(ops) >= 128 {
+		sizes = reserveColumn[uint32](&edgeBuffers, len(ops))[:len(ops)]
+		clear(sizes)
 	}
 	var puts []pendingPut
 	if len(ops) >= 4096 && runtime.GOMAXPROCS(0) > 1 && ops[0].Type == storage.TxOperationPut {
@@ -6805,7 +6820,7 @@ func (e *Engine) commitTx(ctx context.Context, ops []storage.TxOperation, receip
 				graphNodeID = op.GraphNodeID
 			} else if assigned, ok := assignedIDs[mapKey]; ok {
 				graphNodeID = assigned
-			} else if current := collection.Records[op.ID]; current != nil && !current.Deleted && current.GraphNodeID != 0 {
+			} else if current := collection.record(op.ID, &recordValue{}); current != nil && !current.Deleted && current.GraphNodeID != 0 {
 				graphNodeID = current.GraphNodeID
 			} else {
 				if nextID == math.MaxUint64 {
@@ -6900,7 +6915,7 @@ func (e *Engine) commitTx(ctx context.Context, ops []storage.TxOperation, receip
 		case storage.TxOperationGraphVertexLabel:
 			node := labelNodes[recordKey{collection: op.Collection, id: op.ID}]
 			if node == 0 {
-				if current := collection.Records[op.ID]; current != nil && !current.Deleted {
+				if current := collection.record(op.ID, &recordValue{}); current != nil && !current.Deleted {
 					node = current.GraphNodeID
 				}
 			}
@@ -7028,7 +7043,7 @@ func (e *Engine) commitTx(ctx context.Context, ops []storage.TxOperation, receip
 			mapKey := recordKey{collection: op.Collection, id: op.ID}
 			if assigned, ok := assignedIDs[mapKey]; ok {
 				ops[i].GraphNodeID = assigned
-			} else if current := e.state.Collections[op.Collection].Records[op.ID]; current != nil && current.GraphNodeID != 0 {
+			} else if current := e.state.Collections[op.Collection].record(op.ID, &recordValue{}); current != nil && current.GraphNodeID != 0 {
 				ops[i].GraphNodeID = current.GraphNodeID
 			}
 		}
@@ -7050,7 +7065,11 @@ func (e *Engine) commitTx(ctx context.Context, ops []storage.TxOperation, receip
 		}
 	}
 	putIndex := 0
-	for i, op := range ops {
+	publish := ops
+	if owned && e.publishRecordRun(ops, sizes, commitLSN) {
+		publish = nil
+	}
+	for i, op := range publish {
 		switch op.Type {
 		case storage.TxOperationPut:
 			var metadata map[string]interface{}
@@ -7757,7 +7776,7 @@ func (c *Collection) AssignOrdinals(ctx context.Context, entries []*index.Vector
 		if err := c.engine.seedRow(c.name, entry.ID); err != nil {
 			return err
 		}
-		if current := persisted.Records[entry.ID]; current != nil {
+		if current := persisted.record(entry.ID, &recordValue{}); current != nil {
 			entry.Ordinal = current.Ordinal
 			entry.OrdinalReserved = false
 			continue
@@ -7820,7 +7839,7 @@ func (c *Collection) assignOrdinal(entry *index.VectorEntry) error {
 	if entry == nil {
 		return nil
 	}
-	if d := persisted.demand; d != nil && persisted.Records[entry.ID] == nil {
+	if d := persisted.demand; d != nil && persisted.record(entry.ID, &recordValue{}) == nil {
 		row, err := d.primary(c.name, entry.ID)
 		if err == nil {
 			entry.Ordinal = row.ordinal
@@ -7831,7 +7850,7 @@ func (c *Collection) assignOrdinal(entry *index.VectorEntry) error {
 			return err
 		}
 	}
-	if current := persisted.Records[entry.ID]; current != nil {
+	if current := persisted.record(entry.ID, &recordValue{}); current != nil {
 		entry.Ordinal = current.Ordinal
 		entry.OrdinalReserved = false
 		return nil
@@ -7915,7 +7934,7 @@ func (c *Collection) readInto(id string, updates map[string]any, dst *index.Vect
 	if persisted == nil || persisted.Deleted {
 		return nil, fmt.Errorf("collection %s not found", c.name)
 	}
-	record := persisted.Records[id]
+	record := persisted.record(id, &recordValue{})
 	if d := persisted.demand; d != nil && record == nil {
 		var err error
 		record, err = d.lookup(c.name, id)
@@ -7974,7 +7993,7 @@ func (c *Collection) GetOrdinal(ctx context.Context, id string) (uint32, error) 
 	if persisted == nil || persisted.Deleted {
 		return 0, fmt.Errorf("collection %s not found", c.name)
 	}
-	record := persisted.Records[id]
+	record := persisted.record(id, &recordValue{})
 	if d := persisted.demand; d != nil && record == nil {
 		row, err := d.primary(c.name, id)
 		return row.ordinal, err
@@ -7996,7 +8015,7 @@ func (c *Collection) Exists(ctx context.Context, id string) (bool, error) {
 	if persisted == nil || persisted.Deleted {
 		return false, fmt.Errorf("collection %s not found", c.name)
 	}
-	record := persisted.Records[id]
+	record := persisted.record(id, &recordValue{})
 	if d := persisted.demand; d != nil && record == nil {
 		_, err := d.primary(c.name, id)
 		if errors.Is(err, storage.ErrRecordNotFound) {
@@ -8051,14 +8070,14 @@ func (c *Collection) GetByOrdinal(ordinal uint32) ([]float32, error) {
 		}
 		return row.readVector(), nil
 	}
-	if int(ordinal) >= len(persisted.ordinalToID) {
+	if int(ordinal) >= persisted.ordinalLimit() {
 		return nil, fmt.Errorf("ordinal %d not found", ordinal)
 	}
-	id := persisted.ordinalToID[ordinal]
+	id := persisted.ordinalID(ordinal)
 	if id == "" {
 		return nil, fmt.Errorf("ordinal %d not found", ordinal)
 	}
-	record := persisted.Records[id]
+	record := persisted.record(id, &recordValue{})
 	if record == nil || record.Deleted {
 		return nil, fmt.Errorf("ordinal %d not found", ordinal)
 	}
@@ -8095,14 +8114,14 @@ func (c *Collection) GetIDByOrdinal(ctx context.Context, ordinal uint32) (string
 	if persisted.demand != nil {
 		return persisted.pagedID(ordinal)
 	}
-	if int(ordinal) >= len(persisted.ordinalToID) {
+	if int(ordinal) >= persisted.ordinalLimit() {
 		return "", fmt.Errorf("ordinal %d not found", ordinal)
 	}
-	id := persisted.ordinalToID[ordinal]
+	id := persisted.ordinalID(ordinal)
 	if id == "" {
 		return "", fmt.Errorf("ordinal %d not found", ordinal)
 	}
-	record := persisted.Records[id]
+	record := persisted.record(id, &recordValue{})
 	if record == nil || record.Deleted {
 		return "", fmt.Errorf("ordinal %d not found", ordinal)
 	}
@@ -8121,7 +8140,7 @@ func (c *Collection) MemoryUsage(ctx context.Context) (int64, error) {
 		return 0, fmt.Errorf("collection %s not found", c.name)
 	}
 	var usage int64
-	for id, record := range persisted.Records {
+	for id, record := range persisted.allRecords {
 		if record == nil || record.Deleted {
 			continue
 		}
@@ -8216,13 +8235,13 @@ func (c *Collection) iterateEntries(ctx context.Context, columns []string, field
 			c.engine.mu.RUnlock()
 			return fmt.Errorf("collection %s was deleted during iteration", c.name)
 		}
-		ordinalEnd := min(end, uint32(len(persisted.ordinalToID)))
+		ordinalEnd := min(end, uint32(persisted.ordinalLimit()))
 		for ordinal := start; ordinal < ordinalEnd; ordinal++ {
-			id := persisted.ordinalToID[ordinal]
+			id := persisted.ordinalID(ordinal)
 			if id == "" {
 				continue
 			}
-			record := persisted.Records[id]
+			record := persisted.record(id, &recordValue{})
 			if record == nil || record.Deleted || record.Ordinal != ordinal {
 				continue
 			}
@@ -8320,7 +8339,7 @@ func (c *Collection) assignOrdinals(entries []*index.VectorEntry) error {
 		if entry == nil {
 			continue
 		}
-		if d := persisted.demand; d != nil && persisted.Records[entry.ID] == nil {
+		if d := persisted.demand; d != nil && persisted.record(entry.ID, &recordValue{}) == nil {
 			row, err := d.primary(c.name, entry.ID)
 			if err == nil {
 				entry.Ordinal = row.ordinal
@@ -8331,7 +8350,7 @@ func (c *Collection) assignOrdinals(entries []*index.VectorEntry) error {
 				return err
 			}
 		}
-		if current := persisted.Records[entry.ID]; current != nil {
+		if current := persisted.record(entry.ID, &recordValue{}); current != nil {
 			entry.Ordinal = current.Ordinal
 			continue
 		}

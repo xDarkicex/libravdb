@@ -57,7 +57,7 @@ func (e *Engine) ReconcilePrimary(name string, reconcile func(uint64, func([]byt
 		return fmt.Errorf("no recovery snapshot for %q", name)
 	}
 	return reconcile(col.LiveCount, func(key []byte) (uint32, uint32, uint64, bool) {
-		r := col.Records[string(key)]
+		r := col.record(string(key), &recordValue{})
 		if r == nil || r.Deleted {
 			return 0, 0, 0, false
 		}

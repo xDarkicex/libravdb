@@ -34,7 +34,7 @@ func (c *Collection) ProjectTextKey(ctx context.Context, column string, keys, id
 		return out, false, fmt.Errorf("collection %s not found", c.name)
 	}
 	out.Owners = make(map[string]string, col.LiveCount)
-	for id, rec := range col.Records {
+	for id, rec := range col.allRecords {
 		if rec.Deleted {
 			continue
 		}

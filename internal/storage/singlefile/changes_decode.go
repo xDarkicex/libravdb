@@ -107,6 +107,8 @@ const changeFlatLimit = 4096
 type changeBlock struct {
 	// Only the IDs vary in a complete run of consecutive puts to one collection.
 	// Partial blocks always use fields so appends never modify a snapshot.
+	run    *putChanges
+	start  int
 	edges  *changeRun
 	puts   *putBlock
 	fields *changeFields
@@ -244,6 +246,9 @@ func (rows *changeColumns) at(i uint64) changeMutation {
 		}
 		b := rows.blocks[i/changeBlockRows]
 		j := i % changeBlockRows
+		if b.run != nil {
+			return b.run.at(b.start + int(j))
+		}
 		if b.edges != nil {
 			return b.edges.at(int(j))
 		}

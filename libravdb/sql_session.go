@@ -34,20 +34,21 @@ func (c *sessionEpochContext) Value(key any) any {
 }
 
 type SQLSession struct {
-	rowDecoder  *apexjson.Decoder
-	rowValues   [][]byte
-	rowNulls    []bool
-	db          *Database
-	mu          sync.Mutex
-	epoch       *EpochTx
-	edgeBuffers edgeScratch
-	graphBuffer graph.TxnBuffer
-	graphSlots  map[string]*graph.Txn
-	literals    sqlparse.LiteralEdges
-	prepared    map[string]string
-	handles     map[*SessionStatement]*PreparedStatement
-	config      SessionConfig
-	closed      bool
+	rowDecoder   *apexjson.Decoder
+	rowValues    [][]byte
+	rowNulls     []bool
+	batchScratch rowBatchScratch
+	db           *Database
+	mu           sync.Mutex
+	epoch        *EpochTx
+	edgeBuffers  edgeScratch
+	graphBuffer  graph.TxnBuffer
+	graphSlots   map[string]*graph.Txn
+	literals     sqlparse.LiteralEdges
+	prepared     map[string]string
+	handles      map[*SessionStatement]*PreparedStatement
+	config       SessionConfig
+	closed       bool
 }
 
 func (db *Database) NewSQLSession(ctx context.Context) (*SQLSession, error) {
@@ -282,6 +283,7 @@ func (s *SQLSession) Close() error {
 		s.rowDecoder.Free()
 		s.rowDecoder = nil
 		s.rowValues, s.rowNulls = nil, nil
+		s.batchScratch = rowBatchScratch{}
 	}
 	if s.epoch != nil {
 		_ = s.epoch.Rollback(context.Background())
@@ -294,6 +296,16 @@ func (s *SQLSession) Close() error {
 // rollback. Failed epochs never lend their buffers to a new transaction.
 func (s *SQLSession) finishEpoch() {
 	e := s.epoch
+	clear(s.batchScratch.rows)
+	s.batchScratch.rows = s.batchScratch.rows[:0]
+	if tx, ok := e.record.(*transaction); ok && len(tx.ops) > 0 && tx.ops[0].packed != nil && cap(tx.ops) <= maxBatchScratch {
+		clear(tx.ops)
+		s.batchScratch.mutations, tx.ops = tx.ops[:0], nil
+		if len(e.provisionalNodes) <= maxBatchScratch {
+			clear(e.provisionalNodes)
+			s.batchScratch.nodes, e.provisionalNodes = e.provisionalNodes, nil
+		}
+	}
 	e.edgeScratch.moveBuffers(&s.edgeBuffers)
 	if len(e.graphs) <= 16 {
 		clear(e.graphs)

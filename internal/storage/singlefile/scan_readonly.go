@@ -60,7 +60,7 @@ func (c *Collection) scanReadOnlyWindow(ctx context.Context, start, end uint32, 
 	if err != nil {
 		return err
 	}
-	end = min(end, uint32(len(persisted.ordinalToID)))
+	end = min(end, uint32(persisted.ordinalLimit()))
 	for ordinal := start; ordinal < end; ordinal++ {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -72,11 +72,11 @@ func (c *Collection) scanReadOnlyWindow(ctx context.Context, start, end uint32, 
 	return nil
 }
 func visitReadOnlyOrdinal(persisted *persistedCollection, ordinal uint32, fn func(string, uint32, uint64, []float32, map[string]interface{}) error) error {
-	id := persisted.ordinalToID[ordinal]
+	id := persisted.ordinalID(ordinal)
 	if id == "" {
 		return nil
 	}
-	record := persisted.Records[id]
+	record := persisted.record(id, &recordValue{})
 	if record == nil || record.Deleted || record.Ordinal != ordinal {
 		return nil
 	}

@@ -112,6 +112,7 @@ func (s *SQLSession) invalidateHandles() {
 // Commit and Rollback close EpochTx even when publication or cleanup fails.
 // Discard its scratch state rather than recycling partially applied buffers.
 func (s *SQLSession) discardFailedEpoch() {
+	s.batchScratch.rows = nil
 	s.epoch = nil
 	s.graphBuffer = graph.TxnBuffer{}
 }
