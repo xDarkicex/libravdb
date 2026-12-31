@@ -23,8 +23,9 @@ import (
 
 // Executor dispatches physical plans to concrete execution paths.
 type Executor struct {
-	db      *Database
-	explain *SQLExplainPlan // request-local, never stored in a cached plan
+	rowBatch bool // private scalar maps from UpsertRowsJSON
+	db       *Database
+	explain  *SQLExplainPlan // request-local, never stored in a cached plan
 }
 
 func recordsVisibleInContext(ctx context.Context, col *Collection) ([]Record, error) {
@@ -3179,7 +3180,7 @@ func (e *Executor) executeInsert(ctx context.Context, plan *optimizer.PhysicalPl
 	for i := 0; i < len(plan.InsertValues); i += colCount {
 		var id string
 		var vec []float32
-		meta := make(map[string]interface{})
+		meta := make(map[string]interface{}, max(0, colCount-1))
 		var rowValues map[string]string
 		if len(pkColumns) > 0 {
 			rowValues = make(map[string]string, colCount)
@@ -3594,7 +3595,13 @@ func (e *Executor) stageConflictRows(ctx context.Context, plan *optimizer.Physic
 
 func (e *Executor) stageConflictRow(ctx context.Context, plan *optimizer.PhysicalPlan, writer conflictWriter, current Record, proposed VectorEntry) (Record, error) {
 	if current.ID == "" {
-		if err := writer.Upsert(ctx, plan.CollectionName, proposed.ID, proposed.Vector, proposed.Metadata); err != nil {
+		var err error
+		if epoch, ok := writer.(*EpochTx); ok && e.rowBatch {
+			err = epoch.upsert(ctx, plan.CollectionName, proposed.ID, proposed.Vector, proposed.Metadata, true)
+		} else {
+			err = writer.Upsert(ctx, plan.CollectionName, proposed.ID, proposed.Vector, proposed.Metadata)
+		}
+		if err != nil {
 			return Record{}, fmt.Errorf("upsert %q: %w", proposed.ID, err)
 		}
 		return Record{ID: proposed.ID, Vector: proposed.Vector, Metadata: proposed.Metadata}, nil

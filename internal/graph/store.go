@@ -225,14 +225,16 @@ func (t *Txn) RemapNodeIDs(mapping map[uint64]uint64) {
 	if t == nil || t.txnMutations == nil {
 		return
 	}
-	if len(mapping) > 0 && len(t.adds) > 0 {
-		t.materializeHistory()
+	if len(mapping) == 0 {
+		return
 	}
 	for i := range t.adds {
 		if repl, ok := mapping[t.adds[i].Src]; ok {
+			t.materializeHistory()
 			t.adds[i].Src = repl
 		}
 		if repl, ok := mapping[t.adds[i].Tgt]; ok {
+			t.materializeHistory()
 			t.adds[i].Tgt = repl
 		}
 	}
@@ -276,6 +278,9 @@ func (t *Txn) applyInMemory(lsn uint64) error {
 		return fmt.Errorf("graph transaction is closed")
 	}
 	t.closed = true
+	if lsn != 0 && len(t.removes)+len(t.nodeDrops) == 0 && t.store.publishInitialEdges(t.adds, lsn) {
+		return nil
+	}
 	if err := t.store.applyCommittedOps(t.adds, t.removes, t.nodeDrops); err != nil {
 		return err
 	}
@@ -2404,6 +2409,11 @@ func (g *graphStore) Stats() GraphStats {
 		pageAllocated +
 		g.bitsetPool.allocatedBytes() +
 		g.frontierPool.allocatedBytes()
+	for _, b := range g.checkpoint.batches {
+		if b.bulk != nil {
+			stats.OffHeapMemory += b.bulk.size
+		}
+	}
 	stats.BitsetPoolSegments = g.bitsetPool.segmentCount()
 	stats.FrontierPoolSegments = g.frontierPool.segmentCount()
 	return stats
@@ -2415,6 +2425,14 @@ func (g *graphStore) Close() error {
 	}
 	g.lifecycleMu.Lock()
 	defer g.lifecycleMu.Unlock()
+	var closeErrs []error
+	for _, b := range g.checkpoint.batches {
+		if b.bulk != nil {
+			if err := b.bulk.arena.Free(); err != nil {
+				closeErrs = append(closeErrs, err)
+			}
+		}
+	}
 	g.checkpoint.disk = nil
 	g.checkpoint.batches = nil
 	// Stop new graph writers, then wait for every reader's Hyaline interval
@@ -2426,7 +2444,6 @@ func (g *graphStore) Close() error {
 	g.pagePoolsMu.Lock()
 	defer g.pagePoolsMu.Unlock()
 
-	var closeErrs []error
 	g.temporalMu.Lock()
 	if err := g.packed.close(); err != nil {
 		closeErrs = append(closeErrs, err)

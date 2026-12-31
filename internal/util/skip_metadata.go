@@ -96,3 +96,32 @@ func (d *BinaryDecoder) MetadataStringMismatch(key, want string) bool {
 	}
 	return false
 }
+
+// MetadataText borrows a string value for the lifetime of Data.
+func (d *BinaryDecoder) MetadataText(key string) ([]byte, bool) {
+	n, err := d.ReadUint32()
+	if err != nil {
+		return nil, false
+	}
+	for ; n > 0; n-- {
+		start := d.Off
+		if d.skipString() != nil {
+			return nil, false
+		}
+		if string(d.Data[start+4:d.Off]) == key {
+			kind, err := d.ReadByte()
+			if err != nil || kind != valueTypeString {
+				return nil, false
+			}
+			start = d.Off
+			if d.skipString() != nil {
+				return nil, false
+			}
+			return d.Data[start+4 : d.Off], true
+		}
+		if d.skipValue() != nil {
+			return nil, false
+		}
+	}
+	return nil, false
+}

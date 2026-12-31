@@ -39,6 +39,8 @@ type stagedChangeCommit struct {
 	LSN       uint64
 	Nonce     [16]byte
 	Rows      []changeMutation
+	runs      []changeRun
+	edgeCount int
 }
 
 // prepareChanges runs before append releases pooled WAL payloads. Only small
@@ -52,8 +54,15 @@ func prepareChanges(frames []walRecord) (stagedChangeCommit, error) {
 // identifiers from the WAL and retain independent copies.
 func prepareLiveChanges(frames []walRecord, ops []storage.TxOperation, puts []pendingPut) (stagedChangeCommit, error) {
 	var result stagedChangeCommit
-	if len(puts) > 0 {
-		// One change per operation, even when an edge block uses one frame.
+	var edges *edgeChanges
+	if len(ops) > 0 {
+		n := 0
+		for i := range ops {
+			if run := ops[i].EdgeBatch; run != nil && ops[i].Type == storage.TxOperationGraphEdgeBatch {
+				n += len(*run)
+			}
+		}
+		edges = newEdgeChanges(n)
 		result.Rows = make([]changeMutation, 0, len(ops))
 	}
 	for i, frame := range frames {
@@ -80,6 +89,10 @@ func prepareLiveChanges(frames []walRecord, ops []storage.TxOperation, puts []pe
 			block, err := decodeEdgeBlock(frame.Payload)
 			if err != nil {
 				return result, err
+			}
+			if edges != nil && block.n <= cap(edges.src)-len(edges.src) {
+				result.addRun(edges, block, frame.Header.LSN)
+				continue
 			}
 			result.Rows = slices.Grow(result.Rows, block.n)
 			for i := 0; i < block.n; i++ {
@@ -140,13 +153,13 @@ func (e *Engine) publishChanges(staged stagedChangeCommit) {
 		LSN:       staged.LSN,
 		Nonce:     staged.Nonce,
 		RowStart:  uint64(e.state.ChangeRows.count()),
-		RowCount:  uint32(len(staged.Rows)),
+		RowCount:  uint32(len(staged.Rows) + staged.edgeCount),
 	}
 	if len(commits) > 0 {
 		commit.BeforeLSN = commits[len(commits)-1].LSN
 	}
-	if len(staged.Rows) > 0 {
-		e.state.ChangeRows.appendMutations(staged.Rows)
+	if commit.RowCount > 0 {
+		e.state.ChangeRows.appendStaged(staged)
 	}
 	if pos == len(commits) {
 		e.state.ChangeCommits = append(commits, commit)

@@ -35,6 +35,8 @@ func (c *sessionEpochContext) Value(key any) any {
 
 type SQLSession struct {
 	rowDecoder  *apexjson.Decoder
+	rowValues   [][]byte
+	rowNulls    []bool
 	db          *Database
 	mu          sync.Mutex
 	epoch       *EpochTx
@@ -279,6 +281,7 @@ func (s *SQLSession) Close() error {
 	if s.rowDecoder != nil {
 		s.rowDecoder.Free()
 		s.rowDecoder = nil
+		s.rowValues, s.rowNulls = nil, nil
 	}
 	if s.epoch != nil {
 		_ = s.epoch.Rollback(context.Background())

@@ -20,8 +20,9 @@ const (
 )
 
 type edgeRun struct {
-	adds []storage.GraphEdgeOp
-	ops  []storage.TxOperation
+	buffers *checkpointBuffers
+	adds    []storage.GraphEdgeOp
+	ops     []storage.TxOperation
 }
 
 func (r edgeRun) at(i int) storage.GraphEdgeOp {
@@ -86,7 +87,12 @@ func (r edgeRun) encode(n, size int, flags byte) encodedPayload {
 	if size != 0 {
 		total += 4 * n
 	}
-	enc := util.AcquireBinaryEncoder(total)
+	var enc *util.BinaryEncoder
+	if r.buffers != nil && total >= 64<<10 {
+		enc = &util.BinaryEncoder{Buf: r.buffers.reserve(total)}
+	} else {
+		enc = util.AcquireBinaryEncoder(total)
+	}
 	enc.AppendByte(edgeBlockV1)
 	enc.AppendByte(flags)
 	enc.WriteUint32(uint32(n))
@@ -107,6 +113,9 @@ func (r edgeRun) encode(n, size int, flags byte) encodedPayload {
 			off += copy(c.props[off:], row.Properties)
 			binary.LittleEndian.PutUint32(c.ends[4*i:], uint32(off))
 		}
+	}
+	if r.buffers != nil && total >= 64<<10 {
+		return encodedPayload{bytes: enc.Buf}
 	}
 	return detachPayload(enc)
 }

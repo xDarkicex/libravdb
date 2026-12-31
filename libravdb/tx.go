@@ -150,7 +150,22 @@ const (
 	txMutationRename
 )
 
+func (op txMutation) copyFields() map[string]any {
+	if op.packed != nil {
+		return op.packed.Fields()
+	}
+	return cloneMetadata(op.metadata)
+}
+
+func (op txMutation) fields() map[string]any {
+	if op.packed != nil {
+		return op.packed.Fields()
+	}
+	return op.metadata
+}
+
 type txMutation struct {
+	packed             *singlefile.PackedRow
 	metadata           map[string]interface{}
 	collection         string
 	id                 string
@@ -165,7 +180,7 @@ type txMutation struct {
 
 func (op txMutation) updatedMetadata(base map[string]interface{}) map[string]interface{} {
 	if op.replaceMetadata {
-		return cloneMetadata(op.metadata)
+		return op.copyFields()
 	}
 	return mergeMetadata(base, op.metadata)
 }
@@ -174,7 +189,7 @@ func (op txMutation) updatedMetadata(base map[string]interface{}) map[string]int
 // so a retained result can never mutate a later committed version.
 func (op txMutation) readMetadata(base map[string]interface{}) map[string]interface{} {
 	if !op.replaceMetadata {
-		op.metadata = cloneMetadata(op.metadata)
+		op.metadata = op.copyFields()
 	}
 	return op.updatedMetadata(base)
 }
@@ -350,7 +365,14 @@ func (tx *transaction) stagePut(ctx context.Context, collection, id string, vect
 		return err
 	}
 	ctx = withTransactionContext(ctx, tx)
-	metadata, err = coll.preparePut(ctx, id, metadata)
+	if owned && kind == txMutationUpsert {
+		// The row batch executor owns this scalar map and has already
+		// detached every string from the caller's JSON buffer.
+		coll.applyDefaults(metadata)
+		metadata, err = coll.validatePut(ctx, id, metadata)
+	} else {
+		metadata, err = coll.preparePut(ctx, id, metadata)
+	}
 	if err != nil {
 		return err
 	}
@@ -557,7 +579,7 @@ func (op *txMutation) applyRecord(rec Record) Record {
 	case txMutationDelete:
 		return Record{}
 	case txMutationInsert, txMutationUpsert, txMutationRename:
-		return Record{ID: op.id, Vector: cloneVector(op.vector), Metadata: cloneMetadata(op.metadata)}
+		return Record{ID: op.id, Vector: cloneVector(op.vector), Metadata: op.copyFields()}
 	case txMutationUpdate:
 		if rec.ID == "" {
 			return rec
@@ -605,7 +627,7 @@ func (tx *transaction) visibleRecords(ctx context.Context, collection string) ([
 			if _, exists := byID[op.id]; !exists {
 				order = append(order, op.id)
 			}
-			byID[op.id] = Record{ID: op.id, Vector: cloneVector(op.vector), Metadata: cloneMetadata(op.metadata)}
+			byID[op.id] = Record{ID: op.id, Vector: cloneVector(op.vector), Metadata: op.copyFields()}
 		case txMutationUpdate:
 			current, exists := byID[op.id]
 			if !exists {
@@ -621,7 +643,7 @@ func (tx *transaction) visibleRecords(ctx context.Context, collection string) ([
 			if _, exists := byID[op.id]; !exists {
 				order = append(order, op.id)
 			}
-			byID[op.id] = Record{ID: op.id, Vector: cloneVector(op.vector), Metadata: cloneMetadata(op.metadata)}
+			byID[op.id] = Record{ID: op.id, Vector: cloneVector(op.vector), Metadata: op.copyFields()}
 		}
 	}
 
@@ -983,13 +1005,13 @@ func (tx *transaction) ListByMetadata(ctx context.Context, collection, field str
 			working[op.id] = &index.VectorEntry{
 				ID:       op.id,
 				Vector:   op.vector,
-				Metadata: op.metadata,
+				Metadata: op.fields(),
 			}
 		case txMutationUpsert:
 			working[op.id] = &index.VectorEntry{
 				ID:       op.id,
 				Vector:   op.vector,
-				Metadata: op.metadata,
+				Metadata: op.fields(),
 			}
 		case txMutationUpdate:
 			current := working[op.id]
@@ -1112,7 +1134,7 @@ func (tx *transaction) commitWithReceipt(ctx context.Context, receipt *CommitRec
 			return tx.db.applyGraphNodeDrops(graphDrops, commitLSN)
 		}
 	}
-	if err := tx.db.commitTxWithGraphReceipt(ctx, ops, nil, graphApplyFn, graphOps, receipt); err != nil {
+	if err := tx.db.commitTxWithGraphReceipt(ctx, ops, nil, graphApplyFn, graphOps, receipt, false); err != nil {
 		tx.mu.Lock()
 		tx.closed = false
 		tx.mu.Unlock()
@@ -1189,7 +1211,7 @@ func (tx *transaction) StagedOps() []storage.TxOperation {
 				Collection:         op.collection,
 				ID:                 op.id,
 				Vector:             op.vector,
-				Metadata:           cloneMetadata(op.metadata),
+				Metadata:           op.copyFields(),
 				HasExpectedVersion: op.hasExpectedVersion,
 				ExpectedVersion:    op.expectedVersion,
 			})
@@ -1202,7 +1224,7 @@ func (tx *transaction) StagedOps() []storage.TxOperation {
 		case txMutationRename:
 			out = append(out,
 				storage.TxOperation{Type: storage.TxOperationDelete, Collection: op.collection, ID: op.oldID},
-				storage.TxOperation{Type: storage.TxOperationPut, Collection: op.collection, ID: op.id, Vector: op.vector, Metadata: cloneMetadata(op.metadata), GraphNodeID: op.graphNodeID},
+				storage.TxOperation{Type: storage.TxOperationPut, Collection: op.collection, ID: op.id, Vector: op.vector, Metadata: op.copyFields(), GraphNodeID: op.graphNodeID},
 			)
 		}
 	}
@@ -1247,42 +1269,24 @@ func (tx *transaction) stageCollection(ctx context.Context, collection, id strin
 	return coll, nil
 }
 
-// Reuse a single operation stream as-is. Mixed commits preserve order
-// without growing or overwriting the engine's prepared record buffer.
-func combineWALOps(records, edges, hooks []storage.TxOperation) []storage.TxOperation {
-	if len(edges) == 0 && len(hooks) == 0 {
-		return records
-	}
-	if len(records) == 0 && len(hooks) == 0 {
-		return edges
-	}
-	combined := make([]storage.TxOperation, 0, len(records)+len(edges)+len(hooks))
-	combined = append(combined, records...)
-	combined = append(combined, edges...)
-	return append(combined, hooks...)
-}
+// Epoch builders return the record prefix followed by remapped graph
+// operations. The prepared record slice is still used for publication.
+type epochWALBuilder func(records []storage.TxOperation, reservedIDs map[string]uint64) ([]storage.TxOperation, func(uint64) error)
 
 // commitTxWithGraph commits record operations through the standard flow,
 // appends graph TxOperations to the same WAL transaction, and calls
 // graphApplyFn to publish graph topology in-memory only after durable success.
 //
 // If reserveGraphOps is non-nil, it is called after PrepareTx assigns ordinals
-// and before CommitTx. It receives the number of new records and returns graph
-// TxOperations with provisional node IDs remapped to reserved committed IDs.
+// and before CommitTx. It combines prepared records with graph operations
+// whose provisional node IDs were remapped to committed IDs.
 // This enables epoch transactions to pre-assign GraphNodeIDs before the
 // combined WAL write, avoiding separate record-then-graph commits.
-func (db *Database) commitTxWithGraph(ctx context.Context, ops []txMutation, reserveGraphOps func(reservedIDs map[string]uint64) ([]storage.TxOperation, func(uint64) error), graphApplyFn func(uint64) error, initialGraphOps []storage.TxOperation) error {
-	return db.commitTxWithGraphReceipt(ctx, ops, reserveGraphOps, graphApplyFn, initialGraphOps, nil)
+func (db *Database) commitTxWithGraph(ctx context.Context, ops []txMutation, reserveGraphOps epochWALBuilder, graphApplyFn func(uint64) error, initialGraphOps []storage.TxOperation, noRemap bool) error {
+	return db.commitTxWithGraphReceipt(ctx, ops, reserveGraphOps, graphApplyFn, initialGraphOps, nil, noRemap)
 }
 
-func (db *Database) commitTxWithGraphReceipt(ctx context.Context, ops []txMutation, reserveGraphOps func(reservedIDs map[string]uint64) ([]storage.TxOperation, func(uint64) error), graphApplyFn func(uint64) error, initialGraphOps []storage.TxOperation, receipt *CommitReceipt) error {
-	var graphOps []storage.TxOperation
-	if reserveGraphOps != nil {
-		// graphOps will be built later, after PrepareTx.
-	} else {
-		graphOps = nil // passed directly (backward compat path)
-	}
-
+func (db *Database) commitTxWithGraphReceipt(ctx context.Context, ops []txMutation, reserveGraphOps epochWALBuilder, graphApplyFn func(uint64) error, initialGraphOps []storage.TxOperation, receipt *CommitReceipt, noRemap bool) error {
 	if len(ops) == 0 && reserveGraphOps == nil && len(initialGraphOps) == 0 {
 		return nil
 	}
@@ -1354,8 +1358,32 @@ func (db *Database) commitTxWithGraphReceipt(ctx context.Context, ops []txMutati
 	// Build graph ops after record preparation. Reserve GraphNodeIDs for new
 	// records, set them on prepared ops so CommitTx uses them, and pass the
 	// reserved ID → recordID mapping to the callback for graph op remapping.
+	combinedOps := preparedOps
 	var innerGraphApplyFn func(uint64) error
-	if reserveGraphOps != nil {
+	if reserveGraphOps != nil && noRemap {
+		// No graph endpoints refer to provisional IDs. Reserve one range and
+		// assign directly in the already unique, sorted record directory.
+		count := 0
+		for _, op := range preparedOps {
+			if op.Type == storage.TxOperationPut && op.GraphNodeID == 0 {
+				count++
+			}
+		}
+		if count > 0 {
+			next, err := engine.ReserveGraphNodeIDs(ctx, count)
+			if err != nil {
+				return fmt.Errorf("reserve graph node IDs: %w", err)
+			}
+			for i := range preparedOps {
+				op := &preparedOps[i]
+				if op.Type == storage.TxOperationPut && op.GraphNodeID == 0 {
+					op.GraphNodeID = next
+					next++
+				}
+			}
+		}
+		combinedOps, innerGraphApplyFn = reserveGraphOps(preparedOps, nil)
+	} else if reserveGraphOps != nil {
 		// Count new records that need GraphNodeID assignment.
 		// Keyed by composite "collection\x00recordID" to avoid
 		// collisions when two collections share a record ID.
@@ -1378,12 +1406,13 @@ func (db *Database) commitTxWithGraphReceipt(ctx context.Context, ops []txMutati
 				nextID++
 			}
 		}
-		graphOps, innerGraphApplyFn = reserveGraphOps(reservedIDs)
+		combinedOps, innerGraphApplyFn = reserveGraphOps(preparedOps, reservedIDs)
 	}
 
-	combinedOps := combineWALOps(preparedOps, graphOps, initialGraphOps)
+	// A capped view prevents hooks from overwriting prepared storage.
+	combinedOps = append(combinedOps[:len(combinedOps):len(combinedOps)], initialGraphOps...)
 	var check *singlefile.RepeatCheck
-	if native, ok := engine.(*singlefile.Engine); ok && reserveGraphOps != nil && len(initialGraphOps) == 0 && len(preparedOps) >= 4096 {
+	if native, ok := engine.(*singlefile.Engine); ok && reserveGraphOps != nil && len(initialGraphOps) == 0 && len(preparedOps) >= 4096 && preparedOps[0].Packed == nil {
 		bulk := false
 		for _, name := range names {
 			if collections[name].config.IndexType != BTree {
@@ -1776,6 +1805,7 @@ type flatTxSlot struct {
 // Unlike the historical base/working maps, its cardinality is the number of
 // transaction IDs, never the collection size.
 type flatTxEntry struct {
+	packed             *singlefile.PackedRow
 	base               *index.VectorEntry
 	current            *index.VectorEntry
 	id                 string
@@ -1948,7 +1978,7 @@ func (s *flatTxCollectionState) apply(ctx context.Context, collection *Collectio
 		if newEntry.current != nil {
 			return fmt.Errorf("%w: record %s already exists in collection %s", ErrTxConflict, op.id, op.collection)
 		}
-		replacement := &index.VectorEntry{ID: op.id, Vector: op.vector, Metadata: op.metadata, Ordinal: oldEntry.current.Ordinal}
+		replacement := &index.VectorEntry{ID: op.id, Vector: op.vector, Metadata: op.fields(), Ordinal: oldEntry.current.Ordinal}
 		oldEntry.current = nil
 		newEntry.current = replacement
 		return nil
@@ -1974,13 +2004,13 @@ func (s *flatTxCollectionState) apply(ctx context.Context, collection *Collectio
 		if entry.current != nil && entry.base != nil {
 			return fmt.Errorf("%w: record %s already exists in collection %s", ErrTxConflict, op.id, op.collection)
 		}
-		replacement := &index.VectorEntry{ID: op.id, Vector: op.vector, Metadata: op.metadata}
+		replacement := &index.VectorEntry{ID: op.id, Vector: op.vector, Metadata: op.fields()}
 		if entry.current != nil {
 			replacement.Ordinal = entry.current.Ordinal
 		}
 		entry.current = replacement
 	case txMutationUpsert:
-		replacement := &index.VectorEntry{ID: op.id, Vector: op.vector, Metadata: op.metadata}
+		replacement := &index.VectorEntry{ID: op.id, Vector: op.vector, Metadata: op.fields()}
 		if entry.current != nil {
 			replacement.Ordinal = entry.current.Ordinal
 		}
@@ -2126,6 +2156,10 @@ func buildTransactionState(ctx context.Context, collections map[string]*Collecti
 	for _, name := range names {
 		collection := collections[name]
 		if _, isDelta := collection.index.(index.DeltaIndex); isDelta || canCopyHNSW(collection, len(ops)) {
+			if flat := packedInserts(collection, name, ops); flat != nil {
+				state.collections[name] = &txCollectionState{collection: collection, flat: flat}
+				continue
+			}
 			if flat := bulkMetadataUpdates(collection, name, ops); flat != nil {
 				state.collections[name] = &txCollectionState{collection: collection, flat: flat}
 				continue
@@ -2200,7 +2234,7 @@ func (s *txCommitState) apply(ctx context.Context, ops []txMutation) error {
 			state.touched[op.oldID] = struct{}{}
 			state.touched[op.id] = struct{}{}
 			state.working[op.oldID] = nil
-			state.working[op.id] = &index.VectorEntry{ID: op.id, Vector: op.vector, Metadata: op.metadata, Ordinal: old.Ordinal}
+			state.working[op.id] = &index.VectorEntry{ID: op.id, Vector: op.vector, Metadata: op.fields(), Ordinal: old.Ordinal}
 			continue
 		}
 		state.touched[op.id] = struct{}{}
@@ -2223,7 +2257,7 @@ func (s *txCommitState) apply(ctx context.Context, ops []txMutation) error {
 			replacement := &index.VectorEntry{
 				ID:       op.id,
 				Vector:   op.vector,
-				Metadata: op.metadata,
+				Metadata: op.fields(),
 			}
 			if current != nil {
 				replacement.Ordinal = current.Ordinal
@@ -2234,7 +2268,7 @@ func (s *txCommitState) apply(ctx context.Context, ops []txMutation) error {
 			replacement := &index.VectorEntry{
 				ID:       op.id,
 				Vector:   op.vector,
-				Metadata: op.metadata,
+				Metadata: op.fields(),
 			}
 			if current != nil {
 				replacement.Ordinal = current.Ordinal
@@ -2300,12 +2334,12 @@ func (s *txCommitState) storageOps() []storage.TxOperation {
 						graphNodeID = ids[entry.id]
 					}
 					ops = append(ops, storage.TxOperation{
-						Type:               storage.TxOperationPut,
-						Collection:         collectionName,
-						ID:                 entry.id,
-						Ordinal:            entry.current.Ordinal,
-						Vector:             entry.current.Vector,
-						Metadata:           entry.current.Metadata,
+						Type:       storage.TxOperationPut,
+						Collection: collectionName,
+						ID:         entry.id,
+						Ordinal:    entry.current.Ordinal,
+						Vector:     entry.current.Vector,
+						Metadata:   entry.current.Metadata, Packed: entry.wire(),
 						GraphNodeID:        graphNodeID,
 						ExpectedVersion:    entry.expectedVersion,
 						HasExpectedVersion: entry.hasExpectedVersion,

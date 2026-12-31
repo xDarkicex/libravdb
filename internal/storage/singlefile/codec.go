@@ -83,6 +83,9 @@ func encodeDirectory(state *persistedState, enc *util.BinaryEncoder, pages *page
 }
 
 func encodeDirectoryTo(state *persistedState, enc *util.BinaryEncoder, pages *pageWriter, out *snapshotImage) ([]byte, error) {
+	if pages == nil {
+		enc.AppendByte(snapshotCodecVersion)
+	}
 	if err := writeDirectoryHeader(state, enc, out); err != nil {
 		return nil, err
 	}
@@ -423,6 +426,10 @@ func writeRecordPut(enc *util.BinaryEncoder, payload recordPutPayload) error {
 	enc.WriteUint32(payload.Ordinal)
 	enc.WriteUint64(payload.GraphNodeID)
 	enc.WriteVector(payload.Vector)
+	if payload.Packed != nil {
+		enc.Buf = append(enc.Buf, payload.Packed.MetadataBytes()...)
+		return nil
+	}
 	return enc.WriteMetadata(payload.Metadata)
 }
 
@@ -1005,6 +1012,15 @@ func decodeCollectionDeclarations(data []byte) (map[string]uint8, []string, []st
 	return schema, indexed, sqlIndexes, sqlIndexedFields, nil
 }
 
+func sortedRecordIDs(collection *persistedCollection) []string {
+	ids := make([]string, 0, len(collection.Records))
+	for id := range collection.Records {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
+}
+
 func writeCollection(enc *util.BinaryEncoder, collection *persistedCollection, pages *pageWriter, out *snapshotImage) error {
 	enc.WriteUint64(collection.ID)
 	if err := writeCollectionConfig(enc, collection.Config); err != nil {
@@ -1015,11 +1031,12 @@ func writeCollection(enc *util.BinaryEncoder, collection *persistedCollection, p
 	enc.WriteBool(collection.Deleted)
 	enc.WriteUint64(collection.LiveCount)
 	enc.WriteUint32(collection.NextOrdinal)
-	ids := make([]string, 0, len(collection.Records))
-	for id := range collection.Records {
-		ids = append(ids, id)
+	var ids []string
+	if pages != nil {
+		ids = pages.layout[collection].ids
+	} else {
+		ids = sortedRecordIDs(collection)
 	}
-	sort.Strings(ids)
 	enc.WriteUint32(uint32(len(ids)))
 	for _, id := range ids {
 		record := collection.Records[id]
@@ -1038,7 +1055,7 @@ func writeCollection(enc *util.BinaryEncoder, collection *persistedCollection, p
 		}
 	}
 	if pages != nil && pages.layout != nil {
-		pages.layout[collection] = collectionLayout{ids: ids, history: len(enc.Buf)}
+		pages.layout[collection] = collectionLayout{ids: ids, history: len(enc.Buf) - pageHeader}
 	}
 	return writeSnapshotHistory(enc, collection, out)
 }
@@ -1092,6 +1109,10 @@ func estimateStateSize(state *persistedState) int {
 		size += len(p.data) - 32*p.commits
 	}
 	for j, b := range state.ChangeRows.blocks {
+		if r := b.edges; r != nil {
+			size += changeBlockRows * (len(r.name) + 17)
+			continue
+		}
 		if p := b.puts; p != nil {
 			size += len(p.ids) + changeBlockRows*len(p.collection)
 			continue
@@ -1186,6 +1207,9 @@ func estimateCollectionCreatePayloadSize(payload collectionCreatePayload) int {
 }
 
 func estimateRecordPutPayloadSize(payload recordPutPayload) int {
+	if payload.Packed != nil {
+		return 25 + len(payload.Collection) + len(payload.ID) + len(payload.Packed.MetadataBytes())
+	}
 	return 1 + 4 + len(payload.Collection) + 4 + len(payload.ID) + 4 + 8 + 4 + len(payload.Vector)*4 + util.EstimateMetadataSize(payload.Metadata)
 }
 
@@ -1550,7 +1574,6 @@ func decodePageDirectory(root []byte, pages *pageReader, lazy bool) (*persistedS
 }
 
 func writeDirectoryHeader(state *persistedState, enc *util.BinaryEncoder, out *snapshotImage) error {
-	enc.AppendByte(snapshotCodecVersion)
 	enc.WriteUint64(state.NextCollectionID)
 	enc.WriteUint64(state.NextGraphNodeID)
 	enc.WriteUint32(uint32(len(state.TombstonedGraphNodeIDs)))

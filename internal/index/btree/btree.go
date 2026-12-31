@@ -621,21 +621,33 @@ type branchEntry struct {
 	childID uint32
 }
 
-func collectLeafKVs(page *BTreePage, insertIdx int, key, value []byte) []kvPair {
+// A split overwrites its source page. Keep a bounded scratch copy of the
+// cells and borrow the incoming pair until both output pages are written.
+type leafScratch struct {
+	data  [maxPagePayload]byte
+	pairs [maxPagePayload/(nodeHeaderSize+2) + 1]kvPair
+}
+
+func (s *leafScratch) collect(page *BTreePage, insertIdx int, key, value []byte) []kvPair {
 	n := int(page.Header.Count)
-	all := make([]kvPair, n+1)
+	all := s.pairs[:n+1]
+	tail := s.data[:]
 	j := 0
 	for i := 0; i < n; i++ {
 		if i == insertIdx {
-			all[j] = kvPair{cloneBytes(key), cloneBytes(value)}
+			all[j] = kvPair{key, value}
 			j++
 		}
 		node := page.NodeAt(i)
-		all[j] = kvPair{cloneBytes(node.Key()), cloneBytes(node.Value())}
+		k, v := node.Key(), node.Value()
+		nk := copy(tail, k)
+		end := nk + copy(tail[nk:], v)
+		all[j] = kvPair{tail[:nk:nk], tail[nk:end:end]}
+		tail = tail[end:]
 		j++
 	}
 	if insertIdx == n {
-		all[j] = kvPair{cloneBytes(key), cloneBytes(value)}
+		all[j] = kvPair{key, value}
 	}
 	return all
 }

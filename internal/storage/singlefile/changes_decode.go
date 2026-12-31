@@ -107,6 +107,7 @@ const changeFlatLimit = 4096
 type changeBlock struct {
 	// Only the IDs vary in a complete run of consecutive puts to one collection.
 	// Partial blocks always use fields so appends never modify a snapshot.
+	edges  *changeRun
 	puts   *putBlock
 	fields *changeFields
 }
@@ -214,7 +215,7 @@ func (rows *changeColumns) appendMutations(mutations []changeMutation) {
 // entire columns on reset, so it can safely reuse the unused capacity.
 func (rows changeColumns) snapshot() changeColumns {
 	n := len(rows.Operations)
-	if n == 0 {
+	if n == 0 && rows.tail == 0 {
 		return changeColumns{frozen: rows.frozen}
 	}
 	return changeColumns{
@@ -243,6 +244,9 @@ func (rows *changeColumns) at(i uint64) changeMutation {
 		}
 		b := rows.blocks[i/changeBlockRows]
 		j := i % changeBlockRows
+		if b.edges != nil {
+			return b.edges.at(int(j))
+		}
 		f := b.fields
 		if p := b.puts; p != nil {
 			return changeMutation{LSN: p.firstLSN + j, ID: p.ids[p.offsets[j]:p.offsets[j+1]], Collection: p.collection, Operation: "record_put"}

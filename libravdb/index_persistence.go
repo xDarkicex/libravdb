@@ -399,6 +399,10 @@ func (b *indexPersistenceBridge) createIndexFromEngineConfig(config *storage.Col
 
 // SecondaryKeys is called under the storage lock, including during Close.
 // Keep key generation independent of the runtime database and its locks.
+// SecondaryTextPrefix allows the checkpoint writer to borrow string
+// values directly. Numeric and computed fields still use SecondaryKeys.
+func (*indexPersistenceBridge) SecondaryTextPrefix() string { return "text:" }
+
 func (*indexPersistenceBridge) SecondaryKeys(field string, metadata map[string]any) []string {
 	return secondaryKeys(field, metadata)
 }

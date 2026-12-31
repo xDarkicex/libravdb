@@ -2,6 +2,7 @@ package singlefile
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/binary"
 	"encoding/gob"
 	"hash/crc32"
@@ -71,14 +72,40 @@ type demandRoot struct {
 	Graph                                                             map[string]*graphDirectory
 }
 type demandBuilder struct {
-	root  demandRoot
-	start int
-	data  util.BinaryEncoder
+	root     demandRoot
+	start    int
+	buffers  *checkpointBuffers
+	data     checkpointParts
+	page     []byte
+	limit    int
+	overflow bool
+}
+
+// Pack small extents into arena slabs. Extents can cross a slab boundary
+// because readers use logical offsets from the start of the index block.
+func (b *demandBuilder) appendBytes(data []byte) {
+	if b.overflow || len(data) > b.limit-b.data.size-len(b.page) {
+		b.overflow = true
+		return
+	}
+	for len(data) > 0 {
+		if len(b.page) == cap(b.page) {
+			b.data.push(b.page)
+			size := 4 << 20
+			if b.data.size == 0 && len(data) < 64<<10 {
+				size = 64 << 10
+			}
+			b.page = b.buffers.reserve(min(size, b.limit-b.data.size))
+		}
+		n := min(len(data), cap(b.page)-len(b.page))
+		b.page = append(b.page, data[:n]...)
+		data = data[n:]
+	}
 }
 
 func (b *demandBuilder) add(data []byte) extent {
-	s := extent{uint32(b.start + len(b.data.Buf)), uint32(len(data)), crc32.Checksum(data, castagnoli)}
-	b.data.Buf = append(b.data.Buf, data...)
+	s := extent{uint32(b.start + b.data.size + len(b.page)), uint32(len(data)), crc32.Checksum(data, castagnoli)}
+	b.appendBytes(data)
 	return s
 }
 
@@ -105,7 +132,14 @@ func (b *demandBuilder) records(s *persistedState, snapshot []byte, layout snaps
 	if s.NextGraphNodeID > uint64(len(snapshot))/8 || s.NextGraphNodeID > 1<<26 {
 		return false
 	}
-	nodes := make([]uint64, s.NextGraphNodeID+1)
+	var scratch checkpointBuffers
+	defer scratch.release()
+	zeroed := func(n int) []uint64 {
+		v := reserveColumn[uint64](&scratch, n)[:n]
+		clear(v)
+		return v
+	}
+	nodes := zeroed(int(s.NextGraphNodeID) + 1)
 	var off uint32
 	for _, name := range slices.Sorted(maps.Keys(s.Collections)) {
 		c := s.Collections[name]
@@ -114,8 +148,8 @@ func (b *demandBuilder) records(s *persistedState, snapshot []byte, layout snaps
 		}
 		pc := &pagedCollection{Config: c.Config, ID: c.ID, Created: c.CreatedLSN, Updated: c.UpdatedLSN, Next: c.NextOrdinal, Count: c.LiveCount}
 		b.root.Collections[name] = pc
-		ord := make([]uint64, int(c.NextOrdinal)+1)
-		created := make([]uint64, c.NextOrdinal)
+		ord := zeroed(int(c.NextOrdinal) + 1)
+		created := zeroed(int(c.NextOrdinal))
 		var page util.BinaryEncoder
 		var first string
 		flush := func() {
@@ -197,71 +231,112 @@ func (b *demandBuilder) records(s *persistedState, snapshot []byte, layout snaps
 	return true
 }
 
-func (b *demandBuilder) graph(owner string, rows []storage.GraphRow) bool {
-	// A drop or removal must see the preceding adjacency. Keep the
-	// add-only prefix paged and replay the suffix in original order.
+// The image is already in graph-row wire format. Sort ordinal columns
+// against borrowed row offsets, then copy the exact encoded record once.
+// Only the suffix after the first non-add needs materialization for gob.
+func (b *demandBuilder) graph(d *util.BinaryDecoder) bool {
+	owner, err := d.ReadString()
+	if err != nil {
+		return false
+	}
+	count, err := d.ReadUint32()
+	if err != nil || !validGraphCount(count, len(d.Data)-d.Off) {
+		return false
+	}
+	var scratch checkpointBuffers
+	defer scratch.release()
+	offsets := reserveColumn[uint32](&scratch, int(count)+1)
 	dir := &graphDirectory{}
-	if i := slices.IndexFunc(rows, func(r storage.GraphRow) bool { return r.Op != storage.GraphAdd }); i >= 0 {
-		dir.Tail = rows[i:]
-		rows = rows[:i]
+	end := d.Off
+	for i := uint32(0); i < count; i++ {
+		start := d.Off
+		r, err := borrowGraphRow(d, b.root.LSN)
+		if err != nil {
+			return false
+		}
+		if dir.Tail != nil || r.Op != storage.GraphAdd {
+			dir.Tail = append(dir.Tail, r)
+			continue
+		}
+		offsets = append(offsets, uint32(start))
+		end = d.Off
 	}
-	dir.Count = uint32(len(rows))
+	dir.Count = uint32(len(offsets))
 	b.root.Graph[owner] = dir
-	order := make([]int, len(rows))
-	for i := range rows {
-		order[i] = i
+	if dir.Count == 0 {
+		return true
 	}
-	for direction := range 2 {
-		endpoint := func(i int) uint64 {
-			if direction == 0 {
-				return rows[i].Src
-			}
-			return rows[i].Tgt
-		}
-		slices.SortFunc(order, func(i, j int) int {
-			a, z := endpoint(i), endpoint(j)
-			if a < z {
-				return -1
-			}
-			if a > z {
-				return 1
-			}
-			return i - j
-		})
-		var enc util.BinaryEncoder
-		var first uint64
-		for pos, i := range order {
-			if len(enc.Buf) == 0 {
-				first = endpoint(i)
-			}
-			r := rows[i]
-			enc.WriteUint32(uint32(i))
-			enc.WriteUint64(r.Src)
-			enc.WriteUint64(r.Tgt)
-			enc.WriteUint64(r.LSN)
-			enc.WriteFloat32(r.Weight)
-			enc.AppendByte(r.Kind)
-			enc.AppendByte(r.Op)
-			enc.WriteBytes(r.Data)
-			if len(enc.Buf) >= 16384 || pos == len(order)-1 {
-				dir.Lists[direction] = append(dir.Lists[direction], graphLeaf{first, endpoint(i), b.add(enc.Buf)})
-				enc.Buf = enc.Buf[:0]
-			}
-		}
-	}
-	return true
+	offsets = append(offsets, uint32(end))
+	b.graphPages(&scratch, dir, d.Data, offsets)
+	return !b.overflow
 }
 
-func (e *Engine) demandEntries(snapshot []byte, entries []indexBlockEntry, graphBytes int, hasGraph bool, layout snapshotLayout) []indexBlockEntry {
+func (b *demandBuilder) graphPages(scratch *checkpointBuffers, dir *graphDirectory, raw []byte, offsets []uint32) {
+	n := int(dir.Count)
+	order := reserveColumn[uint32](scratch, n)[:n]
+	keys := reserveColumn[uint64](scratch, n)[:n]
+	for i := range order {
+		order[i] = uint32(i)
+	}
+	var counts []uint32
+	for direction := range 2 {
+		var highest uint64
+		for i := range keys {
+			keys[i] = binary.LittleEndian.Uint64(raw[int(offsets[i])+8*direction:])
+			highest = max(highest, keys[i])
+		}
+		// Stable counting order preserves the row number tie-break. Bound
+		// scratch by edge count even for sparse or externally assigned IDs.
+		if n >= 4096 && highest < uint64(n) {
+			if counts == nil {
+				counts = reserveColumn[uint32](scratch, n)[:n]
+			}
+			denseGraphOrder(order, keys, counts[:highest+1])
+			dir.Lists[direction] = b.graphLeaves(order, keys, raw, offsets)
+			continue
+		}
+		slices.SortFunc(order, func(i, j uint32) int {
+			if c := cmp.Compare(keys[i], keys[j]); c != 0 {
+				return c
+			}
+			return cmp.Compare(i, j)
+		})
+		dir.Lists[direction] = b.graphLeaves(order, keys, raw, offsets)
+	}
+}
+
+func (b *demandBuilder) graphLeaves(order []uint32, keys []uint64, raw []byte, offsets []uint32) []graphLeaf {
+	var leaves []graphLeaf
+	var first uint64
+	var page []byte
+	for pos, i := range order {
+		if len(page) == 0 {
+			first = keys[i]
+		}
+		page = binary.LittleEndian.AppendUint32(page, i)
+		page = append(page, raw[offsets[i]:offsets[i+1]]...)
+		if len(page) >= 16384 || pos == len(order)-1 {
+			leaves = append(leaves, graphLeaf{first, keys[i], b.add(page)})
+			if b.overflow {
+				return nil
+			}
+			page = page[:0]
+		}
+	}
+	return leaves
+}
+
+func (e *Engine) demandPayload(buffers *checkpointBuffers, snapshot []byte, entries []indexBlockEntry, graphBytes int, hasGraph bool, layout snapshotLayout) *checkpointParts {
 	if len(snapshot) < pageHeader {
-		return entries
+		return nil
 	}
 	size := indexBlockSize(entries)
 	s := e.state
-	b := demandBuilder{start: size + entryHeaderSize}
-	// Reserve space for the primary keys, ordinal and graph directories.
-	// Bound speculative allocation for large or unsupported checkpoints.
-	b.data.Buf = make([]byte, 0, min(32<<20, size*2))
+	limit := min(maxIndexEntrySize, maxChunkSize-size-entryHeaderSize-4)
+	if limit <= 0 {
+		return nil
+	}
+	b := demandBuilder{start: size + entryHeaderSize, buffers: buffers, limit: limit}
 	b.root = demandRoot{
 		LSN: e.lastLSN.Load(), Tx: e.lastTxID.Load(), NextNode: s.NextGraphNodeID,
 		NextCollection: s.NextCollectionID, Oldest: s.OldestRetainedLSN,
@@ -274,52 +349,85 @@ func (e *Engine) demandEntries(snapshot []byte, entries []indexBlockEntry, graph
 		b.root.Last = s.CommitCatalog[n-1]
 	}
 	if !b.records(s, snapshot, layout) || !b.snapshotHistory(s, snapshot, layout) {
-		return entries
+		return nil
 	}
+	if !b.attachEntries(entries, size, hasGraph) {
+		return nil
+	}
+	return b.finish()
+}
+
+func (b *demandBuilder) attachEntries(entries []indexBlockEntry, size int, hasGraph bool) bool {
 	pos := 12
 	for _, entry := range entries {
 		pos += entryHeaderSize + len(entry.name)
 		span := extent{uint32(pos), uint32(len(entry.payload)), entry.payloadChecksum}
 		pos += len(entry.payload) + 4
-		switch entry.indexType {
-		case bm25Type:
-			b.root.TextIndexes = append(b.root.TextIndexes, textExtent{span, entry.appliedLSN})
-		case secondaryType:
-			b.root.Secondary = append(b.root.Secondary, span)
-		case graphImageType:
-			if !validGraphEntry(entry, b.root.LSN) {
-				return entries
-			}
-			d := util.BinaryDecoder{Data: entry.payload, Off: 16}
-			for d.Off < len(d.Data) {
-				name, rows, err := readGraphOwner(&d, b.root.LSN)
-				if err != nil || !b.graph(name, rows) {
-					return entries
-				}
-			}
-		default:
-			c := b.root.Collections[entry.name]
-			if c == nil || entry.indexType != demandBTree || entry.indexVersion != 1 || !entry.hasAppliedLSN || entry.appliedLSN != b.root.LSN {
-				return entries
-			}
-			c.Tree = span
+		if !b.attachEntry(entry, span) {
+			return false
 		}
 	}
 	if pos != size || hasGraph && len(b.root.Graph) == 0 {
-		return entries
+		return false
 	}
 	for _, c := range b.root.Collections {
 		if c.Tree.Size == 0 {
-			return entries
+			return false
 		}
 	}
+	return true
+}
+
+func (b *demandBuilder) attachEntry(entry indexBlockEntry, span extent) bool {
+	switch entry.indexType {
+	case bm25Type:
+		b.root.TextIndexes = append(b.root.TextIndexes, textExtent{span, entry.appliedLSN})
+	case secondaryType:
+		b.root.Secondary = append(b.root.Secondary, span)
+	case graphImageType:
+		return b.attachGraph(entry)
+	default:
+		c := b.root.Collections[entry.name]
+		if c == nil || entry.indexType != demandBTree || entry.indexVersion != 1 || !entry.hasAppliedLSN || entry.appliedLSN != b.root.LSN {
+			return false
+		}
+		c.Tree = span
+	}
+	return true
+}
+
+func (b *demandBuilder) attachGraph(entry indexBlockEntry) bool {
+	if !validGraphEntry(entry, b.root.LSN) {
+		return false
+	}
+	d := util.BinaryDecoder{Data: entry.payload, Off: 16}
+	for d.Off < len(d.Data) {
+		if !b.graph(&d) {
+			return false
+		}
+	}
+	return true
+}
+
+func (b *demandBuilder) finish() *checkpointParts {
 	var root bytes.Buffer
 	if gob.NewEncoder(&root).Encode(b.root) != nil {
-		return entries
+		return nil
 	}
 	span := b.add(root.Bytes())
-	b.data.WriteUint32(span.Size)
-	b.data.WriteUint32(span.CRC)
+	var footer [16]byte
+	binary.LittleEndian.PutUint32(footer[:], span.Size)
+	binary.LittleEndian.PutUint32(footer[4:], span.CRC)
+	copy(footer[8:], b.magic())
+	b.appendBytes(footer[:])
+	if b.overflow {
+		return nil
+	}
+	b.data.push(b.page)
+	return &b.data
+}
+
+func (b *demandBuilder) magic() string {
 	// Older readers must fall back to the authoritative snapshot and
 	// graph WAL rather than silently ignoring the additional root fields.
 	magic := demandMagic
@@ -336,10 +444,21 @@ func (e *Engine) demandEntries(snapshot []byte, entries []indexBlockEntry, graph
 			magic = demandHistoryMagic
 		}
 	}
-	b.data.Buf = append(b.data.Buf, magic...)
-	extra := indexBlockEntry{indexType: demandType, indexVersion: 1, payload: b.data.Buf, payloadChecksum: crc32.Checksum(b.data.Buf, castagnoli)}
-	if !fitsGraph(entries, extra) {
-		return entries
+	return magic
+}
+
+func denseGraphOrder(order []uint32, keys []uint64, counts []uint32) {
+	clear(counts)
+	for _, k := range keys {
+		counts[k]++
 	}
-	return append(entries, extra)
+	var offset uint32
+	for i, n := range counts {
+		counts[i] = offset
+		offset += n
+	}
+	for i, k := range keys {
+		order[counts[k]] = uint32(i)
+		counts[k]++
+	}
 }

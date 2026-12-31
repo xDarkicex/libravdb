@@ -1,11 +1,13 @@
 package singlefile
 
 import (
+	"cmp"
 	"context"
 	"hash/crc32"
 	"maps"
 	"runtime"
 	"slices"
+	"unsafe"
 
 	"github.com/xDarkicex/libravdb/internal/util"
 )
@@ -27,19 +29,7 @@ type secondaryImage struct {
 	fields map[string]ordinalPostings
 }
 
-func (e *Engine) checkpointIndexes(state *persistedState, lsn uint64, vectors bool) ([]byte, uint32, error) {
-	return e.encodeCheckpointIndexes(state, lsn, vectors, indexBlockEntry{})
-}
-
-func (e *Engine) encodeCheckpointIndexes(state *persistedState, lsn uint64, vectors bool, graph indexBlockEntry) ([]byte, uint32, error) {
-	entries, err := e.checkpointEntries(state, lsn, vectors, graph)
-	if err != nil {
-		return nil, 0, err
-	}
-	return finishIndexBlock(entries)
-}
-
-func (e *Engine) checkpointEntries(state *persistedState, lsn uint64, vectors bool, graph indexBlockEntry) ([]indexBlockEntry, error) {
+func (e *Engine) checkpointEntries(buffers *checkpointBuffers, state *persistedState, lsn uint64, vectors bool, graph indexBlockEntry) ([]indexBlockEntry, error) {
 	entries := e.frozenIndexes(state, lsn)
 	for _, name := range slices.Sorted(maps.Keys(state.Collections)) {
 		if vectors && e.indexProvider != nil && e.closeImages == nil {
@@ -52,22 +42,18 @@ func (e *Engine) checkpointEntries(state *persistedState, lsn uint64, vectors bo
 			}
 		}
 	}
-	entries = e.appendSecondary(entries, state, lsn)
+	entries = e.appendSecondaryBuffered(buffers, entries, state, lsn)
 	if len(graph.payload) > 0 && fitsGraph(entries, graph) {
 		entries = append(entries, graph)
 	}
 	return entries, nil
 }
 
-func finishIndexBlock(entries []indexBlockEntry) ([]byte, uint32, error) {
-	if len(entries) == 0 {
-		return nil, 0, nil
-	}
-	block := encodeIndexBlock(entries)
-	return block, crc32.Checksum(block, castagnoli), nil
+func (e *Engine) appendSecondary(entries []indexBlockEntry, state *persistedState, lsn uint64) []indexBlockEntry {
+	return e.appendSecondaryBuffered(nil, entries, state, lsn)
 }
 
-func (e *Engine) appendSecondary(entries []indexBlockEntry, state *persistedState, lsn uint64) []indexBlockEntry {
+func (e *Engine) appendSecondaryBuffered(buffers *checkpointBuffers, entries []indexBlockEntry, state *persistedState, lsn uint64) []indexBlockEntry {
 	size := 12
 	for _, entry := range entries {
 		size += 21 + len(entry.name) + len(entry.payload)
@@ -94,7 +80,7 @@ func (e *Engine) appendSecondary(entries []indexBlockEntry, state *persistedStat
 			continue
 		}
 		for _, field := range col.Config.IndexedFields {
-			payload := encodeSecondary(name, field, col, e.secondaryKeys)
+			payload := encodeSecondary(buffers, name, field, col, e.secondaryKeys)
 			if size+21+len(payload) > maxChunkSize {
 				return entries
 			}
@@ -109,31 +95,100 @@ func (e *Engine) appendSecondary(entries []indexBlockEntry, state *persistedStat
 	return entries
 }
 
-func encodeSecondary(name, field string, col *persistedCollection, provider secondaryKeyProvider) []byte {
-	postings := make(ordinalPostings)
-	for _, row := range col.Records {
-		if row.Deleted {
-			continue
-		}
-		for _, key := range provider.SecondaryKeys(field, row.readMetadata()) {
-			postings[key] = append(postings[key], row.Ordinal)
+// Sort references by (key, ordinal) instead of allocating a map bucket
+// and a growing ordinal list for every distinct key. Provider strings
+// need GC roots. Only numeric references and encoded bytes use arenas.
+func encodeSecondary(buffers *checkpointBuffers, name, field string, col *persistedCollection, provider secondaryKeyProvider) []byte {
+	defer runtime.KeepAlive(col)
+	var scratch checkpointBuffers
+	defer scratch.release()
+	keys := make([]string, 0, len(col.Records))
+	order := reserveColumn[uint64](&scratch, len(col.Records))
+	// A column of direct text values has one common prefix. Borrow the
+	// immutable strings and write the prefix once per distinct value.
+	prefix := ""
+	if text, ok := provider.(interface{ SecondaryTextPrefix() string }); ok {
+		prefix = text.SecondaryTextPrefix()
+		for _, row := range col.Records {
+			if row.Deleted {
+				continue
+			}
+			var key string
+			var ok bool
+			if row.pages != nil {
+				slot := row.pageSlot()
+				dec := util.BinaryDecoder{Data: slot}
+				n, err := dec.ReadUint32()
+				if err == nil && uint64(n)*4 <= uint64(len(slot)-4) {
+					dec.Off += 4 * int(n)
+					var b []byte
+					b, ok = dec.MetadataText(field)
+					key = unsafe.String(unsafe.SliceData(b), len(b))
+				}
+			} else {
+				key, ok = row.readMetadata()[field].(string)
+			}
+			if !ok {
+				prefix = ""
+				break
+			}
+			order = append(order, uint64(len(keys))<<32|uint64(row.Ordinal))
+			keys = append(keys, key)
 		}
 	}
-	var enc util.BinaryEncoder
+	if prefix == "" {
+		keys, order = keys[:0], order[:0]
+		for _, row := range col.Records {
+			if row.Deleted {
+				continue
+			}
+			for _, key := range provider.SecondaryKeys(field, row.readMetadata()) {
+				if len(order) == cap(order) {
+					next := reserveColumn[uint64](&scratch, max(16, len(order)*2))
+					order = append(next, order...)
+				}
+				order = append(order, uint64(len(keys))<<32|uint64(row.Ordinal))
+				keys = append(keys, key)
+			}
+		}
+	}
+	slices.SortFunc(order, func(a, b uint64) int {
+		if c := cmp.Compare(keys[a>>32], keys[b>>32]); c != 0 {
+			return c
+		}
+		return cmp.Compare(uint32(a), uint32(b))
+	})
+	size, count := 20+len(name)+len(field)+4*len(order), 0
+	for i, v := range order {
+		key := keys[v>>32]
+		if i == 0 || key != keys[order[i-1]>>32] {
+			size += 8 + min(len(prefix)+len(key), util.MaxStringLen)
+			count++
+		}
+	}
+	enc := util.BinaryEncoder{Buf: buffers.reserve(size)}
 	enc.WriteString(name)
 	enc.WriteUint64(col.ID)
 	enc.WriteString(field)
-	enc.WriteUint32(uint32(len(postings)))
-	for _, key := range slices.Sorted(maps.Keys(postings)) {
-		list := postings[key]
-		slices.Sort(list)
-		enc.WriteString(key)
-		enc.WriteUint32(uint32(len(list)))
-		for _, ordinal := range list {
-			enc.WriteUint32(ordinal)
+	enc.WriteUint32(uint32(count))
+	for len(order) > 0 {
+		key := keys[order[0]>>32]
+		n := 1
+		for n < len(order) && keys[order[n]>>32] == key {
+			n++
 		}
+		length := min(len(prefix)+len(key), util.MaxStringLen)
+		enc.WriteUint32(uint32(length))
+		head := min(len(prefix), length)
+		enc.Buf = append(enc.Buf, prefix[:head]...)
+		enc.Buf = append(enc.Buf, key[:length-head]...)
+		enc.WriteUint32(uint32(n))
+		for _, v := range order[:n] {
+			enc.WriteUint32(uint32(v))
+		}
+		order = order[n:]
 	}
-	return enc.Bytes()
+	return enc.DetachBytes()
 }
 
 func (e *Engine) restoreSecondary(entry indexBlockEntry, lsn uint64) {

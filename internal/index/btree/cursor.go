@@ -120,26 +120,13 @@ func (c *Cursor) advanceRightSiblings(page *BTreePage, pageID uint32, target []b
 // Valid returns true if the cursor points to a valid key.
 func (c *Cursor) Valid() bool { return c.valid }
 
-// Key returns the current key. Validates page pointer safety.
+// Key returns the owned pivot selected by the last movement. A concurrent
+// deletion must not silently move a reverse cursor to its successor.
 func (c *Cursor) Key() []byte {
 	if !c.valid {
 		return nil
 	}
-	guard, err := c.tree.enterRead()
-	if err != nil {
-		c.valid = false
-		return nil
-	}
-	valid := c.checkPage()
-	key := cloneBytes(c.lastKey)
-	if err := guard.leave(); err != nil {
-		c.valid = false
-		return nil
-	}
-	if !valid {
-		return nil
-	}
-	return key
+	return cloneBytes(c.lastKey)
 }
 
 // Value returns the current value. Validates page pointer safety first.
@@ -152,7 +139,17 @@ func (c *Cursor) Value() []byte {
 		c.valid = false
 		return nil
 	}
-	if !c.checkPage() || c.stack[len(c.stack)-1].index >= int(c.stack[len(c.stack)-1].page.Header.Count) {
+	if !c.checkPage() {
+		// Resolve the value without changing the pivot if it disappeared.
+		fresh := Cursor{tree: c.tree}
+		fresh.descend(c.lastKey)
+		if !fresh.valid || !bytes.Equal(fresh.lastKey, c.lastKey) {
+			_ = guard.leave()
+			return nil
+		}
+		c.stack = fresh.stack
+	}
+	if c.stack[len(c.stack)-1].index >= int(c.stack[len(c.stack)-1].page.Header.Count) {
 		_ = guard.leave()
 		return nil
 	}
@@ -184,13 +181,14 @@ func (c *Cursor) Next() (ok bool) {
 
 	// Validate leaf hasn't been replaced by COW commit
 	if !c.checkPage() {
+		c.descend(append(c.lastKey, 0))
 		return c.valid
 	}
 	top := &c.stack[len(c.stack)-1]
 
 	top.index++
 	if top.index < int(top.page.Header.Count) {
-		c.lastKey = cloneBytes(top.page.NodeAt(top.index).Key())
+		c.lastKey = append(c.lastKey[:0], top.page.NodeAt(top.index).Key()...)
 		return true
 	}
 
@@ -218,22 +216,15 @@ func (c *Cursor) stepNextLeaf(top *cursorLevel) bool {
 	return c.valid
 }
 
-// checkPage validates that the leaf page hasn't been replaced by a COW commit.
-// Does NOT invalidate the cursor when index is past Count (that's handled by Next).
+// Page slots can be reused between read guards. Verify the key as well
+// as the address before trusting the saved index.
 func (c *Cursor) checkPage() bool {
 	if len(c.stack) == 0 {
 		return false
 	}
 	top := &c.stack[len(c.stack)-1]
 	current := c.tree.pageReg.get(top.pageID)
-	if current != top.page {
-		// Page was replaced — re-descend
-		if c.lastKey != nil {
-			c.descend(c.lastKey)
-		}
-		return c.valid
-	}
-	return true
+	return current != nil && current == top.page && current.IsLeaf() && top.index < int(current.Header.Count) && bytes.Equal(current.NodeAt(top.index).Key(), c.lastKey)
 }
 
 // SeekLast positions the cursor at the largest key.
@@ -312,13 +303,14 @@ func (c *Cursor) Prev() (ok bool) {
 	}()
 
 	if !c.checkPage() {
+		c.descendPrev(c.lastKey)
 		return c.valid
 	}
 	top := &c.stack[len(c.stack)-1]
 
 	top.index--
 	if top.index >= 0 {
-		c.lastKey = cloneBytes(top.page.NodeAt(top.index).Key())
+		c.lastKey = append(c.lastKey[:0], top.page.NodeAt(top.index).Key()...)
 		return true
 	}
 	return c.stepPrevLeaf(top)

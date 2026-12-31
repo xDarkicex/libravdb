@@ -43,6 +43,8 @@ func snapshotHeader(size uint64, checksum uint32) (h [16]byte) {
 // leave a partial chunk in front of later WAL. A fresh section reader lets
 // compaction reuse the same image without a second encode.
 type snapshotImage struct {
+	buffers  checkpointBuffers
+	layout   snapshotLayout // populated only for synchronous auto-compaction
 	data     []byte
 	spool    *os.File
 	size     uint64
@@ -54,6 +56,7 @@ func memorySnapshot(data []byte) *snapshotImage {
 }
 
 func (s *snapshotImage) close() {
+	s.buffers.release()
 	if s.spool != nil {
 		s.spool.Close()
 		os.Remove(s.spool.Name())
@@ -108,11 +111,15 @@ func encodeDiskSnapshot(path string, state *persistedState, layout snapshotLayou
 	if estimate >= streamThreshold {
 		return streamSnapshot(path, state)
 	}
-	data, err := encodeIndexedSized(state, estimate, layout)
+	var buffers checkpointBuffers
+	data, err := encodeIndexedState(state, &util.BinaryEncoder{Buf: buffers.reserve(estimate)}, layout)
 	if err != nil {
+		buffers.release()
 		return nil, err
 	}
-	return memorySnapshot(data), nil
+	image := memorySnapshot(data)
+	image.buffers = buffers
+	return image, nil
 }
 
 func (s *snapshotImage) writePayload(f *os.File, off int64) error {

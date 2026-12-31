@@ -2,6 +2,16 @@
 
 All releases follow [Go module versioning](https://go.dev/doc/modules/version-numbers). The Go module path is `github.com/xDarkicex/libravdb` (major version 1). Human release numbers are mapped to Go module versions below.
 
+## 1.6.82 - 2026-12-30
+
+### Lower heap usage for bulk ingestion and graph checkpoints
+
+- Pack eligible batches of at least 1,024 fresh metadata rows into off-heap arenas. WAL writes, snapshots and direct text indexes consume the encoded rows without constructing a map for each record.
+- Reuse B-tree split buffers and WAL descriptors. Packed batches checkpoint at the 256 MiB WAL threshold, avoiding repeated snapshot copies while retaining WAL sync. Small records can require more replay after a crash.
+- Use segmented checkpoint writes and arena-backed graph columns. Large bulk loads can publish the compacted file directly at close.
+- In the [native IR benchmark](docs/benchmarks/checkpoint-allocations.md), symbol-phase allocations fell from 44.89 million to 4.48 million. The full index took 28.67 seconds versus 55.47 seconds for the saved control. Host throughput varied between runs.
+- Added regression coverage for packed row encoding, rollback, WAL recovery, graph ordering and B-tree cursor replacement.
+
 ## 1.6.81 - 2026-12-30
 
 ### Faster staging for native graph edge batches

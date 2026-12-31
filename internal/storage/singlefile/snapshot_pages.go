@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"hash/crc32"
 	"log"
+	"maps"
 	"math"
 	"runtime"
+	"slices"
 	"sync"
 
 	"github.com/xDarkicex/libravdb/internal/util"
@@ -24,7 +26,7 @@ const (
 )
 
 // Keep the sort order from the snapshot until its page directory is built.
-// History is relative to the start of the directory until the payload is sealed.
+// History offsets are relative to the payload following pageHeader.
 type snapshotLayout map[*persistedCollection]collectionLayout
 type collectionLayout struct {
 	ids     []string
@@ -36,22 +38,30 @@ type pageWriter struct {
 	data   *util.BinaryEncoder
 	ends   []uint32
 	start  int
+	next   uint32
 }
 
 func encodePagedState(state *persistedState, enc *util.BinaryEncoder, layout snapshotLayout) ([]byte, error) {
 	enc.AppendByte(pageCodec)
 	enc.WriteUint64(0)
-	w := pageWriter{data: enc, start: pageHeader, layout: layout}
-	// Allow for the fixed fields, IDs and change references without growing
-	// and copying the entire directory for each successive batch of rows.
-	n := 0
-	for _, c := range state.Collections {
-		n += len(c.Records)
+	// Write directly into the final image. The directory pass walks the
+	// same sorted IDs and reads each slot length from the sealed payload.
+	if layout == nil {
+		layout = make(snapshotLayout)
 	}
-	directory := util.BinaryEncoder{Buf: make([]byte, 0, min(32<<20, n*128+state.ChangeRows.count()*64))}
-	root, err := encodeDirectory(state, &directory, &w)
-	if err != nil {
-		return nil, err
+	w := pageWriter{data: enc, start: pageHeader, layout: layout}
+	for _, name := range slices.Sorted(maps.Keys(state.Collections)) {
+		c := state.Collections[name]
+		ids := sortedRecordIDs(c)
+		layout[c] = collectionLayout{ids: ids}
+		for _, id := range ids {
+			r := c.Records[id]
+			if r.externalPayload() {
+				if err := w.slot(r); err != nil {
+					return nil, err
+				}
+			}
+		}
 	}
 	// Only payload offsets carry the high-bit tag. The directory can
 	// extend past 2 GiB, but splitPages requires the payload to fit 31 bits.
@@ -70,13 +80,11 @@ func encodePagedState(state *persistedState, enc *util.BinaryEncoder, layout sna
 		enc.WriteUint32(crc32.Checksum(data[start:end], castagnoli))
 		start = end
 	}
-	// References in the demand directory are relative to the mapped
-	// region following pageHeader. The v9 codec byte is omitted.
-	for id, off := range layout {
-		off.history += len(enc.Buf) - pageHeader - 1
-		layout[id] = off
+	image, err := encodeDirectory(state, enc, &w)
+	if err != nil {
+		return nil, err
 	}
-	enc.Buf = append(enc.Buf, root[1:]...)
+	enc.Buf = image
 	if len(enc.Buf) > math.MaxUint32 {
 		// A valid v9 snapshot near the chunk limit can lack room for page headers.
 		clear(layout)
@@ -100,8 +108,13 @@ func (w *pageWriter) write(enc *util.BinaryEncoder, r *recordValue) error {
 	if w == nil || !r.externalPayload() {
 		return r.writePayload(enc)
 	}
+	enc.WriteUint32(pageAddress | w.next)
+	w.next += binary.LittleEndian.Uint32(enc.Buf[pageHeader+w.next:])
+	return nil
+}
+
+func (w *pageWriter) slot(r *recordValue) error {
 	off := len(w.data.Buf)
-	enc.WriteUint32(pageAddress | uint32(off-pageHeader))
 	w.data.WriteUint32(0)
 	if err := r.writePayload(w.data); err != nil {
 		return err

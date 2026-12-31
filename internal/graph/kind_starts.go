@@ -38,7 +38,8 @@ func (g *graphStore) KindStarts(ctx context.Context, plan EdgePlan) ([]uint64, e
 		}
 	}
 	for _, b := range g.checkpoint.batches {
-		for _, r := range b.rows {
+		for i := range b.count() {
+			r := b.row(i)
 			add(r.Src, r.Tgt, r.Kind)
 		}
 	}

@@ -94,6 +94,7 @@ type edgeEndpoint struct {
 }
 
 type edgeScratch struct {
+	cache      *endpointCache
 	mu         sync.Mutex
 	nodes      map[endpointKey]edgeEndpoint
 	single     map[string]edgeEndpoint
@@ -115,6 +116,10 @@ func (w *edgeScratch) moveBuffers(dst *edgeScratch) {
 }
 
 func (w *edgeScratch) reset() {
+	if w.cache != nil {
+		_ = w.cache.arena.Free()
+		w.cache = nil
+	}
 	w.single = nil
 	if len(w.nodes) > 65536 {
 		w.nodes = nil
@@ -169,6 +174,9 @@ func (w *edgeScratch) initLookup(db *Database, b edgeInput) {
 		w.single = make(map[string]edgeEndpoint, min(len(b.Targets), 65536))
 		return
 	}
+	if w.cache = newEndpointCache(b); w.cache != nil {
+		return
+	}
 	if w.nodes == nil {
 		w.nodes = make(map[endpointKey]edgeEndpoint, min(len(b.Targets)+1, 1024))
 	}
@@ -183,6 +191,9 @@ func (w *edgeScratch) prepare(ctx context.Context, db *Database, b edgeInput) er
 	for i := range b.Targets {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if w.cache != nil {
+			w.cache.row = i
 		}
 		row, err := w.resolveRow(ctx, db, b.fields(i), b.Targets[i])
 		if err == nil && b.Properties != nil {
@@ -247,6 +258,9 @@ func sameEdgeGraph(a, b *Collection) bool {
 }
 
 func (w *edgeScratch) lookup(ctx context.Context, db *Database, key endpointKey) (edgeEndpoint, error) {
+	if w.cache != nil {
+		return w.cache.lookup(ctx, db, key)
+	}
 	if w.single != nil {
 		if v, ok := w.single[key.id]; ok {
 			return v, nil

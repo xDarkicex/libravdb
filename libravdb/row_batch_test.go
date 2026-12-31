@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -223,5 +224,89 @@ func TestUpsertRowsJSONPartialReplayAcrossBlocks(t *testing.T) {
 	ops[400].id = ops[401].id
 	if bulkMetadataUpdates(col, "items", ops) != nil {
 		t.Fatal("duplicate ID lost mutation order")
+	}
+}
+
+func TestUpsertRowsJSONPacked(t *testing.T) {
+	ctx := context.Background()
+	path := t.TempDir() + "/packed.db"
+	db, err := Open(WithStoragePath(path), WithMetrics(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	s, err := db.NewSQLSession(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	edgeSQL(t, s, "CREATE GRAPH TABLE nodes (id TEXT PRIMARY KEY, title TEXT NOT NULL, val INTEGER)")
+	edgeSQL(t, s, "CREATE EDGE TYPE LINKED")
+	var b strings.Builder
+	b.WriteByte('[')
+	for i := range 1024 {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, `{"id":"a%d","val":%d,"title":"hello\n%d"}`, i, i, i)
+	}
+	b.WriteByte(']')
+	for attempt := range 2 {
+		edgeSQL(t, s, "BEGIN EPOCH TRANSACTION")
+		buf := []byte(b.String())
+		if err := s.UpsertRowsJSON("nodes", buf); err != nil {
+			t.Fatal(err)
+		}
+		clear(buf)
+		tx := s.epoch.record.(*transaction)
+		if len(tx.ops) != 1024 || tx.ops[0].packed == nil || tx.ops[0].metadata != nil {
+			t.Fatal("expected packed batch")
+		}
+		runtime.GC()
+		rows, err := s.epoch.ListRecords(ctx, "nodes")
+		if err != nil || len(rows) != 1024 || rows[0].Metadata["title"] != "hello\n0" {
+			t.Fatalf("overlay %d %v", len(rows), err)
+		}
+		rows[0].Metadata["title"] = "bad"
+		if attempt == 0 {
+			edgeSQL(t, s, "ROLLBACK")
+			continue
+		}
+		if err := s.AddOutgoingEdges("nodes", "a0", "LINKED", "nodes", []string{"a999"}); err != nil {
+			t.Fatal(err)
+		}
+		edgeSQL(t, s, "COMMIT")
+	}
+	runtime.GC()
+	check := func(db *Database) {
+		t.Helper()
+		c, err := db.GetCollection("nodes")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, i := range []int{0, 77, 999, 1023} {
+			row, err := c.Get(ctx, fmt.Sprint("a", i))
+			if err != nil || row.Metadata["title"] != fmt.Sprint("hello\n", i) || row.Metadata["val"] != fmt.Sprint(i) {
+				t.Fatalf("row %d %#v %v", i, row, err)
+			}
+		}
+	}
+	check(db)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(path+".copy", data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	recovered, err := Open(WithStoragePath(path+".copy"), WithMetrics(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer recovered.Close()
+	check(recovered)
+	result, err := recovered.Query(ctx, "MATCH (a:nodes)-[:LINKED]->(b:nodes) RETURN b.title AS title")
+	if err != nil || len(result.Results) != 1 || result.Results[0].Metadata["title"] != "hello\n999" {
+		t.Fatalf("edge %#v %v", result, err)
 	}
 }

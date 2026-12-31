@@ -11,6 +11,7 @@ import (
 	"github.com/xDarkicex/libravdb/internal/graph"
 	"github.com/xDarkicex/libravdb/internal/optimizer"
 	"github.com/xDarkicex/libravdb/internal/storage"
+	"github.com/xDarkicex/libravdb/internal/storage/singlefile"
 )
 
 var (
@@ -555,13 +556,22 @@ func (e *EpochTx) replaceProperties(ctx context.Context, collection, id string, 
 // proposed row; conflicting DO UPDATE paths use Update so unspecified columns
 // retain their existing values.
 func (e *EpochTx) Upsert(ctx context.Context, collection, id string, vector []float32, metadata map[string]interface{}) error {
+	return e.upsert(ctx, collection, id, vector, metadata, false)
+}
+
+func (e *EpochTx) upsert(ctx context.Context, collection, id string, vector []float32, metadata map[string]any, owned bool) error {
 	tx, err := e.RecordTx()
 	if err != nil {
 		return err
 	}
 	_, durableNodeErr := e.db.GetNodeID(ctx, collection, id)
 	epochCtx := e.Context(ctx)
-	if err := tx.Upsert(epochCtx, collection, id, vector, metadata); err != nil {
+	if native, ok := tx.(*transaction); owned && ok {
+		err = native.stagePut(epochCtx, collection, id, vector, metadata, txMutationUpsert, true)
+	} else {
+		err = tx.Upsert(epochCtx, collection, id, vector, metadata)
+	}
+	if err != nil {
 		return err
 	}
 	e.mu.Lock()
@@ -865,13 +875,13 @@ func (e *EpochTx) listRecords(ctx context.Context, collection string, charge fun
 			if _, exists := byID[op.id]; !exists {
 				order = append(order, op.id)
 			}
-			byID[op.id] = Record{ID: op.id, Vector: cloneVector(op.vector), Metadata: cloneMetadata(op.metadata)}
+			byID[op.id] = Record{ID: op.id, Vector: cloneVector(op.vector), Metadata: op.copyFields()}
 		case txMutationRename:
 			delete(byID, op.oldID)
 			if _, exists := byID[op.id]; !exists {
 				order = append(order, op.id)
 			}
-			byID[op.id] = Record{ID: op.id, Vector: cloneVector(op.vector), Metadata: cloneMetadata(op.metadata)}
+			byID[op.id] = Record{ID: op.id, Vector: cloneVector(op.vector), Metadata: op.copyFields()}
 		}
 	}
 	out := make([]Record, 0, len(byID))
@@ -1133,9 +1143,12 @@ func (e *EpochTx) Commit(ctx context.Context) error {
 		return fmt.Errorf("epoch record transaction is not a *transaction")
 	}
 	// Snapshot provisional nodes ("collection\x00recordID" → provisional nodeID).
-	provisionalCopy := make(map[string]uint64, len(e.provisionalNodes))
-	for k, v := range e.provisionalNodes {
-		provisionalCopy[k] = v
+	var provisionalCopy map[string]uint64
+	if len(graphs) > 0 {
+		provisionalCopy = make(map[string]uint64, len(e.provisionalNodes))
+		for k, v := range e.provisionalNodes {
+			provisionalCopy[k] = v
+		}
 	}
 	recordTx.mu.Lock()
 	recordGraphDrops := append([]txGraphDrop(nil), recordTx.graphDrops...)
@@ -1168,7 +1181,7 @@ func (e *EpochTx) Commit(ctx context.Context) error {
 		return err
 	}
 
-	reserveGraphOps := func(reservedIDs map[string]uint64) ([]storage.TxOperation, func(uint64) error) {
+	reserveGraphOps := func(records []storage.TxOperation, reservedIDs map[string]uint64) ([]storage.TxOperation, func(uint64) error) {
 		// reservedIDs: "collection\x00recordID" → reserved GraphNodeID (pre-assigned by commitTxWithGraph).
 		// Remap provisional edge endpoints to these committed IDs.
 		if len(reservedIDs) > 0 && len(provisionalCopy) > 0 {
@@ -1185,7 +1198,10 @@ func (e *EpochTx) Commit(ctx context.Context) error {
 				gtx.RemapNodeIDs(remap)
 			}
 		}
-		graphOps := append(append(e.buildGraphOps(graphs), labelOps...), edgeChecks...)
+		extra := len(labelOps) + len(edgeChecks) + len(recordGraphDrops)
+		graphOps := e.buildGraphOps(records, graphs, extra)
+		graphOps = append(graphOps, labelOps...)
+		graphOps = append(graphOps, edgeChecks...)
 		for _, drop := range recordGraphDrops {
 			graphOps = append(graphOps, storage.TxOperation{
 				Type: storage.TxOperationGraphNodeDrop, Collection: drop.collection,
@@ -1208,7 +1224,7 @@ func (e *EpochTx) Commit(ctx context.Context) error {
 		}
 	}
 
-	return e.db.commitTxWithGraph(ctx, recordTx.ops, reserveGraphOps, nil, nil)
+	return e.db.commitTxWithGraph(ctx, recordTx.ops, reserveGraphOps, nil, nil, len(graphs) == 0 && len(recordTx.ops) > 0 && recordTx.ops[0].packed != nil)
 }
 
 func (e *EpochTx) expectCypherRelationship(collection string, from, to uint64, kind uint8) error {
@@ -1291,14 +1307,47 @@ func (e *EpochTx) stageGraphLabelOps(labels []epochGraphLabel, records []txMutat
 	return ops, nil
 }
 
+// The epoch owns its normalized property bytes through publication.
+// Singlefile only reads them while encoding the log. Preserve isolation
+// for other storage implementations that may mutate or retain their input.
+func (e *EpochTx) walProperties(data []byte) []byte {
+	if _, native := e.db.storage.(*singlefile.Engine); native {
+		return data[:len(data):len(data)]
+	}
+	return append([]byte(nil), data...)
+}
+
 // buildGraphOps converts staged graph Txns to TxOperations with collection identity.
-func (e *EpochTx) buildGraphOps(graphs []*graph.Txn) []storage.TxOperation {
-	n := 0
+func (e *EpochTx) buildGraphOps(records []storage.TxOperation, graphs []*graph.Txn, extra int) []storage.TxOperation {
+	_, native := e.db.storage.(*singlefile.Engine)
+	batch := func(adds []storage.GraphEdgeOp) bool {
+		if !native || len(adds) < 128 {
+			return false
+		}
+		for i := 1; i < len(adds); i++ {
+			if adds[i].Collection != adds[0].Collection {
+				return false
+			}
+		}
+		return true
+	}
+	n := extra
 	for _, gtx := range graphs {
 		adds, removes, drops := gtx.StagedOps()
-		n += len(adds) + len(removes) + len(drops)
+		n += len(removes) + len(drops)
+		if batch(adds) {
+			n++
+		} else {
+			n += len(adds)
+		}
 	}
-	ops := make([]storage.TxOperation, 0, n)
+	// Build one record-first WAL slice, even for a small metadata prefix
+	// followed by millions of edges.
+	if n == 0 {
+		return records
+	}
+	ops := make([]storage.TxOperation, len(records), len(records)+n)
+	copy(ops, records)
 	for _, gtx := range graphs {
 		adds, removes, drops := gtx.StagedOps()
 		for _, remove := range removes {
@@ -1307,11 +1356,17 @@ func (e *EpochTx) buildGraphOps(graphs []*graph.Txn) []storage.TxOperation {
 				EdgeSrc: remove.Src, EdgeTgt: remove.Tgt, EdgeKind: remove.Kind,
 			})
 		}
-		for _, add := range adds {
-			ops = append(ops, storage.TxOperation{
-				Type: storage.TxOperationGraphEdgeAdd, Collection: add.Collection,
-				EdgeSrc: add.Src, EdgeTgt: add.Tgt, EdgeWeight: add.Weight, EdgeKind: add.Kind, EdgeProperties: append([]byte(nil), add.Properties...),
-			})
+		if batch(adds) {
+			// Keep the transaction's existing rows alive through the synchronous WAL write.
+			run := adds
+			ops = append(ops, storage.TxOperation{Type: storage.TxOperationGraphEdgeBatch, Collection: adds[0].Collection, EdgeBatch: &run})
+		} else {
+			for _, add := range adds {
+				ops = append(ops, storage.TxOperation{
+					Type: storage.TxOperationGraphEdgeAdd, Collection: add.Collection,
+					EdgeSrc: add.Src, EdgeTgt: add.Tgt, EdgeWeight: add.Weight, EdgeKind: add.Kind, EdgeProperties: e.walProperties(add.Properties),
+				})
+			}
 		}
 		for _, drop := range drops {
 			ops = append(ops, storage.TxOperation{

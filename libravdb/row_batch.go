@@ -2,11 +2,17 @@ package libravdb
 
 import (
 	"bytes"
+	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	apexjson "github.com/xDarkicex/apexJSON/v2"
+	"github.com/xDarkicex/libravdb/internal/catalog"
+	"github.com/xDarkicex/libravdb/internal/index"
 	"github.com/xDarkicex/libravdb/internal/optimizer"
+	"github.com/xDarkicex/libravdb/internal/storage"
+	"github.com/xDarkicex/libravdb/internal/storage/singlefile"
 )
 
 // UpsertRowsJSON stages a JSON array of uniform objects in an active epoch.
@@ -82,8 +88,19 @@ func (s *SQLSession) UpsertRowsJSON(table string, data []byte) error {
 			if len(positions) > len(data)/n {
 				return fmt.Errorf("missing fields")
 			}
-			plan.InsertValues = make([][]byte, n*len(positions))
-			plan.InsertValueNull = make([]bool, len(plan.InsertValues))
+			cells := n * len(positions)
+			// The tape contains Go pointers into the decoder and must be
+			// scanned. Reuse its headers, clearing spans before decoder reset.
+			if cells <= 65536 {
+				s.rowValues = slices.Grow(s.rowValues[:0], cells)[:cells]
+				s.rowNulls = slices.Grow(s.rowNulls[:0], cells)[:cells]
+				plan.InsertValues, plan.InsertValueNull = s.rowValues, s.rowNulls
+				defer clear(s.rowValues)
+				defer clear(s.rowNulls)
+			} else {
+				plan.InsertValues = make([][]byte, cells)
+				plan.InsertValueNull = make([]bool, cells)
+			}
 		}
 		fields := row.ObjectIter()
 		count := 0
@@ -124,6 +141,142 @@ func (s *SQLSession) UpsertRowsJSON(table string, data []byte) error {
 	if n == 0 {
 		return nil
 	}
+	if tx, ok := s.epoch.record.(*transaction); ok {
+		if n >= 1024 && cfg.IndexType == BTree && !cfg.Sharded && !slices.Contains(plan.InsertValueNull, true) {
+			if ok, err := s.stagePacked(ctx, tx, col, plan, positions); ok || err != nil {
+				return err
+			}
+		}
+		tx.mu.Lock()
+		tx.ops = slices.Grow(tx.ops, n)
+		tx.mu.Unlock()
+	}
+	exec.rowBatch = true
 	_, err = exec.executeInsert(ctx, plan)
 	return err
+}
+
+// A complete, non-null batch needs only one schema check. Use the ordinary
+// executor for value-dependent constraints, duplicate IDs and overlays.
+func (s *SQLSession) stagePacked(ctx context.Context, tx *transaction, c *Collection, p *optimizer.PhysicalPlan, pos map[string]int) (bool, error) {
+	native, ok := c.storage.(*singlefile.Collection)
+	cfg := c.Config()
+	cat := c.catalogSnapshot()
+	if !ok || cat == nil || len(cfg.NamedUniqueConstraints)+len(cfg.ForeignKeys)+len(cfg.ColumnDefaults)+len(c.checkExpressions()) != 0 {
+		return false, nil
+	}
+	h := catalog.HashIdentifier(c.name)
+	tbl, err := cat.GetTable(h)
+	if err != nil || len(cat.ForeignKeyGroupsForTable(h))+len(cat.DefaultValuesForTable(h)) != 0 {
+		return false, nil
+	}
+	shape := make(map[string]any, len(pos))
+	order := make([]int, 0, len(pos)-1)
+	for key, j := range pos {
+		if key == "id" {
+			continue
+		}
+		col, err := cat.GetColumn(tbl, catalog.HashIdentifier(key))
+		if err != nil || col.Flags&catalog.ColFlagUnique != 0 {
+			return false, nil
+		}
+		shape[key] = ""
+		order = append(order, j)
+	}
+	if c.validateNotNullConstraints(shape) != nil {
+		return false, nil
+	}
+	slices.SortFunc(order, func(a, b int) int { return strings.Compare(p.InsertColumns[a], p.InsertColumns[b]) })
+	ids := make([]string, len(p.InsertValues)/len(pos))
+	seen := make(map[string]struct{}, len(ids))
+	var keys strings.Builder
+	size := len(ids) * (len(p.CollectionName) + 1)
+	for i := range ids {
+		size += len(p.InsertValues[i*len(pos)+pos["id"]])
+	}
+	keys.Grow(size)
+	for i := range ids {
+		keys.WriteString(p.CollectionName)
+		keys.WriteByte(0)
+		start := keys.Len()
+		keys.Write(p.InsertValues[i*len(pos)+pos["id"]])
+		id := keys.String()[start:]
+		if _, dup := seen[id]; dup || id == "" {
+			return false, nil
+		}
+		seen[id] = struct{}{}
+		ids[i] = id
+	}
+	if !native.FreshIDs(ids) {
+		return false, nil
+	}
+	e := s.epoch
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if len(tx.ops) != 0 || tx.closed || e.closed {
+		return false, nil
+	}
+	rows := singlefile.PackRows(p.InsertColumns, order, p.InsertValues)
+	if rows == nil {
+		return false, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	tx.ops = slices.Grow(tx.ops, len(ids))
+	if len(e.provisionalNodes) == 0 {
+		e.provisionalNodes = make(map[string]uint64, len(ids))
+	}
+	start := 0
+	for i, id := range ids {
+		tx.ops = append(tx.ops, txMutation{kind: txMutationUpsert, collection: p.CollectionName, id: id, packed: &rows[i]})
+		end := start + len(p.CollectionName) + 1 + len(id)
+		key := keys.String()[start:end]
+		start = end
+		if _, ok := e.provisionalNodes[key]; !ok {
+			e.provisionalNodes[key] = e.nextProvisional
+			e.nextProvisional++
+		}
+		e.generation++
+	}
+	return true, nil
+}
+
+// Recheck under the transaction write lock. Mixed transactions use the
+// ordinary overlay and materialize only when needed.
+func packedInserts(c *Collection, name string, ops []txMutation) *flatTxCollectionState {
+	if len(ops) == 0 || ops[0].packed == nil || c.config.IndexType != BTree {
+		return nil
+	}
+	native, ok := c.storage.(*singlefile.Collection)
+	if !ok {
+		return nil
+	}
+	ids := make([]string, len(ops))
+	for i, op := range ops {
+		if op.collection != name || op.packed == nil || op.kind != txMutationUpsert {
+			return nil
+		}
+		ids[i] = op.id
+	}
+	if !native.FreshIDs(ids) {
+		return nil
+	}
+	rows := make([]index.VectorEntry, len(ops))
+	flat := &flatTxCollectionState{bulk: true, entries: make([]flatTxEntry, len(ops))}
+	for i, op := range ops {
+		rows[i].ID = op.id
+		flat.entries[i] = flatTxEntry{id: op.id, current: &rows[i], packed: op.packed}
+	}
+	slices.SortFunc(flat.entries, func(a, b flatTxEntry) int { return strings.Compare(a.id, b.id) })
+	return flat
+}
+
+func (e *flatTxEntry) wire() storage.PackedMetadata {
+	if e.packed == nil {
+		return nil
+	}
+	return e.packed
 }

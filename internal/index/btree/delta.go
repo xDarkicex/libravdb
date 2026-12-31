@@ -27,6 +27,7 @@ type ownedPage struct {
 // Commit publishes the pages atomically after durable storage/WAL commit;
 // Abort deallocates all unpublished pages cleanly without affecting live state.
 type PreparedMutation struct {
+	leaf         *leafScratch
 	tree         *BTree
 	nextLeaf     *BTreePage
 	nextSlot     int
@@ -72,6 +73,7 @@ func (t *BTree) PrepareMutations(ctx context.Context, puts []KVPair, deletes [][
 	if err := p.applyPuts(ctx, puts); err != nil {
 		return nil, p.abortAfterPrepareError(err)
 	}
+	p.leaf = nil
 	if err := p.applyDeletes(ctx, deletes); err != nil {
 		return nil, p.abortAfterPrepareError(err)
 	}
@@ -517,8 +519,13 @@ func (p *PreparedMutation) splitLeaf(page *BTreePage, insertIdx int, key, value 
 	if err != nil {
 		return 0, nil, err
 	}
-	all := collectLeafKVs(left, insertIdx, key, value)
-	return p.compactOrSplitLeaf(left, all)
+	if p.leaf == nil {
+		p.leaf = new(leafScratch)
+	}
+	all := p.leaf.collect(left, insertIdx, key, value)
+	id, sep, err := p.compactOrSplitLeaf(left, all)
+	clear(all)
+	return id, sep, err
 }
 
 func (p *PreparedMutation) compactOrSplitLeaf(left *BTreePage, all []kvPair) (uint32, []byte, error) {

@@ -285,6 +285,8 @@ func (e *Engine) NarrowNumericGraphRows(collection string, snapshot uint64) bool
 }
 
 type persistedCollection struct {
+	// Pointer-bearing records live in bounded GC-visible blocks.
+	recordTail       []recordValue
 	changedOrdinals  map[uint32]string
 	demand           *demandView
 	missingGraphIDs  bool
@@ -364,6 +366,7 @@ type collectionDeletePayload struct {
 }
 
 type recordPutPayload struct {
+	Packed      storage.PackedMetadata `json:"-"`
 	Metadata    map[string]interface{} `json:"metadata"`
 	Collection  string                 `json:"collection"`
 	ID          string                 `json:"id"`
@@ -481,6 +484,9 @@ type Engine struct {
 	historyImage         historyImage // exclusively owned by the checkpoint worker
 	checkpointCapturedFn func()       // test hook after freezing a background image
 	changeGeneration     uint64
+	packedFrames         []walRecord
+	packedPuts           []pendingPut
+	packedIngest         bool
 	bulkGeneration       uint64 // synced owned metadata batches only, under mu
 	dirtyOps             int
 	compactionErrors     uint64
@@ -3030,7 +3036,13 @@ func (e *Engine) applyRecordPutFields(collectionName, id string, ordinal uint32,
 	collection.Config.CostModelStats = nil
 	current := collection.Records[id]
 	if current == nil {
-		current = &recordValue{
+		if len(collection.recordTail) > 0 {
+			current = &collection.recordTail[0]
+			collection.recordTail = collection.recordTail[1:]
+		} else {
+			current = new(recordValue)
+		}
+		*current = recordValue{
 			Version:    1,
 			CreatedLSN: lsn,
 			Ordinal:    ordinal,
@@ -3501,7 +3513,7 @@ func (e *Engine) applyRecordDelete(collectionName, id string, lsn uint64) {
 	collection.UpdatedLSN = lsn
 }
 
-// encodeIndexBlock serializes all collection indexes into a single binary blob.
+// indexBlockSize counts the serialized bytes across all sections.
 // Format: magic, version, collectionCount | repeated
 // { nameLen, name, indexType, indexVersion, appliedLSN, payloadLen, payload, payloadChecksum }.
 func indexBlockSize(entries []indexBlockEntry) int {
@@ -3512,25 +3524,6 @@ func indexBlockSize(entries []indexBlockEntry) int {
 		size += 4 + len(e.payload) + 4 // payloadLen uint32 + payload bytes + payloadChecksum uint32
 	}
 	return size
-}
-
-func encodeIndexBlock(entries []indexBlockEntry) []byte {
-	buf := make([]byte, 0, indexBlockSize(entries))
-	buf = binary.LittleEndian.AppendUint32(buf, indexBlockMagic)
-	buf = binary.LittleEndian.AppendUint16(buf, indexBlockVersion)
-	buf = binary.LittleEndian.AppendUint16(buf, 0)
-	buf = binary.LittleEndian.AppendUint32(buf, uint32(len(entries)))
-	for _, e := range entries {
-		buf = binary.LittleEndian.AppendUint16(buf, uint16(len(e.name)))
-		buf = append(buf, []byte(e.name)...)
-		buf = append(buf, e.indexType)
-		buf = binary.LittleEndian.AppendUint16(buf, e.indexVersion)
-		buf = binary.LittleEndian.AppendUint64(buf, e.appliedLSN)
-		buf = binary.LittleEndian.AppendUint32(buf, uint32(len(e.payload)))
-		buf = append(buf, e.payload...)
-		buf = binary.LittleEndian.AppendUint32(buf, e.payloadChecksum)
-	}
-	return buf
 }
 
 // decodeIndexBlock deserializes the index block. Returns entries for valid
@@ -4203,7 +4196,7 @@ func (e *Engine) publishCheckpointLocked(prepared *snapshotImage, prefix *checkp
 			if err == nil {
 				defer snapshot.close()
 			}
-		} else if e.walWriteArena != nil {
+		} else if e.walWriteArena != nil || estimated >= 64<<10 {
 			var buf []byte
 			buf, scratch, err = e.allocateWALWriteBufferLocked(max(estimated, walWriteArenaSize))
 			if err == nil {
@@ -4249,20 +4242,24 @@ func (e *Engine) publishCheckpointLocked(prepared *snapshotImage, prefix *checkp
 	}
 
 	// STEP 2: serialize and write index chunk (after snapshot, before metapage)
-	indexBlock, indexChecksum, err := e.snapshotIndexes(applied, prefix, snapshot.data, layout)
+	var buffers checkpointBuffers
+	defer buffers.release()
+	indexBlock, err := e.snapshotIndexes(&buffers, applied, prefix, snapshot.data, layout)
 	if err != nil {
 		return fmt.Errorf("serialize indexes: %w", err)
 	}
 	var indexOffset uint64
 	var indexLength uint64
-	if len(indexBlock) > 0 {
-		indexOffset, err = e.appendChunkLocked(chunkTypeIndex, indexBlock)
+	if indexBlock.size > 0 {
+		indexOffset, err = e.appendIndex(indexBlock)
 		if err != nil {
 			return err
 		}
-		indexLength = uint64(len(indexBlock))
+		indexLength = uint64(indexBlock.size)
 	}
 
+	// Do not retain the index image across automatic compaction.
+	buffers.release()
 	// STEP 2b: serialize and write community chunk
 	var communityOffset uint64
 	var communityLength uint64
@@ -4313,7 +4310,7 @@ func (e *Engine) publishCheckpointLocked(prepared *snapshotImage, prefix *checkp
 		SnapshotLength:         snapshotSize,
 		IndexOffset:            indexOffset,
 		IndexLength:            indexLength,
-		IndexChecksum:          indexChecksum,
+		IndexChecksum:          indexBlock.crc,
 		CommunityOffset:        communityOffset,
 		CommunityLength:        communityLength,
 		CommunityIndexChecksum: communityIndexChecksum,
@@ -4384,13 +4381,17 @@ func (e *Engine) publishCheckpointLocked(prepared *snapshotImage, prefix *checkp
 	// Auto-compact when WAL bloat exceeds 2× the minimum file size.
 	// The compaction replaces the file, so it waits for anyone else who
 	// has the store open to go away first.
-	compactSize := int64(3*pageSize) + 16 + int64(snapshotSize) + 16 + int64(len(indexBlock))
+	compactSize := int64(3*pageSize) + 16 + int64(snapshotSize) + 16 + int64(indexBlock.size)
 	if stat.Size() > compactSize*2 {
 		// No intervening writes can change the image under these locks.
-		if e.indexProvider == nil {
-			prepared = snapshot
+		// The index was synchronously written. Drop its temporary slabs
+		// before constructing the compacted file, and reuse the sealed
+		// snapshot with its directory offsets for rebuilding indexes.
+		buffers.release()
+		if prepared == nil && (e.indexProvider != nil || e.closeImages != nil) {
+			snapshot.layout = layout
 		}
-		if err := e.compactSnapshotLocked(prepared); err != nil {
+		if err := e.compactSnapshotLocked(snapshot); err != nil {
 			log.Printf("singlefile: auto-compact failed: %v", err)
 		}
 	}
@@ -4499,7 +4500,9 @@ func (e *Engine) Backup(ctx context.Context, destPath string) error {
 		return err
 	}
 
-	capture, err := e.captureBackup(ctx)
+	var buffers checkpointBuffers
+	defer buffers.release()
+	capture, err := e.captureBackup(ctx, &buffers)
 	if err != nil {
 		return err
 	}
@@ -4512,11 +4515,11 @@ func (e *Engine) Backup(ctx context.Context, destPath string) error {
 		return fmt.Errorf("backup encode state: %w", err)
 	}
 	defer snapshot.close()
-	indexBlock, indexChecksum, err := e.indexesWithGraph(snapshotState, phase1LSN, true, capture.graphWAL, true, nil, nil)
+	indexBlock, err := e.indexesWithGraph(&buffers, snapshotState, phase1LSN, true, capture.graphWAL, true, nil, nil)
 	if err != nil {
 		return fmt.Errorf("serialize indexes: %w", err)
 	}
-	if err := checkChunkSize(chunkTypeIndex, uint64(len(indexBlock))); err != nil {
+	if err := checkChunkSize(chunkTypeIndex, uint64(indexBlock.size)); err != nil {
 		return fmt.Errorf("backup index: %w", err)
 	}
 	destFile, err := os.OpenFile(destPath, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0644)
@@ -4537,9 +4540,9 @@ func (e *Engine) Backup(ctx context.Context, destPath string) error {
 		snapshotOffset += pageSize
 	}
 	indexOffset := snapshotOffset + 16 + snapshot.size
-	indexLength := uint64(len(indexBlock))
+	indexLength := uint64(indexBlock.size)
 	totalSize := int64(indexOffset)
-	if len(indexBlock) > 0 {
+	if indexBlock.size > 0 {
 		totalSize += 16 + int64(indexLength)
 	}
 	graphOffset := totalSize
@@ -4584,7 +4587,7 @@ func (e *Engine) Backup(ctx context.Context, destPath string) error {
 		SnapshotLength:  snapshot.size,
 		IndexOffset:     indexOffset,
 		IndexLength:     indexLength,
-		IndexChecksum:   indexChecksum,
+		IndexChecksum:   indexBlock.crc,
 	}
 	for i := range buf {
 		buf[i] = 0
@@ -4615,17 +4618,17 @@ func (e *Engine) Backup(ctx context.Context, destPath string) error {
 	if err := snapshot.writeAt(destFile, int64(snapshotOffset), false); err != nil {
 		return fmt.Errorf("backup snapshot: %w", err)
 	}
-	if len(indexBlock) > 0 {
+	if indexBlock.size > 0 {
 		var idxHdr [16]byte
 		binary.LittleEndian.PutUint32(idxHdr[0:4], chunkMagic)
 		binary.LittleEndian.PutUint16(idxHdr[4:6], chunkTypeIndex)
 		binary.LittleEndian.PutUint16(idxHdr[6:8], formatVersion)
-		binary.LittleEndian.PutUint32(idxHdr[8:12], uint32(len(indexBlock)))
-		binary.LittleEndian.PutUint32(idxHdr[12:16], indexChecksum)
+		binary.LittleEndian.PutUint32(idxHdr[8:12], uint32(indexBlock.size))
+		binary.LittleEndian.PutUint32(idxHdr[12:16], indexBlock.crc)
 		if err := writeFullAt(destFile, idxHdr[:], int64(indexOffset)); err != nil {
 			return fmt.Errorf("backup write index chunk header: %w", err)
 		}
-		if err := writeFullAt(destFile, indexBlock, int64(indexOffset)+16); err != nil {
+		if err := indexBlock.writeAt(destFile, int64(indexOffset)+16); err != nil {
 			return fmt.Errorf("backup write index payload: %w", err)
 		}
 	}
@@ -4687,7 +4690,7 @@ type backupCapture struct {
 	lsn      uint64
 }
 
-func (e *Engine) captureBackup(ctx context.Context) (backupCapture, error) {
+func (e *Engine) captureBackup(ctx context.Context, buffers *checkpointBuffers) (backupCapture, error) {
 	// Provider-backed indexes read vectors through the storage engine.
 	// Call them before holding either the engine mutex or inode lock.
 	e.mu.RLock()
@@ -4719,7 +4722,7 @@ func (e *Engine) captureBackup(ctx context.Context) (backupCapture, error) {
 	if err != nil {
 		return backupCapture{}, fmt.Errorf("backup read header: %w", err)
 	}
-	graph, err := e.graphWALThrough(stat.Size())
+	graph, err := e.graphWALThrough(stat.Size(), buffers)
 	if err != nil {
 		return backupCapture{}, fmt.Errorf("backup capture graph WAL: %w", err)
 	}
@@ -4769,19 +4772,20 @@ func (e *Engine) compactSnapshotLocked(prepared *snapshotImage) error {
 	return err
 }
 
-// collectCommittedGraphWALLocked preserves committed graph frames and their
-// transaction boundaries in WAL order. Caller must hold e.mu.
-func (e *Engine) collectCommittedGraphWALLocked() ([]byte, error) {
+// checkpointWAL preserves committed graph frames and their transaction
+// boundaries in WAL order. Caller must hold the writer lock.
+func (e *Engine) checkpointWAL(buffers *checkpointBuffers) ([]byte, error) {
 	stat, err := e.file.Stat()
 	if err != nil {
 		return nil, err
 	}
-	return e.graphWALThrough(stat.Size())
+	return e.graphWALThrough(stat.Size(), buffers)
 }
 
-func (e *Engine) graphWALThrough(end int64) ([]byte, error) {
+func (e *Engine) graphWALThrough(end int64, buffers *checkpointBuffers) ([]byte, error) {
 	type graphWALChunk struct {
-		raw  []byte
+		off  int64
+		size int
 		txID uint64
 	}
 	var scratch []byte
@@ -4840,27 +4844,31 @@ func (e *Engine) graphWALThrough(end int64) ([]byte, error) {
 				offset = chunkEnd
 				continue
 			}
-			raw := make([]byte, 16+len(payload))
-			copy(raw, headerBuf[:])
-			copy(raw[16:], payload)
-			chunks = append(chunks, graphWALChunk{raw: raw, txID: record.Header.TxID})
+			chunks = append(chunks, graphWALChunk{off: offset, size: 16 + len(payload), txID: record.Header.TxID})
 		}
 		offset = chunkEnd
 	}
 	total := 0
 	for _, chunk := range chunks {
 		if graphTx[chunk.txID] && committedTx[chunk.txID] {
-			total += len(chunk.raw)
+			total += chunk.size
 		}
 	}
 	if total == 0 {
 		return nil, nil
 	}
-	preserved := make([]byte, 0, total)
+	// The writer lock pins this file prefix. Read selected ranges directly
+	// into their final positions instead of retaining and joining frame copies.
+	preserved := buffers.reserve(total)[:total]
+	pos := 0
 	for _, chunk := range chunks {
-		if graphTx[chunk.txID] && committedTx[chunk.txID] {
-			preserved = append(preserved, chunk.raw...)
+		if !graphTx[chunk.txID] || !committedTx[chunk.txID] {
+			continue
 		}
+		if err := reader.read(preserved[pos:pos+chunk.size], chunk.off, true); err != nil {
+			return nil, err
+		}
+		pos += chunk.size
 	}
 	return preserved, nil
 }
@@ -4875,6 +4883,10 @@ func (e *Engine) compactThroughLocked(prepared *snapshotImage, prefix *checkpoin
 	e.state.SQLCatalogData = e.catalogData
 	snapshot := prepared
 	layout := make(snapshotLayout)
+	rebuild := prepared == nil || prepared.layout != nil
+	if prepared != nil && prepared.layout != nil {
+		layout = prepared.layout
+	}
 	var err error
 	if snapshot == nil {
 		// Vacuum can run before any regular checkpoint. Preserve the same
@@ -4904,31 +4916,33 @@ func (e *Engine) compactThroughLocked(prepared *snapshotImage, prefix *checkpoin
 	// represented in the persisted record snapshot. Preserve committed graph
 	// WAL transactions across compaction so a freshly attached graph can
 	// reconstruct its topology after reopen.
+	var buffers checkpointBuffers
+	defer buffers.release()
 	var graphWAL []byte
 	var suffix int64
 	if prefix != nil {
 		// Keep graph-only frames through the captured LSN, then the exact
 		// bytes of every subsequent transaction (including graph frames).
 		suffix = e.walAppliedOffset - prefix.offset
-		graphWAL, err = e.graphWALThrough(prefix.offset)
+		graphWAL, err = e.graphWALThrough(prefix.offset, &buffers)
 	} else {
-		graphWAL, err = e.collectCommittedGraphWALLocked()
+		graphWAL, err = e.checkpointWAL(&buffers)
 	}
 	if err != nil {
 		return fmt.Errorf("compact: preserve graph WAL: %w", err)
 	}
 
-	if prefix == nil && prepared == nil {
+	if prefix == nil && rebuild {
 		graphWAL, err = pruneClosedGraph(graphWAL, e.oldestRetainedLSN)
 		if err != nil {
 			return fmt.Errorf("compact graph history: %w", err)
 		}
 	}
 	var indexed []byte
-	if prefix == nil && prepared == nil {
+	if prefix == nil && rebuild {
 		indexed = snapshot.data
 	}
-	indexBlock, indexChecksum, err := e.indexesWithGraph(e.state, applied, prepared == nil, graphWAL, true, indexed, layout)
+	indexBlock, err := e.indexesWithGraph(&buffers, e.state, applied, rebuild, graphWAL, true, indexed, layout)
 	if err != nil {
 		return fmt.Errorf("serialize indexes: %w", err)
 	}
@@ -4954,9 +4968,9 @@ func (e *Engine) compactThroughLocked(prepared *snapshotImage, prefix *checkpoin
 	// overwritten by the snapshot chunk.
 	const snapshotOffset = uint64(4 * pageSize)
 	indexOffset := snapshotOffset + 16 + snapshot.size
-	indexLength := uint64(len(indexBlock))
+	indexLength := uint64(indexBlock.size)
 	totalSize := int64(indexOffset)
-	if len(indexBlock) > 0 {
+	if indexBlock.size > 0 {
 		totalSize += 16 + int64(indexLength)
 	}
 	graphWALOffset := uint64(totalSize)
@@ -5007,10 +5021,10 @@ func (e *Engine) compactThroughLocked(prepared *snapshotImage, prefix *checkpoin
 		SnapshotLength:  snapshot.size,
 		IndexOffset:     indexOffset,
 		IndexLength:     indexLength,
-		IndexChecksum:   indexChecksum,
+		IndexChecksum:   indexBlock.crc,
 	}
-	if len(indexBlock) > maxChunkSize {
-		return fmt.Errorf("compact: index block size %d exceeds limit %d", len(indexBlock), maxChunkSize)
+	if indexBlock.size > maxChunkSize {
+		return fmt.Errorf("compact: index block size %d exceeds limit %d", indexBlock.size, maxChunkSize)
 	}
 
 	for i := range buf {
@@ -5041,17 +5055,17 @@ func (e *Engine) compactThroughLocked(prepared *snapshotImage, prefix *checkpoin
 	}
 
 	// ── Index chunk (if present) ──────────────────────────────────────────
-	if len(indexBlock) > 0 {
+	if indexBlock.size > 0 {
 		var idxHdr [16]byte
 		binary.LittleEndian.PutUint32(idxHdr[0:4], chunkMagic)
 		binary.LittleEndian.PutUint16(idxHdr[4:6], chunkTypeIndex)
 		binary.LittleEndian.PutUint16(idxHdr[6:8], formatVersion)
-		binary.LittleEndian.PutUint32(idxHdr[8:12], uint32(len(indexBlock)))
-		binary.LittleEndian.PutUint32(idxHdr[12:16], indexChecksum)
+		binary.LittleEndian.PutUint32(idxHdr[8:12], uint32(indexBlock.size))
+		binary.LittleEndian.PutUint32(idxHdr[12:16], indexBlock.crc)
 		if err := writeFullAt(tmpFile, idxHdr[:], int64(indexOffset)); err != nil {
 			return fmt.Errorf("compact: write index chunk header: %w", err)
 		}
-		if err := writeFullAt(tmpFile, indexBlock, int64(indexOffset)+16); err != nil {
+		if err := indexBlock.writeAt(tmpFile, int64(indexOffset)+16); err != nil {
 			return fmt.Errorf("compact: write index block payload: %w", err)
 		}
 	}
@@ -6477,6 +6491,7 @@ func (e *Engine) prepareTx(ctx context.Context, ops []storage.TxOperation, owned
 				Ordinal:            op.Ordinal,
 				Vector:             append([]float32(nil), op.Vector...),
 				Metadata:           cloneMetadata(op.Metadata),
+				Packed:             op.Packed,
 				ExpectedVersion:    op.ExpectedVersion,
 				HasExpectedVersion: op.HasExpectedVersion,
 				GraphNodeID:        op.GraphNodeID,
@@ -6568,7 +6583,7 @@ func (e *Engine) reservePutSpans(frames []walRecord, ops []storage.TxOperation, 
 					}
 					continue
 				}
-				p.size = estimateRecordPutPayloadSize(recordPutPayload{Collection: op.Collection, ID: op.ID, Vector: op.Vector, Metadata: op.Metadata})
+				p.size = estimateRecordPutPayloadSize(recordPutPayload{Collection: op.Collection, ID: op.ID, Vector: op.Vector, Packed: op.Packed, Metadata: op.Metadata})
 			}
 		})
 	}
@@ -6636,7 +6651,7 @@ func encodePutFrames(ctx context.Context, frames []walRecord, ops []storage.TxOp
 						writeRepeatPut(&enc, op, p.repeat)
 					}
 				} else {
-					err := writeRecordPut(&enc, recordPutPayload{Collection: op.Collection, ID: op.ID, Ordinal: op.Ordinal, Vector: op.Vector, Metadata: op.Metadata, GraphNodeID: p.node})
+					err := writeRecordPut(&enc, recordPutPayload{Collection: op.Collection, ID: op.ID, Ordinal: op.Ordinal, Vector: op.Vector, Packed: op.Packed, Metadata: op.Metadata, GraphNodeID: p.node})
 					if err != nil {
 						errs[worker] = err
 						return
@@ -6700,11 +6715,24 @@ func (e *Engine) commitTx(ctx context.Context, ops []storage.TxOperation, receip
 	checked := check.matches(e, ops)
 	txID := e.nextTxID()
 	beginLSN := e.nextLSN()
+	var edgeBuffers checkpointBuffers
+	defer edgeBuffers.release()
+	logicalCount := len(ops)
 	capacity := len(ops) + 2
 	if ops[0].Type == storage.TxOperationGraphEdgeAdd {
 		capacity = min(capacity, 8)
 	}
-	frames := make([]walRecord, 1, capacity)
+	// The writer lock protects reusable GC-visible slice headers. Clear
+	// references before unlocking, including on an aborted commit.
+	reuse := owned && ops[0].Packed != nil && len(ops) <= 8192
+	var frames []walRecord
+	if reuse {
+		e.packedFrames = slices.Grow(e.packedFrames[:0], capacity)[:capacity]
+		defer clear(e.packedFrames)
+		frames = e.packedFrames[:1]
+	} else {
+		frames = make([]walRecord, 1, capacity)
+	}
 	frames[0] = newFrame(recordTypeTxBegin, beginLSN, txID, 0, emptyPayload())
 	prevLSN := beginLSN
 
@@ -6721,7 +6749,13 @@ func (e *Engine) commitTx(ctx context.Context, ops []storage.TxOperation, receip
 	}
 	var puts []pendingPut
 	if len(ops) >= 4096 && runtime.GOMAXPROCS(0) > 1 && ops[0].Type == storage.TxOperationPut {
-		puts = make([]pendingPut, 0, len(ops))
+		if reuse {
+			e.packedPuts = slices.Grow(e.packedPuts[:0], len(ops))[:len(ops)]
+			defer clear(e.packedPuts)
+			puts = e.packedPuts[:0]
+		} else {
+			puts = make([]pendingPut, 0, len(ops))
+		}
 	}
 	var compare sync.WaitGroup
 	var refs []*recordValue
@@ -6730,7 +6764,7 @@ func (e *Engine) commitTx(ctx context.Context, ops []storage.TxOperation, receip
 		serialPrefix = sortedPutPrefix(ops)
 	} else if checked {
 		refs = check.refs
-	} else if owned {
+	} else if owned && ops[0].Packed == nil {
 		refs = e.comparePuts(ops, &compare, nil)
 		defer compare.Wait()
 	}
@@ -6753,7 +6787,7 @@ func (e *Engine) commitTx(ctx context.Context, ops []storage.TxOperation, receip
 		if collection == nil || collection.Deleted {
 			// A sharded graph's logical owner is a registered WAL replay
 			// target. Its records live in physical shard collections.
-			graphOwner := op.Type == storage.TxOperationGraphEdgeAdd ||
+			graphOwner := op.Type == storage.TxOperationGraphEdgeBatch || op.Type == storage.TxOperationGraphEdgeAdd ||
 				op.Type == storage.TxOperationGraphEdgeRemove || op.Type == storage.TxOperationGraphNodeDrop
 			if !graphOwner || e.graphRecoveryTargets[op.Collection] == nil {
 				return fmt.Errorf("collection %s not found", op.Collection)
@@ -6805,6 +6839,7 @@ func (e *Engine) commitTx(ctx context.Context, ops []storage.TxOperation, receip
 				Ordinal:     op.Ordinal,
 				Vector:      op.Vector,
 				Metadata:    op.Metadata,
+				Packed:      op.Packed,
 				GraphNodeID: graphNodeID,
 			})
 			if err != nil {
@@ -6823,6 +6858,31 @@ func (e *Engine) commitTx(ctx context.Context, ops []storage.TxOperation, receip
 				return err
 			}
 			frame = newFrame(recordTypeRecordDelete, lsn, txID, prevLSN, payload)
+		case storage.TxOperationGraphEdgeBatch:
+			if op.EdgeBatch == nil || len(*op.EdgeBatch) == 0 {
+				releaseWALFramePayloads(frames)
+				return fmt.Errorf("empty edge batch")
+			}
+			adds := *op.EdgeBatch
+			logicalCount += len(adds) - 1
+			for len(adds) > 0 {
+				if err := ctx.Err(); err != nil {
+					releaseWALFramePayloads(frames)
+					return err
+				}
+				if adds[0].Collection != op.Collection {
+					releaseWALFramePayloads(frames)
+					return fmt.Errorf("mixed edge batch collections")
+				}
+				var n int
+				frame, n = e.edgeFrame(edgeRun{adds: adds, buffers: &edgeBuffers}, lsn, txID, prevLSN)
+				adds = adds[n:]
+				if len(adds) == 0 {
+					break
+				}
+				frames = append(frames, frame)
+				prevLSN, lsn = lsn, e.nextLSN()
+			}
 		case storage.TxOperationGraphEdgeAdd:
 			var n int
 			frame, n = e.edgeFrame(edgeRun{ops: ops[i:]}, lsn, txID, prevLSN)
@@ -7003,8 +7063,25 @@ func (e *Engine) commitTx(ctx context.Context, ops []storage.TxOperation, receip
 			} else {
 				metadata = cloneMetadata(op.Metadata)
 			}
+			packed, _ := op.Packed.(*PackedRow)
+			if packed != nil {
+				col := e.state.Collections[op.Collection]
+				if len(col.recordTail) == 0 {
+					col.recordTail = make([]recordValue, min(256, len(ops)-i))
+				}
+			}
+			if op.Packed != nil && (packed == nil || len(e.state.Collections[op.Collection].textIndexes) != 0) {
+				metadata = op.Packed.Fields()
+				packed = nil
+			}
 			if err := e.applyRecordPutFields(op.Collection, op.ID, op.Ordinal, ops[i].GraphNodeID, op.Vector, metadata, commitLSN, false); err != nil {
 				return err
+			}
+			if packed != nil {
+				col := e.state.Collections[op.Collection]
+				rec := col.Records[op.ID]
+				rec.pages, rec.pageOffset = packed.region, packed.offset
+				col.complexGraphRows = true
 			}
 			if sizes != nil {
 				e.state.Collections[op.Collection].Records[op.ID].payloadSize = sizes[i]
@@ -7021,13 +7098,22 @@ func (e *Engine) commitTx(ctx context.Context, ops []storage.TxOperation, receip
 		}
 	}
 
-	e.markDirtyLocked(written, len(ops))
+	e.markDirtyLocked(written, logicalCount)
 	if receipt != nil {
 		receipt.CommitLSN = commitLSN
 	}
 	// Bulk metadata commits can checkpoint independently of the optional
 	// parallel repeat comparison. A serial batch also has a synced WAL.
 	bulk := owned && len(ops) >= 1024 && ops[0].Type == storage.TxOperationPut
+	if bulk && ops[0].Packed != nil {
+		e.packedIngest = true
+		// Byte-bounded publication under the writer lock borrows the live
+		// directory. WAL sync and explicit checkpoints remain unchanged.
+		if e.dirtyBytes < checkpointThresholdBytes {
+			return nil
+		}
+		return e.checkpointLocked()
+	}
 	if bulk {
 		e.bulkGeneration++
 	}
@@ -7436,6 +7522,11 @@ func (e *Engine) CloseRetaining(images map[string]CloseImage, retention time.Dur
 		e.closeImages = images
 		if e.reclaimDueLocked() {
 			checkpointErr = e.reclaimLocked(retention, pin)
+		} else if e.packedIngest && len(images) > 0 && e.walAppliedOffset >= 4*checkpointThresholdBytes && len(e.pendingCommunityChunk) == 0 && e.walSync && e.pagedBaseEnd == 0 {
+			// A large bulk load followed by a final index build would
+			// otherwise append the same directory and rebuild it again
+			// for compaction. Publish the synced replacement directly.
+			checkpointErr = e.compactFile()
 		} else {
 			checkpointErr = e.checkpointLocked()
 		}

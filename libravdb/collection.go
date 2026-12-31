@@ -2533,7 +2533,10 @@ func (c *Collection) preparePutWithSchema(ctx context.Context, id string, metada
 		}
 		return cloneMetadata(metadata), nil
 	}
-	m := c.metadataWithDefaults(metadata)
+	return c.validatePut(ctx, id, c.metadataWithDefaults(metadata))
+}
+
+func (c *Collection) validatePut(ctx context.Context, id string, m map[string]any) (map[string]any, error) {
 	if err := c.validateNotNullConstraints(m); err != nil {
 		return nil, err
 	}

@@ -9,6 +9,7 @@ import (
 // A row belongs to two ordered lists. One-based offsets keep the adjacency
 // directory compact and preserve insertion order in each direction.
 type checkpointAdjacency struct {
+	bulk             *bulkCheckpoint
 	rows             []storage.GraphRow
 	visible          []bool
 	forward, reverse checkpointLinks
@@ -105,7 +106,7 @@ func (g *graphStore) installVersion(b *checkpointAdjacency, pos int) {
 	if b.visible[pos] {
 		return
 	}
-	r := b.rows[pos]
+	r := b.row(int(pos))
 	g.RecordEdgeAddLSN(r.Src, r.Tgt, r.Weight, r.Kind, r.Data, r.LSN)
 	b.visible[pos] = true
 }
@@ -121,7 +122,7 @@ func (g *graphStore) loadDegreeHistory() {
 	}
 	for i := range g.checkpoint.batches {
 		b := &g.checkpoint.batches[i]
-		for j := range b.rows {
+		for j := range b.count() {
 			g.installVersion(b, j)
 		}
 	}
@@ -159,7 +160,7 @@ func (g *graphStore) loadAdjacency(id uint64, reverse bool) error {
 		}
 		for links.head[id] != 0 {
 			pos := links.head[id] - 1
-			if err := g.installRow(b.rows[pos], b.base+pos+1, reverse); err != nil {
+			if err := g.installRow(b.row(int(pos)), b.base+pos+1, reverse); err != nil {
 				return err
 			}
 			g.installVersion(b, int(pos))

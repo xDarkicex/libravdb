@@ -619,3 +619,10 @@ func EstimateMetadataSize(metadata map[string]interface{}) int {
 	}
 	return size
 }
+
+// WriteTextBytes encodes a prevalidated string without boxing it.
+func (enc *BinaryEncoder) WriteTextBytes(b []byte) {
+	enc.AppendByte(valueTypeString)
+	enc.WriteUint32(uint32(len(b)))
+	enc.Buf = append(enc.Buf, b...)
+}

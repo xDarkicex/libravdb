@@ -173,19 +173,29 @@ const (
 	TxOperationGraphNodeDrop                           // graph node drop (all edges)
 	TxOperationGraphVertexLabel                        // graph label assignment
 	TxOperationGraphEdgeCheck                          // validate the edge snapshot before writing
+	TxOperationGraphEdgeBatch                          // native, synchronous run of adds from one collection
 )
+
+// PackedMetadata owns immutable wire bytes for a native metadata put.
+// The returned span is borrowed until the owner becomes unreachable.
+type PackedMetadata interface {
+	MetadataBytes() []byte
+	Fields() map[string]any
+}
 
 // TxOperation represents one row-level or graph mutation in a transactional batch.
 type TxOperation struct {
-	Metadata           map[string]interface{}
-	Collection         string
-	ID                 string
-	Vector             []float32
-	ExpectedVersion    uint64
-	Ordinal            uint32
-	GraphNodeID        uint64
-	Type               TxOperationType
-	HasExpectedVersion bool
+	Packed                   PackedMetadata
+	Metadata                 map[string]interface{}
+	Collection               string
+	ID                       string
+	Vector                   []float32
+	ExpectedVersion          uint64
+	Ordinal                  uint32
+	GraphNodeID              uint64
+	Type                     TxOperationType
+	HasExpectedVersion       bool
+	GraphEdgeExpectedPresent bool
 
 	// Graph edge fields (used when Type is TxOperationGraphEdge*).
 	EdgeSrc    uint64
@@ -197,9 +207,9 @@ type TxOperation struct {
 	EdgeProperties []byte
 	// VertexLabel and GraphCollection are used by a graph label assignment.
 	// GraphCollection differs from Collection when the record is sharded.
-	VertexLabel              string
-	GraphCollection          string
-	GraphEdgeExpectedPresent bool
+	VertexLabel     string
+	GraphCollection string
+	EdgeBatch       *[]GraphEdgeOp // borrowed until Commit returns
 }
 
 // TransactionalEngine extends Engine with atomic multi-collection commit support.

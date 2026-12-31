@@ -106,7 +106,8 @@ func (txn *writeTxn) abort() {
 // splitLeaf splits a full leaf page with COW.
 // The original page is copied, the copy is modified, and the original is retired.
 func (txn *writeTxn) splitLeaf(page *BTreePage, insertIdx int, key, value []byte) (uint32, []byte, error) {
-	entries := collectLeafKVs(page, insertIdx, key, value)
+	var scratch leafScratch
+	entries := scratch.collect(page, insertIdx, key, value)
 	splitPoint, ok := chooseLeafSplitPoint(entries)
 	if !ok {
 		return 0, nil, errValueTooLarge

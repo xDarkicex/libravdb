@@ -1,7 +1,7 @@
-# LibraVDB 1.6.81
+# LibraVDB 1.6.82
 
-The Go module tag is `v1.6.81`. The TypeScript and Python SDKs use version `1.6.81` and the same native engine.
+The Go module tag is `v1.6.82`. The TypeScript and Python SDKs use version `1.6.82` and the same native engine.
 
-Large graph edge batches now resolve endpoints while up to eight workers normalize JSON properties. Existing `SQLSession.AddGraphEdges` callers receive the improvements automatically. Each relationship remains available to Cypher `MATCH` in both directions. No database migration is required.
+Large batches of fresh metadata rows now use off-heap storage through `SQLSession.UpsertRowsJSON`. Native graph indexing also reuses B-tree and WAL buffers and avoids repeated checkpoint work. See the [native IR benchmark](docs/benchmarks/checkpoint-allocations.md) for measurements and tradeoffs.
 
 Rebuild native SDK libraries when upgrading from source. See the [changelog](CHANGELOG.md) and [Python installation instructions](sdk/python/README.md).

@@ -42,8 +42,18 @@ func nextGraphFrame(raw []byte) (walRecord, []byte, error) {
 	return f, raw[end:], err
 }
 
-func graphRows(raw []byte, frontier uint64) (map[string][]storage.GraphRow, error) {
-	owners := make(map[string][]storage.GraphRow)
+// Plan per committed WAL frame. A block of thousands of edges needs one
+// descriptor, and its property bytes remain borrowed from the input WAL.
+type graphPlan struct {
+	blocks      []edgeColumns
+	blockAt     []int
+	singles     []storage.GraphRow
+	stamps      []uint64
+	count, size int
+}
+
+func planGraph(raw []byte, frontier uint64) (map[string]*graphPlan, error) {
+	owners := make(map[string]*graphPlan)
 	pending := make(map[uint64][]walRecord)
 	for len(raw) > 0 {
 		f, rest, err := nextGraphFrame(raw)
@@ -70,29 +80,64 @@ func graphRows(raw []byte, frontier uint64) (map[string][]storage.GraphRow, erro
 	return owners, nil
 }
 
-func commitGraphRows(owners map[string][]storage.GraphRow, frames []walRecord, lsn uint64) error {
-	for _, f := range frames {
-		if isEdgeBlock(f) {
-			block, err := decodeEdgeBlock(f.Payload)
-			if err != nil {
-				return err
-			}
-			list := owners[block.name]
-			for i := 0; i < block.n; i++ {
-				op := block.row(i)
-				list = append(list, storage.GraphRow{Src: op.Src, Tgt: op.Tgt, LSN: lsn, Weight: op.Weight, Kind: op.Kind, Data: op.Properties})
-			}
-			owners[block.name] = list
-			continue
-		}
-		name, r, err := graphRow(f)
+func commitGraphRows(owners map[string]*graphPlan, frames []walRecord, lsn uint64) error {
+	for _, frame := range frames {
+		name, block, single, err := planFrame(frame)
 		if err != nil {
 			return err
 		}
-		r.LSN = lsn
-		owners[name] = append(owners[name], r)
+		plan := owners[name]
+		if plan == nil {
+			plan = &graphPlan{}
+			owners[name] = plan
+		}
+		plan.stamps = append(plan.stamps, lsn)
+		if block.n == 0 {
+			plan.singles = append(plan.singles, single)
+		} else {
+			plan.blockAt = append(plan.blockAt, len(plan.stamps)-1)
+			plan.blocks = append(plan.blocks, block)
+		}
+		n := max(1, block.n)
+		plan.count += n
+		plan.size += 34*n + len(block.props) + len(single.Data)
 	}
 	return nil
+}
+
+func planFrame(frame walRecord) (string, edgeColumns, storage.GraphRow, error) {
+	if isEdgeBlock(frame) {
+		block, err := decodeEdgeBlock(frame.Payload)
+		return block.name, block, storage.GraphRow{}, err
+	}
+	name, row, err := graphRow(frame)
+	return name, edgeColumns{}, row, err
+}
+
+func (p *graphPlan) write(enc *util.BinaryEncoder) {
+	next := 0
+	for j, stamp := range p.stamps {
+		if next == len(p.blocks) || p.blockAt[next] != j {
+			writeGraphRow(enc, p.singles[j-next], stamp)
+			continue
+		}
+		block := p.blocks[next]
+		next++
+		for i := 0; i < block.n; i++ {
+			op := block.row(i)
+			writeGraphRow(enc, storage.GraphRow{Src: op.Src, Tgt: op.Tgt, Weight: op.Weight, Kind: op.Kind, Data: op.Properties}, stamp)
+		}
+	}
+}
+
+func writeGraphRow(enc *util.BinaryEncoder, r storage.GraphRow, lsn uint64) {
+	enc.WriteUint64(r.Src)
+	enc.WriteUint64(r.Tgt)
+	enc.WriteUint64(lsn)
+	enc.WriteFloat32(r.Weight)
+	enc.AppendByte(r.Kind)
+	enc.AppendByte(r.Op)
+	enc.WriteBytes(r.Data)
 }
 
 func graphRow(f walRecord) (string, storage.GraphRow, error) {
@@ -114,31 +159,37 @@ func graphRow(f walRecord) (string, storage.GraphRow, error) {
 	}
 }
 
-func graphEntry(raw []byte, lsn, txID, skip uint64) (indexBlockEntry, error) {
-	owners, err := graphRows(raw, lsn)
+func graphEntry(buffers *checkpointBuffers, raw []byte, lsn, txID, skip uint64) (indexBlockEntry, error) {
+	owners, err := planGraph(raw, lsn)
 	if err != nil {
 		return indexBlockEntry{}, err
 	}
-	enc := util.BinaryEncoder{Buf: make([]byte, 0, len(raw)/2)}
+	size := 16
+	for name, p := range owners {
+		size += 8 + len(name) + p.size
+		if size > maxIndexEntrySize {
+			return indexBlockEntry{}, nil
+		}
+	}
+	enc := util.BinaryEncoder{Buf: buffers.reserve(size)}
 	enc.WriteUint64(skip)
 	enc.WriteUint64(txID)
 	for _, name := range slices.Sorted(maps.Keys(owners)) {
 		enc.WriteString(name)
-		enc.WriteUint32(uint32(len(owners[name])))
-		for _, r := range owners[name] {
-			enc.WriteUint64(r.Src)
-			enc.WriteUint64(r.Tgt)
-			enc.WriteUint64(r.LSN)
-			enc.WriteFloat32(r.Weight)
-			enc.AppendByte(r.Kind)
-			enc.AppendByte(r.Op)
-			enc.WriteBytes(r.Data)
-		}
+		enc.WriteUint32(uint32(owners[name].count))
+		owners[name].write(&enc)
 	}
 	return indexBlockEntry{indexType: graphImageType, indexVersion: graphImageVersion, hasAppliedLSN: true, appliedLSN: lsn, payload: enc.Buf, payloadChecksum: crc32.Checksum(enc.Buf, castagnoli)}, nil
 }
 
 func readGraphRow(d *util.BinaryDecoder, lsn uint64) (storage.GraphRow, error) {
+	r, err := borrowGraphRow(d, lsn)
+	r.Data = slices.Clone(r.Data)
+	return r, err
+}
+
+// Only synchronous checkpoint construction may borrow data from the image.
+func borrowGraphRow(d *util.BinaryDecoder, lsn uint64) (storage.GraphRow, error) {
 	if len(d.Data)-d.Off < 34 {
 		return storage.GraphRow{}, fmt.Errorf("truncated graph row")
 	}
@@ -157,10 +208,14 @@ func readGraphRow(d *util.BinaryDecoder, lsn uint64) (storage.GraphRow, error) {
 		return r, fmt.Errorf("truncated graph properties")
 	}
 	if n != 0 {
-		r.Data = slices.Clone(d.Data[d.Off : d.Off+int(n)])
+		r.Data = d.Data[d.Off : d.Off+int(n) : d.Off+int(n)]
 		d.Off += int(n)
 	}
 	return r, nil
+}
+
+func validGraphCount(n uint32, remaining int) bool {
+	return n > 0 && uint64(n)*34 <= uint64(remaining)
 }
 
 func readGraphOwner(d *util.BinaryDecoder, lsn uint64) (string, []storage.GraphRow, error) {
@@ -169,7 +224,7 @@ func readGraphOwner(d *util.BinaryDecoder, lsn uint64) (string, []storage.GraphR
 		return "", nil, err
 	}
 	n, err := d.ReadUint32()
-	if err != nil || n == 0 || uint64(n)*34 > uint64(len(d.Data)-d.Off) {
+	if err != nil || !validGraphCount(n, len(d.Data)-d.Off) {
 		return "", nil, fmt.Errorf("invalid graph checkpoint count")
 	}
 	rows := make([]storage.GraphRow, n)
@@ -227,7 +282,7 @@ func (e *Engine) decodeGraphImage(data []byte, lsn uint64, start int64) {
 // A normal checkpoint appends its image after all covered WAL. A backup or
 // compaction puts the retained graph prefix immediately after the index.
 // Only skip that exact prefix, never an independently appended suffix.
-func (e *Engine) graphCheckpoint(raw []byte, lsn uint64, relocated bool) (indexBlockEntry, error) {
+func (e *Engine) graphCheckpoint(buffers *checkpointBuffers, raw []byte, lsn uint64, relocated bool) (indexBlockEntry, error) {
 	if len(raw) == 0 || len(raw) > maxIndexEntrySize {
 		return indexBlockEntry{}, nil
 	}
@@ -235,50 +290,55 @@ func (e *Engine) graphCheckpoint(raw []byte, lsn uint64, relocated bool) (indexB
 	if relocated {
 		skip = uint64(len(raw))
 	}
-	return graphEntry(raw, lsn, e.lastTxID.Load(), skip)
+	return graphEntry(buffers, raw, lsn, e.lastTxID.Load(), skip)
 }
 
-func (e *Engine) snapshotIndexes(applied uint64, prefix *checkpointPoint, snapshot []byte, layout snapshotLayout) ([]byte, uint32, error) {
+func (e *Engine) snapshotIndexes(buffers *checkpointBuffers, applied uint64, prefix *checkpointPoint, snapshot []byte, layout snapshotLayout) (checkpointParts, error) {
 	if prefix != nil {
-		raw, err := e.graphWALThrough(prefix.offset)
+		raw, err := e.graphWALThrough(prefix.offset, buffers)
 		if err != nil {
-			return nil, 0, err
+			return checkpointParts{}, err
 		}
-		if len(raw) == 0 || len(raw) > maxIndexEntrySize {
-			return e.checkpointIndexes(e.state, applied, false)
+		var image indexBlockEntry
+		if len(raw) > 0 && len(raw) <= maxIndexEntrySize {
+			image, err = graphEntry(buffers, raw, applied, e.lastTxID.Load(), graphAbsoluteOffset|uint64(prefix.offset))
+			if err != nil {
+				return checkpointParts{}, err
+			}
 		}
-		image, err := graphEntry(raw, applied, e.lastTxID.Load(), graphAbsoluteOffset|uint64(prefix.offset))
+		entries, err := e.checkpointEntries(buffers, e.state, applied, false, image)
 		if err != nil {
-			return nil, 0, err
+			return checkpointParts{}, err
 		}
-		return e.encodeCheckpointIndexes(e.state, applied, false, image)
+		return indexParts(entries, nil), nil
 	}
-	raw, err := e.collectCommittedGraphWALLocked()
+	raw, err := e.checkpointWAL(buffers)
 	if err != nil {
-		return nil, 0, err
+		return checkpointParts{}, err
 	}
-	return e.indexesWithGraph(e.state, applied, true, raw, false, snapshot, layout)
+	return e.indexesWithGraph(buffers, e.state, applied, true, raw, false, snapshot, layout)
 }
 
-func (e *Engine) indexesWithGraph(state *persistedState, lsn uint64, vectors bool, raw []byte, relocated bool, snapshot []byte, layout snapshotLayout) ([]byte, uint32, error) {
-	image, err := e.graphCheckpoint(raw, lsn, relocated)
+func (e *Engine) indexesWithGraph(buffers *checkpointBuffers, state *persistedState, lsn uint64, vectors bool, raw []byte, relocated bool, snapshot []byte, layout snapshotLayout) (checkpointParts, error) {
+	image, err := e.graphCheckpoint(buffers, raw, lsn, relocated)
 	if err != nil {
-		return nil, 0, err
+		return checkpointParts{}, err
 	}
-	entries, err := e.checkpointEntries(state, lsn, vectors, image)
+	entries, err := e.checkpointEntries(buffers, state, lsn, vectors, image)
 	if err != nil {
-		return nil, 0, err
+		return checkpointParts{}, err
 	}
 	// The page directory addresses entries by their final wire offsets. Build
 	// it before serializing so the full index is copied and checksummed once.
+	var demand *checkpointParts
 	if len(snapshot) > 0 && snapshot[0] == pageCodec && len(entries) > 0 {
 		prefix := 0
 		if relocated {
 			prefix = len(raw)
 		}
-		entries = e.demandEntries(snapshot, entries, prefix, len(raw) > 0, layout)
+		demand = e.demandPayload(buffers, snapshot, entries, prefix, len(raw) > 0, layout)
 	}
-	return finishIndexBlock(entries)
+	return indexParts(entries, demand), nil
 }
 
 func (e *Engine) restoreGraphOwner(collection string, t storage.GraphRecoveryTarget) error {

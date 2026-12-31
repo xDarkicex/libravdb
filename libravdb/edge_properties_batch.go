@@ -48,6 +48,9 @@ func (w *edgeScratch) resolveRange(ctx context.Context, db *Database, b edgeInpu
 		if err := ctx.Err(); err != nil {
 			return i, err
 		}
+		if w.cache != nil {
+			w.cache.row = i
+		}
 		row, err := w.resolveRow(ctx, db, b.fields(i), target)
 		if err != nil {
 			return i, err
